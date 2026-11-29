@@ -189,7 +189,7 @@ fn an_exported_x86_64_program_calls_unwinds_and_exits_42() {
     let mut file = Vec::new_in(Alloc::global());
     export(&program, Platform::LinuxX86_64, &mut file, Alloc::global()).unwrap();
     let facts = check::elf(&file[..]).unwrap();
-    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and the image's libgcc_s.so.1");
+    assert_eq!(facts.needed, 3, "DT_NEEDED: libc.so.6, libm.so.6 and the image's libgcc_s.so.1");
     let code = run_exported(&file[..], "x86-64-run");
     assert_eq!(code, Some(42), "the exported program ended with {code:?}, not by main's landing");
     println!("x86_64_run: the exported program unwound from thrower into main's landing and exited 42");
