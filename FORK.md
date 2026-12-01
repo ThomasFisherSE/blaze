@@ -1,20 +1,39 @@
 # Local fork: native x86-64 Linux
 
 A personal fork of `indexable-inc/blaze`, published as the GitHub fork
-<https://github.com/ThomasFisherSE/blaze> (branch `x86-64-linux`, tag `fork-base`). It is a
+<https://github.com/ThomasFisherSE/blaze> (branch `main`, tag `fork-base`). It is a
 project-agnostic proof of concept that fixes the Blaze problems the owner actually hits,
 starting with native x86-64 Linux on the owner's desktop. GitHub forks of public repositories
 are always public. Nothing is proposed upstream: no PRs, issues or other contact.
 
-Keep project-specific dependencies, workarounds and tests (such as Big Pit) out of this branch.
-Everything in this file and in `fork/` is fork-only bookkeeping. Each patch commit stands alone
-and can be proposed upstream on its own.
+Keep project-specific dependencies, workarounds and tests (such as Big Pit) out of the fork.
+
+Upstream's AGENTS.md assumes a Mac and blaze building blaze. Here, stage-0 is built with cargo
+on x86-64 Linux (see Verification), because no blaze runs on this host yet.
+
+## Branches
+
+| Branch | Starts from | Holds |
+|---|---|---|
+| `main` (default) | `fork-base` | The fork-only commits (this file, `fork/`, the AGENTS.md line) plus a `--no-ff` merge of each `patch/*`. Build and use this. |
+| `patch/<topic>` | `fork-base`, or the `patch/*` it depends on | One change that could go upstream, with its test, and nothing fork-only. |
+
+- Start a change with `git switch -c patch/<topic> fork-base`. Never branch from `main`.
+- Changes only go from a patch branch into `main`, never back. Commit fork-only edits on `main`.
+- Something meant for upstream landed on `main` by mistake? Cherry-pick it onto a `patch/*`
+  branch and revert it on `main`.
+- A patch passes its own tests alone. End-to-end testing happens on `main`.
+- To propose one later, rebase that branch onto current upstream:
+  `git rebase --onto upstream/main fork-base patch/<topic>`.
+- AGENTS.md is generated. Edit `INTRO` in `scripts/src/bin/rules.rs`, then run
+  `$BF/target/release/rules '{"command": "write", "root": "."}'`, which is built by cargo with
+  `-p scripts --bin rules`. It must stay at or under 140 lines.
 
 ## Layout on this machine
 
 | What | Where |
 |---|---|
-| Fork checkout (branch `x86-64-linux`) | `/mnt/fast-storage/blaze-fork/src` |
+| Fork checkout (branch `main`) | `/mnt/fast-storage/blaze-fork/src` |
 | Isolated rustup and cargo (pinned nightly only) | `$BF/rustup`, `$BF/cargo-home` |
 | Stage-0 cargo outputs | `$BF/target` |
 | Stage-0 binaries | `$BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}` |
@@ -34,7 +53,7 @@ and can be proposed upstream on its own.
 - Remote `upstream` is `https://github.com/indexable-inc/blaze.git`. Its push URL is
   `DISABLED--read-only-upstream`, so a push fails.
 - Remote `origin` is the owner's fork, `git@github.com:ThomasFisherSE/blaze.git`. Push
-  `x86-64-linux` and `fork-base` there only. Do not open PRs from it against upstream.
+  `main`, `patch/*` and `fork-base` there only. Never open PRs or issues upstream.
 - The base is tag **`v0.20261127.0`**, commit `d4aa9b55df87bf41271804b47c087306e48b1dda`,
   dated 2026-11-27. The local tag `fork-base` points at it.
 - Why this base:
@@ -109,11 +128,11 @@ the JIT launcher entirely.
 
 ## Patches (oldest first)
 
-| Commit | Fixes | Proposable alone | Test |
+| Branch and commit | Fixes | Proposable alone | Test |
 |---|---|---|---|
-| `toolchain: cut the pinned shelf for x86_64-unknown-linux-gnu too` | Every command on x86-64 stopped at "the pinned toolchain … not there" or NoCut: `PINNED` was cut for arm64 and wasm only. Adds the triple to the three CI and release cut lists and re-cuts `PINNED` (`77c414…` becomes `4b7f70…`). Re-cutting the old list reproduces `77c414…` byte for byte. | yes | `toolchain_cut … "check": true` passes |
-| `blaze-world: std's build-script cfg row for x86_64-unknown-linux-gnu` | `check` resolved no names: "std's build-script cfg is not known for x86_64-unknown-linux-gnu". Adds the row, which is identical to aarch64 Linux's (library/std/build.rs). | yes (independent of the shelf patch) | `blaze-world` `script_cfg_tests`: 2 tests; the first fails without the row |
-| `fork: FORK.md, bootstrap and smoke scripts` | Fork bookkeeping. **Never propose.** | no | none |
+| `patch/x86-shelf`: `toolchain: cut the pinned shelf for x86_64-unknown-linux-gnu too` | Every command on x86-64 stopped at "the pinned toolchain … not there" or NoCut: `PINNED` was cut for arm64 and wasm only. Adds the triple to the three CI and release cut lists and re-cuts `PINNED` (`77c414…` becomes `4b7f70…`). Re-cutting the old list reproduces `77c414…` byte for byte. | yes | `toolchain_cut … "check": true` passes |
+| `patch/x86-std-cfg`: `blaze-world: std's build-script cfg row for x86_64-unknown-linux-gnu` | `check` resolved no names: "std's build-script cfg is not known for x86_64-unknown-linux-gnu". Adds the row, which is identical to aarch64 Linux's (library/std/build.rs). | yes (independent of the shelf patch) | `blaze-world` `script_cfg_tests`: 2 tests; the first fails without the row |
+| `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
 
@@ -163,8 +182,16 @@ Pick the new base:
 
 - **Prefer a release tag.** If upstream ships an x86-64 release, or `main` gets a green gate,
   move to it.
-- If it is still cargo-buildable, run `git rebase --onto <new-base> fork-base x86-64-linux`,
-  then `git tag -f fork-base <new-base>`.
+- If it is still cargo-buildable, tag the current `main` for rollback, then move everything
+  in one step:
+  ```sh
+  git tag main-$(date +%F) main
+  git config rerere.enabled true    # remembers conflict resolutions between updates
+  git rebase --rebase-merges --update-refs --onto <new-base> fork-base main
+  git tag -f fork-base <new-base>
+  ```
+  `--update-refs` moves every `patch/*` that is merged into `main`, and the stacked ones too.
+  Rebase a patch that isn't merged yet by itself, with `git rebase --onto <new-base> fork-base patch/<topic>`.
 - **Re-cut `PINNED`.** Run `toolchain_cut` with `write_pin: true` and the four targets, and
   amend the shelf commit. `PINNED` changes whenever `library/` or the crates beneath bstd change.
 - **Drop the std cfg patch** if upstream adds the x86-64 `STD_SCRIPT_CFG` row or runs std's
@@ -174,5 +201,5 @@ Pick the new base:
   cargo-buildable base, or cross-build from an arm64 machine.
 
 Then rerun `fork/bootstrap.sh` and `fork/smoke.sh`, and update the tables above. A rebase
-rewrites the branch, so publish it with `git push --force-with-lease origin x86-64-linux` and
-`git push -f origin fork-base`.
+rewrites the branches, so publish them with `git push --force-with-lease origin main 'refs/heads/patch/*:refs/heads/patch/*'`
+and `git push -f origin fork-base`.

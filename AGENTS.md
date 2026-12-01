@@ -5,6 +5,10 @@ Vertically integrated Rust stack (language, comptime reflection, pinned std, bst
 JIT/PGO/AOT, builder, linter, runtime & unikernel VMs) targeting edit-to-result speed and
 hardware-floor execution on 128-core servers and Apple Silicon Macs via one code path.
 
+- 🍴 **This fork (ThomasFisherSE/blaze, x86-64 Linux):** read [FORK.md](FORK.md) first; it overrides
+  the Mac-only and no-cargo build rules here. Branch each change from `fork-base` (or the `patch/*`
+  it needs), never `main`; merge it into `main` with `--no-ff`. Fork-only files (`FORK.md`, `fork/`,
+  this line) stay off `patch/*`. Never open PRs or issues upstream.
 - **Tradeoff order:** incremental + lints > memory > cold compile > non-blocking GC > disk. The
   remote cache is supported, not ranked.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** item-grained content-addressed

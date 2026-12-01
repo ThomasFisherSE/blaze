@@ -239,6 +239,7 @@ const INTRO: &str = r#"# blaze
 
 Vertically integrated Rust stack (language, comptime reflection, pinned std, bstd, MIR/LIR, ABI, JIT/PGO/AOT, builder, linter, runtime & unikernel VMs) targeting edit-to-result speed and hardware-floor execution on 128-core servers and Apple Silicon Macs via one code path.
 
+- 🍴 **This fork (ThomasFisherSE/blaze, x86-64 Linux):** read [FORK.md](FORK.md) first; it overrides the Mac-only and no-cargo build rules here. Branch each change from `fork-base` (or the `patch/*` it needs), never `main`; merge it into `main` with `--no-ff`. Fork-only files (`FORK.md`, `fork/`, this line) stay off `patch/*`. Never open PRs or issues upstream.
 - **Tradeoff order:** incremental + lints > memory > cold compile > non-blocking GC > disk. The remote cache is supported, not ranked.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** item-grained content-addressed records written once and read in place (page cache only); stateless commands with optional expiry helper; forward wake without an in-memory dep graph; JIT-on-call + persisted PGO (`build` default); fetched `std` records off unless chosen; no migrations on home upgrade.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); macOS/Linux arm64 & bare-metal/unikernel VMs; `check`, `build`, `run`, `test`; EVERY internal crate `#![no_std]` on `bstd`/`blaze-own` explicit `Alloc` & sans-IO (`bstd::cli` for CLI binaries). **Not now:** `blaze watch`/build-on-save, Windows, Buck/Bazel, remote runs.
