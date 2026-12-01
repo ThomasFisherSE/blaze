@@ -1054,8 +1054,7 @@ mod tests {
         );
 
         let frame = caller_out.emitted.unwind_frame.expect("caller with `bl` saves fp/lr");
-        assert_eq!(frame.x_pairs, 0, "IPRA caller must save zero callee-saved GPR pairs");
-        assert_eq!(frame.d_pairs, 0, "IPRA caller must save zero callee-saved FP pairs");
+        assert_eq!(frame, blaze_code::unwind::Frame::PLAIN, "IPRA caller must save zero callee-saved GPR or FP pairs");
         assert!(
             !decode_words(&caller_out.emitted.code).any(|w| (w & 0xff80_03ff) == 0xd100_03ff),
             "IPRA caller must allocate zero stack spill frame (`sub sp, sp, #imm`)"
@@ -1329,8 +1328,7 @@ mod tests {
 
         // Hot caller keeps all 4 live loop values in caller-saved registers with zero spills/callee saves!
         let hot_frame = hot_out.emitted.unwind_frame.expect("hot caller saves fp/lr");
-        assert_eq!(hot_frame.x_pairs, 0, "hot caller must save zero callee-saved GPR pairs");
-        assert_eq!(hot_frame.d_pairs, 0, "hot caller must save zero callee-saved FP pairs");
+        assert_eq!(hot_frame, blaze_code::unwind::Frame::PLAIN, "hot caller must save zero callee-saved GPR or FP pairs");
         assert!(
             !decode_words(&hot_out.emitted.code).any(|w| (w & 0xff80_03ff) == 0xd100_03ff),
             "hot caller must allocate zero stack spill frame (`sub sp, sp, #imm`)"
