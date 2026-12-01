@@ -559,7 +559,7 @@ fn wasm64_builder(id: ToolchainId) -> Builder {
     let producer: ProducerId<CodeBuilder> =
         Producers::for_tests(b"blaze-cli wasm64 self-compile 1").get::<CodeBuilder>();
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Abort),
         toolchain: id,

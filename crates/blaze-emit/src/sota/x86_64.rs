@@ -367,7 +367,7 @@ fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool,
     None
 }
 
-fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: bool) -> Result<(), TierError> {
+fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bool, has_avx512: bool) -> Result<(), TierError> {
     if view.head.ptr_bits != 64 || view.blocks() == 0 {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "non-64-bit or empty x86-64 func" });
     }
@@ -486,6 +486,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         }
         if op == Op::Fma && !has_fma {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 FMA requires Machine::FMA" });
+        }
+        // `lzcnt`, `tzcnt` and `popcnt` are past the x86-64 base set: on a core without LZCNT
+        // `F3 0F BD` runs as `bsr` and gives another answer, silently. Every core with BMI2
+        // (Intel Haswell and later, AMD Excavator and Zen) has all three (LZCNT, BMI1, POPCNT).
+        if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) && !has_bmi2 {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 lzcnt/tzcnt/popcnt require Machine::BMI2" });
         }
         if mask_ty.is_some() {
             let mok = if op == Op::Icmp {
@@ -845,7 +851,7 @@ pub(crate) fn emit_sota_x64<'a>(
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
     let has_avx512 = features & blaze_tier::Machine::AVX512 != 0;
-    check_x64_subset(&view, has_fma, has_avx2, has_avx512)?;
+    check_x64_subset(&view, has_bmi2, has_fma, has_avx2, has_avx512)?;
 
     // Canonicalize into dominator-respecting RPO order before linear-interval register allocation.
     let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc).ok().flatten();
@@ -4539,5 +4545,51 @@ mod tests {
             emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).is_err(),
             "x64 memmove > 32B must refuse cleanly"
         );
+    }
+
+    /// `fn(a: u64, b: u64) -> u64`, `op` applied: `Some(op)` binary on both, `None` the sum.
+    fn one_op(op: Option<Op>, alloc: Alloc<'static>) -> blaze_lir::VerifiedFunc<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let r = match op {
+            Some(op) => b.unary(op, Flags::NONE, x),
+            None => b.binary(Op::Add, Flags::NONE, x, y),
+        };
+        b.ret(&[r]);
+        b.finish_verified().expect("the test's function is LIR")
+    }
+
+    /// The record path follows `Isa::arch`: an x86-64 `Isa` makes an x86-64 record (in its head,
+    /// read back), and an instruction the x86-64 tier does not take on the base machine (`clz`
+    /// needs `lzcnt`) is refused naming x86-64, where the same function on AArch64 emits.
+    #[test]
+    fn the_isa_architecture_picks_the_record_and_names_a_refusal() {
+        use blaze_code::record::{Arch, CodeView};
+        let alloc = test_alloc();
+        let x86 = crate::Isa { arch: Arch::X86_64, lse: false, os: crate::Os::Linux };
+        let arm = crate::Isa { arch: Arch::Arm64, lse: true, os: crate::Os::Linux };
+
+        let add = one_op(None, alloc);
+        let (record, _, _) = crate::emit_sota_record_measured(add.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc)
+            .expect("an x86-64 add emits");
+        assert_eq!(record.arch, Arch::X86_64);
+        let sealed = record.seal().expect("the x86-64 record seals");
+        let mut bytes = blaze_own::AVec::new_in(alloc);
+        sealed.encode(&mut bytes);
+        assert_eq!(CodeView::read(&bytes).expect("reads back").arch(), Arch::X86_64);
+
+        let clz = one_op(Some(Op::Clz), alloc);
+        match crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc) {
+            Err(crate::RecordEmitError::Refused { arch: Arch::X86_64, .. }) => {}
+            other => panic!("clz on base x86-64 must be refused naming x86-64, got {:?}", other.map(|(r, ..)| r.arch)),
+        }
+        let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, arm, &[], alloc)
+            .expect("clz emits on AArch64");
+        assert_eq!(record.arch, Arch::Arm64);
     }
 }

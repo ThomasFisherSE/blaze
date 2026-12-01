@@ -1437,6 +1437,7 @@ impl Built {
 /// (Armv8.1); the code runs in this process, so its system is this one's.
 fn isa() -> Isa {
     Isa {
+        arch: blaze_emit::Arch::Arm64,
         lse: true,
         os: match cfg!(target_os = "macos") {
             true => Os::MacOs,

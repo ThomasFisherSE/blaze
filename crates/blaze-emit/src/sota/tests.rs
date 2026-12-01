@@ -1418,7 +1418,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
+        let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
         let (rec, _insts, _called) = crate::emit_sota_record_measured(
             verify(func.view()).unwrap(),
             &TlsStaticNames,
@@ -1484,7 +1484,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
+        let isa = crate::Isa { arch: crate::Arch::Arm64, os: crate::Os::MacOs, lse: true };
         let (rec, _insts, _called) = crate::emit_sota_record_measured(
             verify(func.view()).unwrap(),
             &UnwNames,
