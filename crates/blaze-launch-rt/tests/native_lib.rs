@@ -150,7 +150,7 @@ fn declared(mode: &mut RunMode<'static>, pairs: &[Declared]) -> AVec<'static, Ac
 /// a second Native refused (Twice)".
 #[test]
 fn fills_words_with_thunks() {
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     let pairs = [Declared { symbol: A, slot: Slot(5) }, Declared { symbol: B, slot: Slot(9) }];
     let acts = declared(&mut mode, &pairs);
     assert_eq!(acts.last(), Some(&Act::Native { record: LIBRARY }), "the load is asked of the driver: {acts:?}");
@@ -189,7 +189,7 @@ fn fills_words_with_thunks() {
 fn refuses_word_count_mismatch() {
     let pairs = [Declared { symbol: A, slot: Slot(5) }];
 
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     declared(&mut mode, &pairs);
     let mut natives = fake(descriptor(2, 0), &[]);
     let mut memory = FakeMemory { stubbed: Vec::new_in(alloc()) };
@@ -200,13 +200,13 @@ fn refuses_word_count_mismatch() {
     assert_eq!((image, count), (2, 1));
     assert!(natives.writes.is_empty(), "nothing written before the refusal");
 
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     declared(&mut mode, &pairs);
     let mut old = fake(Descriptor { magic: MAGIC_BNL1, ..descriptor(1, 0) }, &[]);
     let got = mode.load_native(&mut old, &mut memory);
     assert_eq!(got, Err(RunModeError::Native(NativeError::Old { record: LIBRARY, tag: MAGIC_BNL1 })));
 
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     declared(&mut mode, &pairs);
     static PAST: [PointerRow; 1] = [PointerRow { at: 0x9000, word: 3, pad: 0 }];
     let mut past = fake(descriptor(1, 1), &PAST);
@@ -276,7 +276,7 @@ fn ns_get_args_exist() {
 /// both words plus pointer rows receive their slots' thunks.
 #[test]
 fn lazy_native_preserves_already_declared_slots_without_restubbing() {
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc());
     mode.start(ENTRY, &mut acts).expect("entry numbered");
 

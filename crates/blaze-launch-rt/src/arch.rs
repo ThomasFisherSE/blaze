@@ -29,6 +29,15 @@
 //! the slot's code and waits), and jumps *through the slot's word again*. It is never handed
 //! the address of a body, so a body can be replaced while a thread is still in the resolver.
 
+/// The instruction set this launcher runs, as a code record names it: a record of another is
+/// refused before it is placed (run_mode.rs `RunModeError::Arch`).
+#[cfg(target_arch = "aarch64")]
+pub const HOST: blaze_code::record::Arch = blaze_code::record::Arch::Arm64;
+/// The instruction set this launcher runs, as a code record names it: a record of another is
+/// refused before it is placed (run_mode.rs `RunModeError::Arch`).
+#[cfg(target_arch = "x86_64")]
+pub const HOST: blaze_code::record::Arch = blaze_code::record::Arch::X86_64;
+
 /// The bytes a gate begins with: its flag.
 pub const GATE_HEAD: u64 = 8;
 /// The bytes of one entry of a gate, on both instruction sets.

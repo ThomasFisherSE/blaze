@@ -247,7 +247,7 @@ fn run_declaring(
         rooms: Vec::new_in(alloc),
         alloc,
     };
-    let mut mode = RunMode::new(alloc);
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
     let entry = mode.start(F, &mut acts).expect("the entry is numbered");
     mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
