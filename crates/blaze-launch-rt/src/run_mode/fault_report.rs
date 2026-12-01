@@ -35,11 +35,18 @@
 //! fault's frame never lands inside one of its frames.
 //!
 //! The frame carries the faulting thread's callers too ([`walk_frames`], run schema 3): every
-//! function blaze emits keeps AArch64's frame record (blaze-emit lib.rs, "The frame": `stp x29,
-//! x30, [sp, #-16]!; mov x29, sp` in every prologue, pass/unwind.rs), so from the interrupted
-//! `x29` each `[fp]` is the caller's `fp` and `[fp + 8]` its return address. Each record is read
+//! function blaze emits keeps a frame record (AArch64: blaze-emit lib.rs, "The frame": `stp x29,
+//! x30, [sp, #-16]!; mov x29, sp` in every prologue, pass/unwind.rs; x86-64: `push rbp; mov rbp,
+//! rsp`, blaze-code unwind.rs), so from the interrupted frame pointer ([`frame_of`]: `x29`,
+//! `rbp`) each `[fp]` is the caller's `fp` and `[fp + 8]` its return address. Each record is read
 //! only inside the thread's stack (`stack_bounds`) and strictly above the one before it, at
 //! most 32: the walk never reads a wild address and always ends.
+//!
+//! The registers are each host's own ([`thread_state`]): on x86-64 Linux the kernel's `gregs`
+//! in the wire's encoding order ([`x86_64_regs`]), and a page fault's error code says whether
+//! the access was a write ([`x86_64_write`]). A trap there is `ud1` (blaze-code x64.rs), which
+//! the kernel delivers as SIGILL; the parent reads its code from the instruction (blaze-code
+//! trap.rs `at`).
 
 use core::ffi::{c_int, c_void};
 use core::ptr;
@@ -50,6 +57,8 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
 #[cfg(target_arch = "aarch64")]
 use blaze_launch::wire::fault::Arm64;
+#[cfg(target_arch = "x86_64")]
+use blaze_launch::wire::fault::X86_64;
 use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
 use blaze_sys::posix::{io, signal as os, types::sighandler_t};
 use blaze_sys::{Errno, Fd, Timespec};
@@ -429,16 +438,29 @@ pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) ->
     callers
 }
 
-/// Walks the interrupted thread's callers from its `fp` (x29) and `sp` into `out` (`None` off
-/// AArch64). Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
+/// The frame pointer a walk starts from and the stack pointer that bounds it, from the
+/// interrupted registers: AArch64's `x29` and `sp`; x86-64's `rbp` and `rsp`. Both keep the same
+/// frame record at the frame pointer (`[fp]` the caller's, `[fp + 8]` the return address):
+/// AArch64's by AAPCS64 6.2.3, x86-64's by the System V psABI's `push rbp; mov rbp, rsp`
+/// prologue (3.2.2, the frame base), which every function blaze emits for x86-64 begins with
+/// (blaze-code unwind.rs, the x86-64 frame). An x86-64 frame record is 16-byte aligned as
+/// AArch64's is: `rsp + 8` is a multiple of 16 at a function's entry (psABI 3.2.2), so after
+/// the push `rbp` is one. Pure, so it is tested without a signal.
+pub fn frame_of(regs: &Regs) -> (u64, u64) {
+    match regs {
+        Regs::Arm64(a) => (a.x[29], a.sp),
+        Regs::X86_64(x) => (x.gpr[5], x.gpr[4]),
+    }
+}
+
+/// Walks the interrupted thread's callers from its frame pointer and stack pointer
+/// ([`frame_of`]) into `out`. Marked `#[inline(never)]` so its stack frame does not overlap
+/// with `fault_frame`.
 #[inline(never)]
 fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
-    let Regs::Arm64(a) = regs else {
-        *out = None;
-        return;
-    };
-    let bounds = stack_bounds(a.sp);
-    let (len, ret, end) = walk_frames(a.x[29], bounds, &mut |at| read_stack_word(at));
+    let (fp, sp) = frame_of(regs);
+    let bounds = stack_bounds(sp);
+    let (len, ret, end) = walk_frames(fp, bounds, &mut |at| read_stack_word(at));
     let dst = out.get_or_insert(Callers { len: 0, ret: [0; MOST_CALLERS], at: [None; NAMED_CALLERS], end: WalkEnd::Top });
     dst.len = len;
     dst.ret = ret;
@@ -572,10 +594,57 @@ unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
     Some(Regs::Arm64(Arm64 { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate }))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-unsafe fn thread_state(_ctx: *mut c_void) -> Option<Regs> {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
-    None
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
+    Some(x86_64_regs(&mc.gregs))
+}
+
+/// x86-64's sixteen general registers in their encoding order (`rax, rcx, rdx, rbx, rsp, rbp,
+/// rsi, rdi, r8..r15`: wire/fault.rs `X86_64::gpr`, which `Held::Reg` numbers), each by its
+/// index in Linux's `gregs`, whose order is the kernel's `struct sigcontext`'s.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const GPR_IN_GREGS: [c_int; 16] = [
+    os::REG_RAX,
+    os::REG_RCX,
+    os::REG_RDX,
+    os::REG_RBX,
+    os::REG_RSP,
+    os::REG_RBP,
+    os::REG_RSI,
+    os::REG_RDI,
+    os::REG_R8,
+    os::REG_R9,
+    os::REG_R10,
+    os::REG_R11,
+    os::REG_R12,
+    os::REG_R13,
+    os::REG_R14,
+    os::REG_R15,
+];
+
+/// The page fault's vector (`#PF`, Intel SDM Vol. 3A 6.15), as `REG_TRAPNO` holds it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const PAGE_FAULT: os::greg_t = 14;
+
+/// The registers Linux saved for an x86-64 delivery (`uc_mcontext.gregs`), in the wire's form.
+/// Pure, so it is tested without a signal.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub fn x86_64_regs(gregs: &[os::greg_t; 23]) -> Regs {
+    let mut gpr = [0u64; 16];
+    for (out, &at) in gpr.iter_mut().zip(GPR_IN_GREGS.iter()) {
+        *out = gregs[at as usize] as u64;
+    }
+    Regs::X86_64(X86_64 { gpr, rip: gregs[os::REG_RIP as usize] as u64, rflags: gregs[os::REG_EFL as usize] as u64 })
+}
+
+/// Whether an x86-64 fault was a write: a page fault's error code (`REG_ERR`) has bit 1 (W/R)
+/// set for a write (Intel SDM Vol. 3A 4.7, "Page-Fault Exceptions"); any other vector says
+/// nothing of the access (`None`). Pure, so it is tested without a signal.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub fn x86_64_write(gregs: &[os::greg_t; 23]) -> Option<bool> {
+    (gregs[os::REG_TRAPNO as usize] == PAGE_FAULT).then_some(gregs[os::REG_ERR as usize] & 2 != 0)
 }
 
 /// The latest row holding `at` (rows never overlap; the latest is the one placed last).
@@ -732,10 +801,11 @@ unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
     (Some(mc.pc), None)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-unsafe fn regs(_ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
-    (None, None)
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
+    (Some(mc.gregs[os::REG_RIP as usize] as u64), x86_64_write(&mc.gregs))
 }
 
 /// One delivery: the signal, the interrupted pc (`None` where it is not read), the faulting

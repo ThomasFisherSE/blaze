@@ -2936,6 +2936,8 @@ mod fault_code_window_tests;
 mod fault_walk_tests;
 #[cfg(test)]
 mod fault_wire_tests;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod fault_x86_tests;
 #[cfg(test)]
 mod personality_tests;
 #[cfg(test)]
