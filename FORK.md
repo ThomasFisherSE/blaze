@@ -1,8 +1,10 @@
 # Local fork: native x86-64 Linux
 
-A personal, **local-only** fork of `indexable-inc/blaze`. It is a project-agnostic proof of
-concept that fixes the Blaze problems the owner actually hits, starting with native
-x86-64 Linux on the owner's desktop. Nothing here is pushed or proposed yet.
+A personal fork of `indexable-inc/blaze`, published as the GitHub fork
+<https://github.com/ThomasFisherSE/blaze> (branch `x86-64-linux`, tag `fork-base`). It is a
+project-agnostic proof of concept that fixes the Blaze problems the owner actually hits,
+starting with native x86-64 Linux on the owner's desktop. GitHub forks of public repositories
+are always public. Nothing is proposed upstream: no PRs, issues or other contact.
 
 Keep project-specific dependencies, workarounds and tests (such as Big Pit) out of this branch.
 Everything in this file and in `fork/` is fork-only bookkeeping. Each patch commit stands alone
@@ -31,6 +33,8 @@ and can be proposed upstream on its own.
 
 - Remote `upstream` is `https://github.com/indexable-inc/blaze.git`. Its push URL is
   `DISABLED--read-only-upstream`, so a push fails.
+- Remote `origin` is the owner's fork, `git@github.com:ThomasFisherSE/blaze.git`. Push
+  `x86-64-linux` and `fork-base` there only. Do not open PRs from it against upstream.
 - The base is tag **`v0.20261127.0`**, commit `d4aa9b55df87bf41271804b47c087306e48b1dda`,
   dated 2026-11-27. The local tag `fork-base` points at it.
 - Why this base:
@@ -169,4 +173,6 @@ Pick the new base:
   existing blaze that runs on this host, and none exists for x86-64. Either stay on a
   cargo-buildable base, or cross-build from an arm64 machine.
 
-Then rerun `fork/bootstrap.sh` and `fork/smoke.sh`, and update the tables above.
+Then rerun `fork/bootstrap.sh` and `fork/smoke.sh`, and update the tables above. A rebase
+rewrites the branch, so publish it with `git push --force-with-lease origin x86-64-linux` and
+`git push -f origin fork-base`.
