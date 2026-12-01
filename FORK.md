@@ -133,6 +133,25 @@ The status of each command on x86-64 Linux, at this branch's head (from `fork/sm
 | `run` | refused | same as `build` |
 | `test` | refused | `run_parent::isa()`: "code records are AArch64 and this machine is not" |
 
+### Before the backend: what stops `check` on a large Bevy workspace (measured 2026-12-01)
+
+A cold `check --workers 3` over an 819-package Bevy workspace exited 1 after 755 s, peaking at
+7.3 GiB, and left 3136 items unchecked. blaze fetched the registry crates itself and self-compiled
+51 build scripts and 31 of 33 proc-macro crates to wasm64. What stopped it, earliest first:
+
+1. **`pkg-config` build scripts** (`libudev-sys`, `alsa-sys`, `wayland-sys`, `x11-dl`): "the
+   command gave no pins for derived facts". Fact pins exist only for `aarch64-unknown-linux-gnu`
+   (`fact_pins.rs`, `linux_triple`). Behind that, the pinned pkg-config database is always empty.
+2. **`cc` build scripts** (`blake3`; `ring`, `aws-lc-sys` not reached): the pinned x64 clang in
+   `pins/clang.json` was never put on the shelf, and the x86-64 sysroot entry is `null`.
+3. **A build script that calls git** from a linked worktree: `NoRepository`.
+4. **Two proc-macro crates fail to self-compile** (`variadics_please`, `bevy_scene_macros`):
+   front-end gaps. A failed macro module does not visibly block its dependents.
+5. **Two borrow errors that look false** (a `thread::spawn` closure capturing an `impl Trait`
+   whose trait is `Send + 'static`), and two bodies refused with `CalleeValueUnknown`.
+
+Also: `check` has no `-p`; `rust-toolchain.toml` is ignored without a message.
+
 ### The remaining work (MULTI-DAY)
 
 These are ordered by dependency. Each item was read in code at the base.
