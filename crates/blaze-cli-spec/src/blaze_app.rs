@@ -71,7 +71,30 @@ const fn flag_rest(
     }
 }
 
+/// `check`'s flags: which members it checks (cargo's words: `-p`, `--workspace` with
+/// `--exclude`), then [`ANSWER_FLAGS`]'.
 const CHECK_FLAGS: &[ArgSpec] = &[
+    flag_multi("package", "package", Some('p'), "<name>", "Check only this package and what it depends on (repeatable)", false),
+    flag_bool("workspace", "workspace", None, "Check every member, even when given a member's folder", false),
+    flag_multi("exclude", "exclude", None, "<name>", "With --workspace: leave this package out (repeatable)", false),
+    flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", false),
+    flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", false),
+    flag_rest("fix", "fix", "[selector...]", "Apply fixes (id, code, path, or all)", false),
+    flag_bool("each", "each", None, "Report each body individually", false),
+    flag_bool("verbose", "verbose", Some('v'), "Print verbose diagnostic notes (including cfg-excluded files)", false),
+    flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
+    flag_value("status-every", "status-every", None, "<secs>", "Emit periodic progress lines", false),
+    flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
+    flag_value("origin", "origin", None, "<url|folder>", "Shared remote or folder record origin", false),
+    flag_value("origin-key", "origin-key", None, "<hex>", "Trusted Ed25519 public key for origin", false),
+    flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
+    flag_value("driver", "driver", None, "auto|ready|phases", "Incremental check driver", true),
+    flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
+];
+
+/// The flags of the commands that read the whole workspace's stored answer (`why`, and the
+/// hidden `engine-dry` and `engine-keys`): `check`'s without its member selection.
+const ANSWER_FLAGS: &[ArgSpec] = &[
     flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", false),
     flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", false),
     flag_rest("fix", "fix", "[selector...]", "Apply fixes (id, code, path, or all)", false),
@@ -134,6 +157,8 @@ const RUN_FLAGS: &[ArgSpec] = &[
 
 const TEST_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to test", false),
+    flag_bool("workspace", "workspace", None, "Test every member, even when given a member's folder", false),
+    flag_multi("exclude", "exclude", None, "<name>", "With --workspace: leave this package out (repeatable)", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to test", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
@@ -284,7 +309,7 @@ const COMMANDS: &[CommandSpec] = &[
         hidden: false,
         about: "Explain why a file or item was rechecked",
         usage_args: "<file[::item]> [options]",
-        flags: CHECK_FLAGS,
+        flags: ANSWER_FLAGS,
         accepts_passthrough: false,
     },
     CommandSpec {
@@ -374,7 +399,7 @@ const COMMANDS: &[CommandSpec] = &[
         hidden: true,
         about: "Dry-run the edit forward wake over the stored answer",
         usage_args: "<file> [options]",
-        flags: CHECK_FLAGS,
+        flags: ANSWER_FLAGS,
         accepts_passthrough: false,
     },
     CommandSpec {
@@ -383,7 +408,7 @@ const COMMANDS: &[CommandSpec] = &[
         hidden: true,
         about: "Print the stored answer's root and page keys",
         usage_args: "[options]",
-        flags: CHECK_FLAGS,
+        flags: ANSWER_FLAGS,
         accepts_passthrough: false,
     },
     CommandSpec {

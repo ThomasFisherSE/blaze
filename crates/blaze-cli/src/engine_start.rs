@@ -246,7 +246,13 @@ pub(crate) fn command(
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
     let select = match command {
-        Command::Test => run_package::Select { test_packages: packages.as_slice(), bin: flags.select.bin, ..run_package::Select::NONE },
+        Command::Test => run_package::Select {
+            test_packages: packages.as_slice(),
+            bin: flags.select.bin,
+            workspace: flags.select.workspace,
+            exclude: flags.exclude.as_slice(),
+            ..run_package::Select::NONE
+        },
         Command::Run | Command::Check => run_package::Select { test_packages: packages.as_slice(), ..flags.select },
     };
     let launch = program::Launch { fs, env, host, out, err, select, open: flags.open, grants: &flags.grants, args: &flags.program };

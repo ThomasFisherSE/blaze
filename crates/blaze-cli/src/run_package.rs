@@ -27,6 +27,9 @@
 //!   (cargo's `cargo run` in a virtual workspace with one binary). Else a refusal that lists
 //!   every package with a binary: "say which: `blaze run -p <name>`". For `test`, the
 //!   defaults are the root's `default-members`, else the root's package, else every member.
+//!   `test` and `check` take `--workspace` (every member, whatever folder was given) and, with
+//!   it, `--exclude <name>`; `check` given no `-p`, no member's folder and no `--exclude` checks
+//!   the whole workspace (engine_check.rs `check_scope`).
 //! - The binary: `--bin <name>` names one of the package's. Else its one binary. Else a
 //!   refusal that lists them: "say which: `--bin <name>`". For `test`, `--bin <name>` keeps
 //!   the selected packages that have that binary (its tests alone run: run_names.rs filters the
@@ -72,11 +75,16 @@ pub struct Select<'a> {
     /// The folder of the member the command was started in or given, relative to the root
     /// ([`Located::member`]); `""` at the root. With no `-p`, the selected package.
     pub member: &'a str,
+    /// `--workspace`: every member, whatever folder was given (`check` and `test`); never with
+    /// a `-p` (main.rs `parse_flags_in` refuses the two together).
+    pub workspace: bool,
+    /// Every `--exclude`: the members `--workspace` leaves out (only with it, as cargo takes it).
+    pub exclude: &'a [&'a str],
 }
 
 impl Select<'_> {
     /// Neither flag, at the root: the rule's defaults.
-    pub const NONE: Select<'static> = Select { package: None, bin: None, test_packages: &[], member: "" };
+    pub const NONE: Select<'static> = Select { package: None, bin: None, test_packages: &[], member: "", workspace: false, exclude: &[] };
 }
 
 /// Where the command's workspace is ([`locate`]).
@@ -165,6 +173,8 @@ pub enum PickError {
     NotAMember { dir: Owned, packages: Owneds },
     /// `blaze run` with more than one `-p`: it runs one program.
     SeveralPackages { asked: Owneds },
+    /// `--workspace` with an `--exclude` of every member: nothing is left to select.
+    AllExcluded { excluded: Owneds },
     /// `blaze test --bin <asked>`: no selected package has a binary `asked`; the binaries of
     /// the selected packages, each `package/bin`.
     TestBin { asked: Owned, bins: Owneds },
@@ -251,6 +261,11 @@ impl core::fmt::Display for PickError {
             PickError::SeveralPackages { asked } => {
                 write!(f, "`blaze run` runs one program, and was given more than one `-p`: ")?;
                 listed(f, asked)?;
+                write!(f, " ({rule})")
+            }
+            PickError::AllExcluded { excluded } => {
+                write!(f, "`--workspace` with every member excluded leaves nothing to select: ")?;
+                listed(f, excluded)?;
                 write!(f, " ({rule})")
             }
             PickError::TestBin { asked, bins } if bins.is_empty() => {
@@ -840,7 +855,14 @@ pub(crate) enum FastTestSelection<'f> {
 /// [`FastTestSelection::NeedsMembers`] whenever member manifests, `default-members`, `--bin`,
 /// `-p`, subdir `member`, or full layout error diagnostics are needed.
 pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<FastTestSelection<'f>, CliError> {
-    if !select.test_packages.is_empty() || select.bin.is_some() || !select.member.is_empty() {
+    if !select.test_packages.is_empty() || select.bin.is_some() || !select.exclude.is_empty() {
+        return Ok(FastTestSelection::NeedsMembers);
+    }
+    // `--workspace` with nothing left out is every member, whatever the root or folder.
+    if select.workspace {
+        return Ok(FastTestSelection::AllWorkspaceMembers);
+    }
+    if !select.member.is_empty() {
         return Ok(FastTestSelection::NeedsMembers);
     }
     let cx = cx.span("blaze test: root manifest fast selection");
@@ -900,8 +922,10 @@ pub(crate) struct TestSelection<'f> {
     pub(crate) total_members: usize,
 }
 
-/// The packages `blaze test` runs the tests of, with their optional `--bin` crate roots and the
-/// workspace's total member count. Every `-p` given, else the member the command was given
+/// The packages `blaze test` runs the tests of (and `blaze check` checks, when given a selection:
+/// engine_check.rs `check_scope`), with their optional `--bin` crate roots and the workspace's
+/// total member count. With `--workspace`, every member but each `--exclude` (each naming a
+/// member). Else every `-p` given, else the member the command was given
 /// ([`Select::member`]), else the root's `default-members`, else the root's package of a real
 /// workspace and every member of a virtual one. With `--bin <name>`, the selected packages that
 /// have that binary, at least one.
@@ -911,7 +935,16 @@ pub(crate) fn test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<
         let members = units.members.as_slice();
         let total_members = members.len();
         let mut selected = Vec::new_in(frame);
-        if !select.test_packages.is_empty() {
+        if select.workspace {
+            // Each `--exclude` names a member, else it is refused as `-p` is (cargo only warns).
+            for excluded in select.exclude {
+                named(members, excluded).map_err(CliError::RunPackage)?;
+            }
+            selected.extend(members.iter().filter(|member| !select.exclude.contains(&member.name.as_str())));
+            if selected.is_empty() {
+                return Err(CliError::RunPackage(PickError::AllExcluded { excluded: select.exclude.iter().map(|name| owned(name)).collect() }));
+            }
+        } else if !select.test_packages.is_empty() {
             for package in select.test_packages {
                 selected.push(named(members, package).map_err(CliError::RunPackage)?);
             }
@@ -1311,6 +1344,38 @@ mod tests {
             assert_eq!((located.at, located.member), ("ws", "b"));
             let tested = test_packages(cx, &located.root, Select { member: located.member, ..Select::NONE }, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
             assert_eq!(tested.as_slice(), ["b"]);
+        });
+    }
+
+    /// `blaze check`'s scope (engine_check.rs `check_scope`) by cargo's words over a virtual
+    /// root of `a` and `b`: no selection, `--workspace`, or every member is the whole workspace;
+    /// `-p a`, the folder `b`, `--workspace --exclude a` each scope to the members named (the
+    /// units `blaze test -p` checks); an `--exclude` naming no member, or of every member, is
+    /// refused by name. CONTROL: before `check` took a selection, every one of these was the
+    /// whole workspace (a folder) or refused at the command line (`-p`, `--workspace`).
+    #[test]
+    fn check_is_scoped_by_cargos_package_selection() {
+        use crate::engine_check::{CheckScope, check_scope};
+        let files = two_members();
+        started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
+            let root = fs.root();
+            let scope = |select: Select<'_>| -> Result<std::vec::Vec<std::string::String>, CliError> {
+                match check_scope(cx, &root, select, cx.frame())? {
+                    CheckScope::Whole => Ok(std::vec!["<whole>".into()]),
+                    CheckScope::Test { packages, bin: None, bin_roots: [] } => Ok(packages.iter().map(|name| (*name).into()).collect()),
+                    other => panic!("check's scope is whole or its members': {other:?}"),
+                }
+            };
+            let scoped = |select: Select<'_>| scope(select).unwrap_or_else(|error| panic!("{select:?}: {error}"));
+            assert_eq!(scoped(Select::NONE), ["<whole>"], "no selection");
+            assert_eq!(scoped(Select { test_packages: &["a"], ..Select::NONE }), ["a"], "-p a");
+            assert_eq!(scoped(Select { member: "b", ..Select::NONE }), ["b"], "the folder b");
+            assert_eq!(scoped(Select { test_packages: &["b", "a"], ..Select::NONE }), ["<whole>"], "every member");
+            assert_eq!(scoped(Select { member: "b", workspace: true, ..Select::NONE }), ["<whole>"], "--workspace in b's folder");
+            assert_eq!(scoped(Select { workspace: true, exclude: &["a"], ..Select::NONE }), ["b"], "--workspace --exclude a");
+            assert!(matches!(scope(Select { test_packages: &["zz"], ..Select::NONE }), Err(CliError::RunPackage(PickError::NoSuchPackage { .. }))));
+            assert!(matches!(scope(Select { workspace: true, exclude: &["zz"], ..Select::NONE }), Err(CliError::RunPackage(PickError::NoSuchPackage { .. }))));
+            assert!(matches!(scope(Select { workspace: true, exclude: &["a", "b"], ..Select::NONE }), Err(CliError::RunPackage(PickError::AllExcluded { .. }))));
         });
     }
 

@@ -18,7 +18,8 @@
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
-//! | `--grant`, `-p`/`--bin`, `--open`, `-- args` | REFUSED: `run`'s, never `check`'s |
+//! | `-p <name>`.., `--workspace`, `--exclude <name>`.., `[dir]` a member's folder | taken (engine_check.rs `check_scope`: the selected members and what they depend on are checked and reported; none of them, the whole workspace) |
+//! | `--grant`, `--bin`, `--open`, `-- args` | REFUSED: `run`'s, never `check`'s |
 //!
 //! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as
 //! [`crate::CliError::NotOnEngine`], naming the flag and why, before anything is read or
@@ -68,8 +69,8 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if !flags.grants.is_empty() || !flags.program.is_empty() {
         return Err(CliError::Usage("--grant and the words after -- are `blaze run`'s program's"));
     }
-    if flags.select != crate::run_package::Select::NONE {
-        return Err(CliError::Usage("-p and --bin choose `blaze run`'s or `blaze build`'s program"));
+    if flags.select.bin.is_some() {
+        return Err(CliError::Usage("--bin chooses `blaze run`'s or `blaze build`'s program; `blaze check -p <name>` checks a package"));
     }
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
