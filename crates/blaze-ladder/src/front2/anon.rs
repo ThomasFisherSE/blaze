@@ -172,32 +172,132 @@ pub fn self_typed(text: &str) -> bool {
     true
 }
 
-/// Whether `text` names `Self` or one of `params` (the generic parameters in scope) as an
-/// identifier: such an expression has no value at the head. A number's suffix (`1usize`) and
-/// its digits are one token, never an identifier.
+/// Whether `text` names `Self` or one of `params` (the generic parameters in scope): such an
+/// expression has no value at the head. Read by [`scope_words`]: `usize::MAX` names no
+/// parameter `MAX`.
 pub fn mentions(text: &str, params: &[(Name, u32)]) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
+    scope_words(text).any(|w| w == "Self" || names_one_of(w, params))
+}
+
+/// Whether the word `w` is the name of one of `params`.
+pub(super) fn names_one_of(w: &str, params: &[(Name, u32)]) -> bool {
+    params.iter().any(|(n, _)| *n == Name::of(w))
+}
+
+/// The words of the constant expression `text` that are looked up in scope: each path's FIRST
+/// segment (`T` in `T::BITS`, `<T as Tr>::N`, `size_of::<T>()`; a lone `N`), and a lifetime's
+/// name. The Reference, "Paths", "Paths in expressions": only a path's first segment is read
+/// in the scope it is written in; each later one is looked up in what the segment before it
+/// names, so `usize::MAX` names no parameter `MAX` (unsynn's `const MAX: usize = { usize::MAX
+/// }` default was refused "a constant expression over a generic parameter"). Not words: a
+/// later segment (after `::`), a field or method name (after one `.`; `..N` is a range over
+/// `N`), a number with its suffix (`1usize`), and anything inside a string, byte, C-string or
+/// char literal. Lexed over the text's own bytes; every word is an exact slice of `text`.
+pub fn scope_words(text: &str) -> impl Iterator<Item = &str> {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut i = 0usize;
+    // The token before is `::` or a single `.`: the next word is no path's first segment.
+    let mut after_sep = false;
+    core::iter::from_fn(move || {
+        while let Some(&c) = b.get(i) {
+            if c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == b'"' {
+                i = string_end(b, i + 1, 0);
+                after_sep = false;
+                continue;
+            }
+            if c == b'\'' {
+                after_sep = false;
+                match char_literal_end(b, i) {
+                    Some(end) => i = end,
+                    // A lifetime: its name is the word after the quote.
+                    None => i += 1,
+                }
+                continue;
+            }
+            if c == b':' && b.get(i + 1) == Some(&b':') {
+                i += 2;
+                after_sep = true;
+                continue;
+            }
+            if c == b'.' {
+                let run = b[i..].iter().take_while(|&&d| d == b'.').count();
+                i += run;
+                after_sep = run == 1;
+                continue;
+            }
+            if !word(c) {
+                i += 1;
+                after_sep = false;
+                continue;
+            }
+            let start = i;
+            while b.get(i).is_some_and(|&d| word(d)) {
+                i += 1;
+            }
+            // `word` splits only at ASCII bytes, so both ends are char boundaries.
+            let w = text.get(start..i)?;
+            // A literal's prefix: `b"..`, `b'..'`, `c"..`, `r".."`, `r#".."#`, `br`, `cr`.
+            let raw = matches!(w, "r" | "br" | "cr");
+            let hashes = if raw { b[i..].iter().take_while(|&&d| d == b'#').count() } else { 0 };
+            if (raw || matches!(w, "b" | "c")) && b.get(i + hashes) == Some(&b'"') {
+                i = string_end(b, i + hashes + 1, if raw { hashes + 1 } else { 0 });
+                after_sep = false;
+                continue;
+            }
+            if w == "b" && b.get(i) == Some(&b'\'') {
+                i = char_literal_end(b, i).unwrap_or(i + 1);
+                after_sep = false;
+                continue;
+            }
+            let later = core::mem::replace(&mut after_sep, false);
+            if later || c.is_ascii_digit() {
+                continue;
+            }
+            return Some(w);
+        }
+        None
+    })
+}
+
+/// The end of a string literal whose text starts at `from` (past its opening quote): past its
+/// closing quote, and past the `hashes - 1` `#` of a raw one (`hashes` is 0 for one with
+/// escapes). An unclosed literal ends the text.
+fn string_end(b: &[u8], mut from: usize, hashes: usize) -> usize {
+    while let Some(&c) = b.get(from) {
+        if hashes == 0 && c == b'\\' {
+            from += 2;
             continue;
         }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
+        if c == b'"' && (hashes == 0 || b[from + 1..].iter().take_while(|&&d| d == b'#').count() >= hashes - 1) {
+            return from + 1 + hashes.saturating_sub(1);
         }
-        if bytes[start].is_ascii_digit() {
-            continue;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries.
-        let Some(ident) = text.get(start..i) else { return true };
-        if ident == "Self" || params.iter().any(|(n, _)| *n == Name::of(ident)) {
-            return true;
-        }
+        from += 1;
     }
-    false
+    b.len()
+}
+
+/// The end of the char literal whose quote is at `at` (`'x'`, `'\n'`, `'\u{..}'`, `'é'`);
+/// `None` when the quote begins a lifetime (`'a` with no closing quote after one char).
+fn char_literal_end(b: &[u8], at: usize) -> Option<usize> {
+    let first = *b.get(at + 1)?;
+    if first == b'\\' {
+        // The escaped char (`'\''` too), then up to the closing quote (`'\u{..}'`).
+        let close = b.get(at + 3..)?.iter().position(|&d| d == b'\'')?;
+        return Some(at + 3 + close + 1);
+    }
+    // One char (its UTF-8 length from its first byte), then the closing quote.
+    let len = match first {
+        0xF0.. => 4,
+        0xE0.. => 3,
+        0xC0.. => 2,
+        _ => 1,
+    };
+    (b.get(at + 1 + len) == Some(&b'\'')).then_some(at + 2 + len)
 }
 
 /// The need key of the anonymous constant whose checker key is `key`: its first 16 bytes are
@@ -542,6 +642,31 @@ mod tests {
     use blaze_expand::origin_column::TextMark;
     use blaze_expand::{DefSite, Edition, Transparency};
     use blaze_id::CrateItemKey;
+
+    /// Only a path's first segment is read in scope: a later segment, a field, a method and
+    /// a literal's contents are never taken for the parameter of the same name, and a range's
+    /// end, a turbofish argument and a qualified path's type are.
+    #[test]
+    fn scope_words_are_first_segments_outside_literals() {
+        fn words(text: &str) -> std::vec::Vec<&str> {
+            scope_words(text).collect()
+        }
+        assert_eq!(words("usize::MAX"), ["usize"]);
+        assert_eq!(words("usize :: MAX"), ["usize"], "an expansion's text has spaces between tokens");
+        assert_eq!(words("{ ::core::usize::MAX }"), std::vec::Vec::<&str>::new());
+        assert_eq!(words("<T as Tr>::N + M"), ["T", "as", "Tr", "M"]);
+        assert_eq!(words("size_of::<T>() * 2usize"), ["size_of", "T"]);
+        assert_eq!(words("x.MAX + y.0.N + 0..N"), ["x", "y", "N"]);
+        assert_eq!(
+            words(r##"len("MAX\"N") + len(r#"N"#) + b'N' as u8 + 'N' as u8 + '\'' as u8 + c"N".len() + M"##),
+            ["len", "len", "as", "u8", "as", "u8", "as", "u8", "M"],
+        );
+        assert_eq!(words("&'a N"), ["a", "N"], "a lifetime's name is read, as before");
+        let params = [(Name::of("MAX"), 0u32)];
+        assert!(!mentions("{ usize::MAX }", &params), "unsynn's `const MAX: usize = {{ usize::MAX }}`");
+        assert!(mentions("MAX - 1", &params));
+        assert!(mentions("Self::MAX", &[]));
+    }
 
     #[test]
     fn anonymous_const_key_distinguishes_marked_roots_and_their_positions() {
