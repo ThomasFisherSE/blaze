@@ -130,3 +130,32 @@ fn a_discriminant_trap_says_the_value_it_read_and_the_enum() {
     let unknown = line.text();
     assert!(unknown.ends_with("took no arm"), "no value is said where the row knows none: {unknown}");
 }
+
+/// An x86-64 record's trap is said as the instruction it is (`ud1`, its code in the
+/// displacement) and the held register by its x86-64 name: `Held::Reg(1)` is `rcx`, read from
+/// the child's x86-64 registers. Before, every trap was said as `brk #..` and every register as
+/// `xN`, so an x86-64 run's line named an instruction and a register it does not have.
+#[test]
+fn an_x86_64_trap_is_said_as_ud1_with_the_registers_names() {
+    let inline = Inline::<8192>::new();
+    let erased = Erased::new(&inline);
+    let alloc = erased.handle();
+    let mut record = CodeRecord::for_arch(blaze_code::record::Arch::X86_64, alloc);
+    record.code.push(0x90);
+    record.code.extend_from_slice(&blaze_code::x64::trap(trap::UNREACHABLE));
+    record.traps.push(TrapRow { at: 1, kind: TrapKind::Discriminant, site: None, held: Held::Reg(1), subject: None });
+    let sealed = record.seal().expect("the record seals");
+    let mut bytes = Vec::new_in(alloc);
+    sealed.encode(&mut bytes);
+
+    let mut gpr = [0u64; 16];
+    gpr[1] = 0x3;
+    let regs = Regs::X86_64(blaze_launch::wire::fault::X86_64 { gpr, rip: 0x1001, rflags: 0x246 });
+    let at = Spot { placed: Placed::Code, symbol: Symbol(FUNCTION), record: RecordId([0x2d; 32]), offset: 1 };
+    let fault = Fault { signal: Signal::Ill, pc: Some(0x1001), at: Some(at), code: None, regs: Some(regs), address: 0x1001, touched: Some(at), write: None, callers: None };
+    let mut line = Line { bytes: [0; 2048], len: 0 };
+    write!(line, "{}", report(fault, &mut World, Some(Ok(&bytes)))).expect("the line fits");
+    let text = line.text();
+    assert!(text.contains(": `ud1` with code 0xff02: an `unreachable` reached"), "{text}");
+    assert!(text.contains("found no variant's discriminant: it read 0x3 (rcx)"), "{text}");
+}
