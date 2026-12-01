@@ -23,7 +23,7 @@
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
 use blaze_code::datum::DatumView;
-use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol};
+use blaze_code::record::{Arch, CodeView, Space, Symbol as CodeSymbol};
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set};
 use blaze_ids::{ContentId, Hasher};
@@ -1001,30 +1001,60 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
             _ => {}
         }
     }
-    // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
-    // system-register reads. Trailing read-only literal data at the end of `view.code()` need not
-    // be 4-byte-length-aligned, so `chunks_exact(4)` covers every executable instruction word.
-    if cfg!(target_arch = "aarch64") {
-        let (chunks, _) = view.code().as_chunks::<4>();
-        for &chunk in chunks {
-            let inst = u32::from_le_bytes(chunk);
-            // `svc #imm`: bits [31:21] == 0b11010100000, bits [4:0] == 0b00001
-            if (inst & 0xFFE0_001F) == 0xD400_0001 {
-                return Err(NotKept::Foreign);
-            }
-            // `mrs Xt, sysreg`: bits [31:20] == 0xD53
-            if (inst & 0xFFF0_0000) == 0xD530_0000 {
-                let sysreg = inst & 0xFFFF_FFE0;
-                match sysreg {
-                    // Thread pointers (`tpidr_el0` on Linux, `tpidrro_el0` on macOS) and arithmetic/FP flags.
-                    0xD53B_D040 | 0xD53B_D060 | 0xD53B_4200 | 0xD53B_4400 | 0xD53B_4420 => {}
-                    // Architectural timers (`cntfrq_el0`, `cntpct_el0`, `cntvct_el0`, `cntpctss_el0`, `cntvctss_el0`).
-                    0xD53B_E000 | 0xD53B_E020 | 0xD53B_E040 | 0xD53B_E0A0 | 0xD53B_E0C0 => {
-                        return Err(NotKept::Clock);
-                    }
-                    _ => return Err(NotKept::Foreign),
+    // The code is scanned as the instruction set the RECORD names (blaze-code record.rs `Arch`),
+    // never the host's: a record of either is scanned, and one the scan cannot read is not kept.
+    match view.arch() {
+        Arch::Arm64 => a64_code_purity(view.code()),
+        Arch::X86_64 => x64_code_purity(view.code()),
+    }
+}
+
+/// AArch64: 4-byte-aligned instruction words, checked for raw `svc` syscalls or impure `mrs`
+/// system-register reads. Trailing read-only literal data at the end of the code need not be
+/// 4-byte-length-aligned, so `as_chunks::<4>()` covers every executable instruction word.
+fn a64_code_purity(code: &[u8]) -> Result<(), NotKept> {
+    let (chunks, _) = code.as_chunks::<4>();
+    for &chunk in chunks {
+        let inst = u32::from_le_bytes(chunk);
+        // `svc #imm`: bits [31:21] == 0b11010100000, bits [4:0] == 0b00001
+        if (inst & 0xFFE0_001F) == 0xD400_0001 {
+            return Err(NotKept::Foreign);
+        }
+        // `mrs Xt, sysreg`: bits [31:20] == 0xD53
+        if (inst & 0xFFF0_0000) == 0xD530_0000 {
+            let sysreg = inst & 0xFFFF_FFE0;
+            match sysreg {
+                // Thread pointers (`tpidr_el0` on Linux, `tpidrro_el0` on macOS) and arithmetic/FP flags.
+                0xD53B_D040 | 0xD53B_D060 | 0xD53B_4200 | 0xD53B_4400 | 0xD53B_4420 => {}
+                // Architectural timers (`cntfrq_el0`, `cntpct_el0`, `cntvct_el0`, `cntpctss_el0`, `cntvctss_el0`).
+                0xD53B_E000 | 0xD53B_E020 | 0xD53B_E040 | 0xD53B_E0A0 | 0xD53B_E0C0 => {
+                    return Err(NotKept::Clock);
                 }
+                _ => return Err(NotKept::Foreign),
             }
+        }
+    }
+    Ok(())
+}
+
+/// x86-64: instructions are of any length and the scan decodes none, so it looks for the
+/// impure opcodes at EVERY byte: a match inside another instruction's immediate or displacement
+/// only leaves a pure test unkept (never the reverse), and every real occurrence is found. The
+/// thread pointer (`%fs`, a thread-local's base) is pure, as `tpidr_el0` is on AArch64.
+///
+/// - the clock: `rdtsc` (`0F 31`), `rdtscp` (`0F 01 F9`);
+/// - a system call: `syscall` (`0F 05`), `sysenter` (`0F 34`), `int 0x80` (`CD 80`);
+/// - the machine: `cpuid` (`0F A2`), `xgetbv` (`0F 01 D0`), `rdpmc` (`0F 33`), `rdpkru` (`0F 01
+///   EE`), and `rdrand`/`rdseed`/`rdpid` (`0F C7` with ModRM `mod = 11`, `reg` 6 or 7).
+fn x64_code_purity(code: &[u8]) -> Result<(), NotKept> {
+    for at in 0..code.len() {
+        let rest = &code[at..];
+        match *rest {
+            [0x0F, 0x31, ..] | [0x0F, 0x01, 0xF9, ..] => return Err(NotKept::Clock),
+            [0x0F, 0x05, ..] | [0x0F, 0x34, ..] | [0xCD, 0x80, ..] => return Err(NotKept::Foreign),
+            [0x0F, 0xA2, ..] | [0x0F, 0x01, 0xD0, ..] | [0x0F, 0x33, ..] | [0x0F, 0x01, 0xEE, ..] => return Err(NotKept::Foreign),
+            [0x0F, 0xC7, modrm, ..] if modrm >> 6 == 0b11 && matches!((modrm >> 3) & 7, 6 | 7) => return Err(NotKept::Foreign),
+            _ => {}
         }
     }
     Ok(())
@@ -2700,21 +2730,52 @@ mod tests {
         assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("clock_gettime"))), Err(NotKept::Clock));
         assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("open"))), Err(NotKept::Foreign));
 
-        if cfg!(target_arch = "aarch64") {
-            // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
-            let mut tls_code = Vec::new_in(alloc);
-            tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
-            tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
-            tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
+        // An AArch64 record is scanned as AArch64 on any host (before, only on an AArch64 one: an
+        // x86-64 host kept every AArch64 record's `svc` and timer reads as pure).
+        // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
+        let mut tls_code = Vec::new_in(alloc);
+        tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
+        tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
+        tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
 
-            // `mrs x0, cntvct_el0` -> Clock
-            assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
-            // `mrs x0, rndr` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
-            // `svc #0x80` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
-        }
+        // `mrs x0, cntvct_el0` -> Clock
+        assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
+        // `mrs x0, rndr` -> Foreign
+        assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        // `svc #0x80` -> Foreign
+        assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+    }
+
+    /// An x86-64 record is scanned as x86-64 (on any host): the clock, a system call and the
+    /// machine's own answers are not kept; the thread pointer and plain code are. Before, the scan
+    /// ran on an AArch64 host alone and read AArch64 words, so an x86-64 test that read `rdtsc`
+    /// or made a raw `syscall` was kept as pure.
+    #[test]
+    fn check_record_purity_scans_x86_64_records_as_x86_64() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let scan = |code: &[u8]| {
+            let mut rec = blaze_code::record::CodeRecord::for_arch(Arch::X86_64, alloc);
+            rec.code.extend_from_slice(code);
+            let sealed = rec.seal().expect("seal synthetic x86-64 CodeRecord");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            check_record_purity(&out)
+        };
+        // `mov rax, qword ptr fs:[0]` (the thread pointer), `push rbp; mov rbp, rsp; pop rbp; ret`.
+        assert_eq!(scan(&[0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x55, 0x48, 0x89, 0xE5, 0x5D, 0xC3]), Ok(()));
+        // `rdtsc`, `rdtscp`.
+        assert_eq!(scan(&[0x90, 0x0F, 0x31, 0xC3]), Err(NotKept::Clock));
+        assert_eq!(scan(&[0x0F, 0x01, 0xF9, 0xC3]), Err(NotKept::Clock));
+        // `syscall`, `int 0x80`.
+        assert_eq!(scan(&[0xB8, 0x27, 0, 0, 0, 0x0F, 0x05, 0xC3]), Err(NotKept::Foreign));
+        assert_eq!(scan(&[0xCD, 0x80, 0xC3]), Err(NotKept::Foreign));
+        // `cpuid`; `rdrand rax` (REX.W 0F C7 /6); `rdseed ecx` (0F C7 /7).
+        assert_eq!(scan(&[0x0F, 0xA2, 0xC3]), Err(NotKept::Foreign));
+        assert_eq!(scan(&[0x48, 0x0F, 0xC7, 0xF0, 0xC3]), Err(NotKept::Foreign));
+        assert_eq!(scan(&[0x0F, 0xC7, 0xF9, 0xC3]), Err(NotKept::Foreign));
+        // `cmpxchg16b [rdi]` (0F C7 /1, a memory operand) is no read of the machine.
+        assert_eq!(scan(&[0x48, 0x0F, 0xC7, 0x0F, 0xC3]), Ok(()));
     }
 
     #[test]
