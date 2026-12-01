@@ -8506,8 +8506,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.stats.calls_by_signature += 1;
             return Ok(());
         }
-        // An immutable local fn pointer initialized from a bounded tree of `FnDef` leaves (e.g.
-        // `let fun = const { if ... { f1 } else { f2 } }; fun(self)` in `core::iter::Filter::next_chunk`).
+        // A fn pointer traced to a bounded tree of `FnDef`/closure leaves (e.g. `let fun = const
+        // { if ... { f1 } else { f2 } }; fun(self)` in `core::iter::Filter::next_chunk`, or
+        // `passes[side](tick)` of `let passes: [fn(&mut T); 2] = [f1, f2]`).
         if self.call_through_fndef_local(c, args, dest, dest_ty, e)? {
             return Ok(());
         }
@@ -9507,6 +9508,26 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(false)
     }
 
+    /// Whether binding `p` is written neither `mut` nor `ref`/`ref mut`: its value is the one
+    /// it was bound to, and nothing in it is written in place.
+    fn binding_is_plain(&self, p: PatId) -> bool {
+        matches!(self.body.pats.get(p.ix()), Some(Pat::Bind { ann: blaze_typeck::BindAnn { by_ref: None, mutable: false }, .. }))
+    }
+
+    /// Whether `base[i]` indexes a builtin array or slice (through references): its result is
+    /// an element `base` holds, never what an `Index` impl of another type returns.
+    fn indexes_builtin(&self, base: ExprId) -> Result<bool, Refusal> {
+        let Ok(mut t) = self.adjusted_ty(base) else { return Ok(false) };
+        for _ in 0..16 {
+            match self.node(t, base)? {
+                PNode::Ref(_, inner) => t = inner,
+                PNode::Array(..) | PNode::Slice(_) => return Ok(true),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether local binding `p` is never assigned to or mutably borrowed anywhere in the body.
     fn local_is_immutable(&self, p: PatId) -> bool {
         for expr in self.body.exprs.iter() {
@@ -10125,21 +10146,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// If local binding `p` was introduced by `let p = callee(..);` where `callee` is a known
     /// item key, return that callee so a callable returned by it (e.g. `std::panic::take_hook()`)
     /// can read its declared output region column even when captured into a nested closure.
-    /// An immutable local fn pointer initialized from a bounded tree of `FnDef` and non-capturing
-    /// `Closure` leaves (including through `const { if ... }`, `match`, arrays/slices of tuples,
-    /// `for`-loops, and element-preserving iterator adapters such as `.iter().find_map(...)`):
+    /// A fn-pointer callee (a local, an element `passes[i]`, `passes.get(i).unwrap()`) traced to
+    /// a bounded tree of `FnDef` and non-capturing `Closure` leaves through plain immutable
+    /// bindings (including through `const { if ... }`, `match`, arrays/slices of tuples, builtin
+    /// indexing, `for`-loops, `enumerate`, and element-preserving adapters such as `.iter()`):
     /// enforces the call contract of EVERY leaf, which is sound because the runtime target is one
-    /// of them.
+    /// of them. Any form the trace does not know answers `false`.
     fn call_through_fndef_local(&mut self, c: ExprId, args: &[Val], dest: Place, dest_ty: TyD, e: ExprId) -> Result<bool, Refusal> {
-        let Expr::Local(p) = self.expr(c)? else { return Ok(false) };
         if dest_ty.wrap.is_some() || args.iter().any(|v| v.ty.wrap.is_some()) {
             return Ok(false);
         }
         let Ok(c_ty) = self.expr_ty(c) else { return Ok(false) };
         let Some((c_fp, _)) = self.peel_body_fn_ptr(TyD::of(c_ty), c)? else { return Ok(false) };
-        if !self.local_is_immutable(p) {
-            return Ok(false);
-        }
         #[derive(Clone, Copy)]
         enum CallableLeaf {
             FnDef(ItemKey, List),
@@ -10224,6 +10242,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 Expr::TupleField { base, index } if tidx.is_none() => stack.push((base, Some(index))),
+                // An element of a builtin array or slice (`passes[side](tick)`): one of the
+                // elements the base holds. A type of its own `Index` is not followed.
+                Expr::Index { base, .. } => {
+                    if !self.indexes_builtin(base)? {
+                        return Ok(false);
+                    }
+                    stack.push((base, tidx));
+                }
                 Expr::Call { callee: call_callee, args: call_args } => {
                     if let Some(&[only]) = self.body.expr_lists.get(call_args.range()) {
                         match self.expr_lang(call_callee) {
@@ -10242,6 +10268,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                     return Ok(false);
                 }
+                // `(index, item)`: the item is element 1 of what `enumerate` yields.
+                Expr::MethodCall { receiver, name, .. } if name == Name::of("enumerate") => match tidx {
+                    Some(1) => stack.push((receiver, None)),
+                    _ => return Ok(false),
+                },
                 Expr::MethodCall { receiver, name, .. } => {
                     let is_elem_preserving = name == Name::of("iter")
                         || name == Name::of("into_iter")
@@ -10251,14 +10282,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         || name == Name::of("rev")
                         || name == Name::of("skip")
                         || name == Name::of("take")
-                        || name == Name::of("filter");
+                        || name == Name::of("filter")
+                        // One element of the receiver, or the value an `Option` of one holds
+                        // (`passes.get(i).unwrap()(t)`).
+                        || name == Name::of("get")
+                        || name == Name::of("first")
+                        || name == Name::of("last")
+                        || name == Name::of("unwrap")
+                        || name == Name::of("expect");
                     if !is_elem_preserving {
                         return Ok(false);
                     }
                     stack.push((receiver, tidx));
                 }
                 Expr::Local(q) => {
-                    if !self.local_is_immutable(q) || visited_locals.scan_for(&q).is_some() {
+                    // A `mut` (or `ref`) binding's elements may be written in place (`fs[0] = g`,
+                    // `fs.iter_mut()`), which `local_is_immutable` does not see: not followed.
+                    if !self.binding_is_plain(q) || !self.local_is_immutable(q) || visited_locals.scan_for(&q).is_some() {
                         return Ok(false);
                     }
                     visited_locals.push(q);
