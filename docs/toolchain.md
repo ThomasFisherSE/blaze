@@ -129,7 +129,10 @@ are what hold blaze's behaviour to the nightly's.
 
 - A project that pins another toolchain (a stable release, an older nightly, in a
   rust-toolchain file, `rustup override` or `RUSTUP_TOOLCHAIN`) builds with blaze's. The pin is
-  not read: blaze runs nothing to learn what it names, and says nothing about the file.
+  not applied: blaze runs nothing to learn what it names. A `rust-toolchain` or
+  `rust-toolchain.toml` at the workspace's root is said, never ignored quietly: each `check`
+  prints one note naming the file, the channel it pins and blaze's own toolchain (blaze-cli
+  units.rs `INPUT_NOT_APPLIED`, which also names the cargo config keys blaze does not apply).
 - `edition` applies as cargo applies it. `rust-version` is read for resolving dependencies
   (cargo's `incompatible-rust-versions`), but v2 does not yet refuse a member whose
   `rust-version` is newer than blaze's Rust, as cargo does.

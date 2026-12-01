@@ -41,8 +41,26 @@ pub const TARGET_REFUSED: u16 = 15;
 /// `[workspace.metadata.blaze] std = "bstd"` requires bstd. Its arguments: the member's package
 /// name and its current Rust edition (`2015`, `2018`, `2021`, `2024`).
 pub const STD_NOT_BSTD: u16 = 49;
+/// The finding number of an input of the checkout that changes what cargo does and that blaze
+/// does not apply: a note on the root's units record, counted as nothing (`Told`), said on
+/// every check (rule 3: never ignored quietly). Its arguments: the file, the setting as written
+/// there, and what blaze does instead. The
+/// inputs ([`not_applied`]): the toolchain file ([`TOOLCHAIN_FILES`]: blaze builds with its own
+/// toolchain whatever a project pins, docs/toolchain.md), each cargo config key but `include`
+/// and the two `rustflags` (blaze-manifest rustflags.rs `RustflagsConfig::not_read`), and a
+/// root profile's `debug-assertions = false` (blaze's `cfg(debug_assertions)` is always on,
+/// blaze-world toolchain.rs `PROFILE`).
+pub const INPUT_NOT_APPLIED: u16 = 50;
+/// The toolchain files rustup reads in a project's folder, in its order: `rust-toolchain` is
+/// taken over `rust-toolchain.toml` when both are there. Each is a read of the layout, so making,
+/// editing or removing one lays the units again.
+const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
+/// The toolchain blaze checks and builds with, as `blaze toolchain` prints it.
+const PINNED_TOOLCHAIN: &str = include_str!("../../../pins/toolchain");
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
+/// The workspace root's manifest, at its root.
+const MANIFEST_NAME: &str = "Cargo.toml";
 
 /// 5: includes the workspace `[workspace.metadata.blaze] std` policy flag (`require_bstd`) for
 /// the member (rule 21); 4: a member's units list the units of each workspace member it depends
@@ -181,6 +199,7 @@ pub fn lay<'f, 'l>(
             member_deps = crate::unused_deps::extract_from_layout(&units, &paths, frame);
             let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
             let std_policy = parse_std_policy(root_text, &mut root_made, frame);
+            told_profiles(root_text, &mut root_made, frame);
             // With no dependency outside the workspace and the toolchain there is no graph:
             // the lock is not read (nothing in it can change the answer), so a stale one costs
             // nothing and a lock edit moves no key.
@@ -283,10 +302,72 @@ pub fn lay<'f, 'l>(
     // The cargo config's rustflags: its files are the layout's reads, so an edit to one moves the
     // units' source and lays the graph again (rule 21).
     let rustflags = crate::graph::rustflags_config(&cx, root, stamps, rows, heap, frame)?;
+    // What cargo would apply and blaze does not, each said (`INPUT_NOT_APPLIED`).
+    told_toolchain_file(&cx, root, stamps, rows, &mut root_made, frame)?;
+    told_config(&rustflags, &mut root_made);
     root_made.parts.sort_unstable_by_key(|part| part.name);
     root_made.parts.dedup_by_key(|part| part.name);
     root_made.out = parts_out(&root_made.parts);
     Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps })
+}
+
+/// [`INPUT_NOT_APPLIED`] for the toolchain file rustup would take at the root
+/// ([`TOOLCHAIN_FILES`]), naming the toolchain it pins and blaze's own. Each name is a read of the
+/// layout (`rows`), there or not. A file whose channel cannot be read is still said.
+fn told_toolchain_file(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, rows: &mut Rows<'_>, made: &mut Made<'_>, frame: &Frame) -> Result<(), CliError> {
+    let mut text = Bytes::new_in(frame, "a toolchain file");
+    for file in TOOLCHAIN_FILES {
+        if !sweep::read_manifest(cx, root, stamps, file, rows, &mut text)? {
+            continue;
+        }
+        let setting = toolchain_setting(core::str::from_utf8(text.as_slice()).unwrap_or(""), frame);
+        let why = bstd::mem::format_in!(frame, "blaze checks and builds with its own toolchain, {}, whatever a project pins (docs/toolchain.md)", PINNED_TOOLCHAIN.trim());
+        made.find(INPUT_NOT_APPLIED, (0, 0), &[file, "\x1f", setting, "\x1f", why.as_str()]);
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// What a toolchain file pins, as it writes it: its `[toolchain] channel`, else the one line of a
+/// legacy `rust-toolchain` that is not TOML, else `[toolchain]` (a file whose channel is not read
+/// is still said).
+fn toolchain_setting<'f>(text: &str, frame: &'f Frame) -> &'f str {
+    if let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame)
+        && let Some(channel) = doc.root().get("toolchain").and_then(|toolchain| toolchain.get("channel")).and_then(|channel| channel.as_str())
+    {
+        return bstd::mem::format_in!(frame, "channel = {channel:?}").into_bump_str();
+    }
+    let line = text.trim();
+    match !line.is_empty() && !line.contains(['\n', '=', '[']) {
+        true => &*frame.alloc_str(line),
+        false => "[toolchain]",
+    }
+}
+
+/// [`INPUT_NOT_APPLIED`] for each cargo config key blaze does not apply.
+fn told_config(config: &blaze_manifest::rustflags::RustflagsConfig<'_>, made: &mut Made<'_>) {
+    const WHY: &str = "of a cargo config blaze applies only `build.rustflags`, `target.<triple>.rustflags` and `include` (blaze-manifest rustflags.rs)";
+    for (file, key) in config.not_read() {
+        made.find(INPUT_NOT_APPLIED, (0, 0), &[file, "\x1f", key, "\x1f", WHY]);
+    }
+}
+
+/// [`INPUT_NOT_APPLIED`] for each `[profile.<name>] debug-assertions = false` of the root's
+/// manifest `text`, at its line: blaze's `cfg(debug_assertions)` is on in every unit. A manifest
+/// that is no TOML says nothing here: the layout refuses it by name.
+fn told_profiles(text: &str, made: &mut Made<'_>, frame: &Frame) {
+    let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame) else { return };
+    let Some(profiles) = doc.root().get("profile") else { return };
+    for profile in profiles.children() {
+        let Some(setting) = profile.get("debug-assertions") else { continue };
+        if setting.as_bool() != Some(false) {
+            continue;
+        }
+        let span = setting.span();
+        let at = (u32::try_from(span.start).unwrap_or(0), u32::try_from(span.end).unwrap_or(0));
+        let written = bstd::mem::format_in!(frame, "profile.{}.debug-assertions = false", profile.key());
+        made.find(INPUT_NOT_APPLIED, at, &[MANIFEST_NAME, "\x1f", written.as_str(), "\x1f", "`cfg(debug_assertions)` is on in every unit blaze checks and builds"]);
+    }
 }
 
 /// Emit `LeafKind::MacroFiles` (whole-package files digest) and `LeafKind::MacroFile`
@@ -1150,6 +1231,59 @@ mod tests {
         assert!(cfg.is_empty(), "{cfg:?}");
         assert_eq!(rows, [(".cargo/config".to_owned(), false), (".cargo/config.toml".to_owned(), false)]);
         assert_ne!(none, tokio);
+    }
+
+    /// The root's units say each input cargo would apply and blaze does not
+    /// (`INPUT_NOT_APPLIED`, a note): the toolchain file with the channel it pins and blaze's
+    /// own, each cargo config key but `rustflags` (one note a key), and a profile's
+    /// `debug-assertions = false` at its line. Both toolchain files are reads of the layout,
+    /// there or not, and editing the pin moves the units' source. CONTROL: the member alone
+    /// says nothing (before this, every one of these was ignored without a word).
+    #[test]
+    fn inputs_cargo_applies_and_blaze_does_not_are_said() {
+        let said = |files: &[(&str, &str)]| -> (std::vec::Vec<(u16, std::string::String)>, ContentId, std::vec::Vec<(std::string::String, bool)>) {
+            let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
+            for (path, text) in files {
+                root.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            }
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+            let findings = laid.root.findings.iter().map(|&(rule, _, _, at, to)| (rule, std::string::String::from_utf8(laid.root.messages[at..to].to_vec()).expect("utf-8"))).collect();
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let toolchain_rows = rows.rows.iter().filter(|leaf| rows.path(leaf).starts_with("rust-toolchain")).map(|leaf| (rows.path(leaf).to_owned(), !leaf.absent())).collect();
+            (findings, source, toolchain_rows)
+        };
+        let (none, plain, rows) = said(&MEMBER);
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(rows, [("rust-toolchain".to_owned(), false), ("rust-toolchain.toml".to_owned(), false)]);
+        let mut files = MEMBER.to_vec();
+        files[0].1 = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ndebug-assertions = false\n";
+        files.push(("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\ncomponents = [\"clippy\"]\n"));
+        files.push((".cargo/config.toml", "[env]\nFOO = \"bar\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n"));
+        let (told, pinned, _) = said(&files);
+        // Each finding's arguments, `\x1f` between them: the file, the setting, what blaze does.
+        let pin = format!("blaze checks and builds with its own toolchain, {}, whatever a project pins (docs/toolchain.md)", PINNED_TOOLCHAIN.trim());
+        let config = "of a cargo config blaze applies only `build.rustflags`, `target.<triple>.rustflags` and `include` (blaze-manifest rustflags.rs)";
+        let args = |parts: [&str; 3]| (INPUT_NOT_APPLIED, parts.join("\x1f"));
+        assert_eq!(
+            told,
+            [
+                args(["Cargo.toml", "profile.dev.debug-assertions = false", "`cfg(debug_assertions)` is on in every unit blaze checks and builds"]),
+                args(["rust-toolchain.toml", "channel = \"1.100.0\"", &pin]),
+                args([".cargo/config.toml", "env", config]),
+                args([".cargo/config.toml", "target.x86_64-unknown-linux-gnu.linker", config]),
+            ]
+        );
+        assert_ne!(plain, pinned);
+        // The legacy file, one line, is taken over the TOML one, as rustup takes it.
+        files.push(("rust-toolchain", "nightly-2025-01-01\n"));
+        let (told, legacy, _) = said(&files);
+        assert!(told.contains(&args(["rust-toolchain", "nightly-2025-01-01", &pin])), "{told:?}");
+        assert_ne!(legacy, pinned, "making a toolchain file moves the units' source");
     }
 
     /// tempo's `.cargo/config.toml` includes an optional `orb.toml`: absent, it is a row read
