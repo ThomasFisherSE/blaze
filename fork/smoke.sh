@@ -4,9 +4,9 @@
 # Each command's output goes to $BF/logs/smoke-<cmd>.log; a summary line per command is printed.
 set -uo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd -P)
-BF=${BF:-$(dirname "$src")}
+BF=${BF:-/mnt/fast-storage/blaze-fork}   # workspace for toolchain, target, store; outside the checkout
 fixture=${1:-$BF/fixtures/hello-x86}
-workers=${BLAZE_WORKERS:-3}   # 4 exceeds an 8 MiB RLIMIT_MEMLOCK on this desktop (FORK.md)
+workers=${BLAZE_WORKERS:-3}   # fewer io_uring rings: ENOMEM under memory fragmentation (FORK.md)
 mkdir -p "$BF/logs" "$BF/tmp"
 cd "$fixture"
 for cmd in check build "build --release" run test; do

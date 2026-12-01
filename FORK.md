@@ -33,7 +33,7 @@ on x86-64 Linux (see Verification), because no blaze runs on this host yet.
 
 | What | Where |
 |---|---|
-| Fork checkout (branch `main`) | `/mnt/fast-storage/blaze-fork/src` |
+| Fork checkout (branch `main`) | `~/dev/blaze` |
 | Isolated rustup and cargo (pinned nightly only) | `$BF/rustup`, `$BF/cargo-home` |
 | Stage-0 cargo outputs | `$BF/target` |
 | Stage-0 binaries | `$BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}` |
@@ -42,8 +42,9 @@ on x86-64 Linux (see Verification), because no blaze runs on this host yet.
 | Logs | `$BF/logs` |
 | Shell environment | `$BF/env.sh` |
 
-`$BF` is `/mnt/fast-storage/blaze-fork`. The owner's `~/.blaze`, `~/.cargo/bin/blaze`,
-`~/.rustup` and rustup default (`stable`) are not touched.
+`$BF` is `/mnt/fast-storage/blaze-fork`: everything large stays there, outside the checkout.
+The owner's `~/.blaze`, `~/.cargo/bin/blaze`, `~/.rustup` and rustup default (`stable`) are
+not touched.
 
 **v2's home comes from `HOME`, not `BLAZE_HOME`.** blaze-core `home::decide` reads only
 `HOME`, so isolation needs `HOME=$BF/home`.
@@ -136,20 +137,21 @@ the JIT launcher entirely.
 
 ## Host notes (this desktop)
 
-**`--workers 4` fails here; `--workers 3` works.** blaze's io_uring driver
-(blaze-core `uring.rs`: `ENTRIES` 4096, `COMPLETIONS` 16384, SQPOLL) costs about 1.5 MiB of
-locked memory per ring on this kernel (7.3). `RLIMIT_MEMLOCK` is 8 MiB soft and hard here.
-A raw `io_uring_setup` probe (`$BF/tools/uringprobe`) makes 5 such rings, then gets
-`ENOMEM`. With 4 workers, blaze stops with "io_uring_setup failed with ENOMEM". CI hides this
-by raising memlock to unlimited (`.github/actions/blaze`).
+**blaze can fail to start with "io_uring_setup failed with ENOMEM".** This is intermittent:
+the same `check --workers 3` has both failed and passed minutes apart. blaze-core `uring.rs`
+makes one SQPOLL ring per driver (`ENTRIES` 4096, `COMPLETIONS` 16384). Each needs roughly
+256–512 KiB of physically contiguous memory.
 
-Fixes for the host, both the owner's decision:
-
-- Raise the hard memlock limit, for example with a `limits.d` file at 64 MiB.
-- Keep `--workers 3`.
-
-A blaze-side fix would size rings from `RLIMIT_MEMLOCK` and the driver count. That is not
-done: upstream's rule is "no fallback", so it is a design call for upstream.
+- **The cause is most likely memory fragmentation, not `RLIMIT_MEMLOCK`.** On kernel 7.3 a raw
+  `io_uring_setup` probe (`$BF/tools/uringprobe 4096 16384 138`) made 64 such rings under the
+  8 MiB memlock limit. While `check` was failing, `/proc/buddyinfo` showed no free blocks of
+  1 MiB or more, and `compact_fail` was about half of `compact_stall`. An earlier reading
+  that "memlock allows about 5 rings" was taken under the same memory pressure and was wrong.
+- blaze's message suggests raising memlock. That doesn't apply on kernels from 5.12 on.
+- **What to do:** retry, or free memory or compact it (`echo 1 > /proc/sys/vm/compact_memory`, as
+  root). Fewer workers means fewer rings, so `--workers 3` fails less often than 4.
+- **A blaze-side fix is upstream's call:** smaller rings, or naming fragmentation in the
+  error. Retrying quietly would break its "no fallback" rule.
 
 **`std::env::consts::ARCH` does not build under blaze on any target.** `STD_ENV_ARCH` is
 not carried (see the comment above `STD_SCRIPT_CFG`). The fixture uses

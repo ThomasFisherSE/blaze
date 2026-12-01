@@ -4,11 +4,11 @@
 # cuts the toolchain shelf into an isolated blaze home, and leaves the user's ~/.blaze,
 # ~/.cargo, ~/.rustup and rustup default untouched.
 #
-# Usage: fork/bootstrap.sh            (from the checkout; BF defaults to the checkout's parent)
+# Usage: fork/bootstrap.sh            (BF defaults to /mnt/fast-storage/blaze-fork)
 # Output: $BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}, shelf in $BF/home/.blaze/v2/toolchain
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd -P)
-export BF=${BF:-$(dirname "$src")}
+export BF=${BF:-/mnt/fast-storage/blaze-fork}   # workspace for toolchain, target, store; outside the checkout
 export RUSTUP_HOME=$BF/rustup CARGO_HOME=$BF/cargo-home CARGO_TARGET_DIR=$BF/target
 export RUSTUP_TOOLCHAIN=$(cat "$src/pins/toolchain") CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 export TMPDIR=$BF/tmp PATH=$CARGO_HOME/bin:/usr/bin:/bin
