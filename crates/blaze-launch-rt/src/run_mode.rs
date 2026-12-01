@@ -423,7 +423,9 @@ pub enum RunModeError {
     ThreadLocalsFull,
     /// `pthread_key_create` failed with `errno`.
     ThreadKey { errno: i32 },
-    /// The thread-local root's offset uses bit 63, which the access sequence clears.
+    /// The thread-local root's offset from the thread pointer does not fit the descriptor's
+    /// root (blaze-code tls.rs `own_root`: 63 signed bits; AArch64's access sequence reads them
+    /// unsigned, so a negative one there too).
     TlsRoot { offset: u64 },
     /// The parent's inline bytes for `record` (`Down::Bytes`) are refused, for `why`
     /// (run_mode/received.rs).
@@ -553,7 +555,7 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::ThreadKey { errno } => write!(f, "the run's thread-local key: pthread_key_create failed with errno {errno}"),
             RunModeError::TlsRoot { offset } => {
-                write!(f, "the run's thread-local root is at offset {offset:#x}, which bit 63 of the descriptor's root cannot say")
+                write!(f, "the run's thread-local root is at offset {offset:#x} from the thread pointer, which the descriptor's root cannot say (63 signed bits; unsigned on AArch64)")
             }
             RunModeError::Sent { record, why } => {
                 write!(f, "the parent's bytes for record {} (run wire `Bytes`): {why}", Short(&record.0))
@@ -2944,6 +2946,8 @@ mod personality_tests;
 mod statics_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod thread_locals_x86_tests;
 
 #[cfg(test)]
 mod position_tests {

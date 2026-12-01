@@ -24,8 +24,27 @@ pub const DESC_VARS: i32 = 32;
 pub const DESC_BYTES: usize = 40;
 
 /// Bit 63 of the descriptor's `root`: the Linux form, where the root is the launcher's own
-/// thread-local and the getter stores the table's address there itself.
+/// thread-local and the getter stores the table's address there itself. The other 63 bits are
+/// the root's offset from the thread pointer as a 63-bit two's-complement number
+/// ([`own_root`], [`own_root_offset`]): above the thread pointer on AArch64 (TLS variant 1,
+/// so its access sequence clears the flag), below it on x86-64 (variant 2: the static TLS block
+/// ends at the thread pointer, so the offset is negative and the access sequence sign-extends
+/// the 63 bits).
 pub const ROOT_OWN: u64 = 1 << 63;
+
+/// The Linux form's `root` word for a root `offset` bytes from the thread pointer: [`ROOT_OWN`]
+/// set, the offset in the 63 bits below it. `None` when the offset does not fit 63 bits (no
+/// static TLS block is that far from its thread pointer; the caller refuses it by name).
+pub const fn own_root(offset: i64) -> Option<u64> {
+    let word = (offset as u64 & !ROOT_OWN) | ROOT_OWN;
+    if own_root_offset(word) == offset { Some(word) } else { None }
+}
+
+/// The offset from the thread pointer a Linux-form `root` word holds ([`own_root`]): its low 63
+/// bits, sign-extended.
+pub const fn own_root_offset(root: u64) -> i64 {
+    ((root << 1) as i64) >> 1
+}
 
 /// A `VarRow`'s fields: byte offsets, and its size.
 pub const ROW_SIZE: i32 = 0;
