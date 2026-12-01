@@ -1,0 +1,8 @@
+[package]
+name = "uringprobe"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+
+# Its own workspace: it sits inside blaze's checkout but is not a member.
+[workspace]

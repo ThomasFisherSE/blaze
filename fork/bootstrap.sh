@@ -4,14 +4,14 @@
 # cuts the toolchain shelf into an isolated blaze home, and leaves the user's ~/.blaze,
 # ~/.cargo, ~/.rustup and rustup default untouched.
 #
-# Usage: fork/bootstrap.sh            (BF defaults to /mnt/fast-storage/blaze-fork)
+# Usage: fork/bootstrap.sh            (everything goes in the checkout's ignored .fork/ and target/)
 # Output: $BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}, shelf in $BF/home/.blaze/v2/toolchain
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd -P)
-export BF=${BF:-/mnt/fast-storage/blaze-fork}   # workspace for toolchain, target, store; outside the checkout
-export RUSTUP_HOME=$BF/rustup CARGO_HOME=$BF/cargo-home CARGO_TARGET_DIR=$BF/target
-export RUSTUP_TOOLCHAIN=$(cat "$src/pins/toolchain") CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
-export TMPDIR=$BF/tmp PATH=$CARGO_HOME/bin:/usr/bin:/bin
+. "$src/fork/env.sh"   # BF=$src/.fork, isolated rustup/cargo, CARGO_TARGET_DIR=$src/target
+# Keep the workspace out of git on every branch (patch/* branches don't carry fork files).
+grep -qx '/.fork/' "$(git -C "$src" rev-parse --git-path info/exclude)" 2>/dev/null \
+  || echo '/.fork/' >> "$(git -C "$src" rev-parse --git-path info/exclude)"
 mkdir -p "$BF"/{logs,tmp,stage0,registry-cache,home/.blaze/v2/toolchain}
 log=$BF/logs
 

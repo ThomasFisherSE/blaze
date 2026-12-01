@@ -11,6 +11,30 @@ Keep project-specific dependencies, workarounds and tests (such as Big Pit) out 
 Upstream's AGENTS.md assumes a Mac and blaze building blaze. Here, stage-0 is built with cargo
 on x86-64 Linux (see Verification), because no blaze runs on this host yet.
 
+## Working here (read first)
+
+These override upstream's AGENTS.md and skills where they conflict.
+
+- **Machine:** a shared x86-64 Linux desktop, not a Mac.
+  - Source `. fork/env.sh` (bash) for every cargo build.
+  - Prefix builds with `nice -n 19` and keep `CARGO_BUILD_JOBS=4`.
+  - Run blaze as `HOME=$BF/home "$BF/stage0/blaze" <cmd> --workers 3`.
+  - Send cargo and blaze output to files in `$BF/logs`; never pipe it.
+  - Never touch `~/.blaze`, `~/.cargo/bin/blaze` or rustup's default toolchain.
+  - Leave no build running when you finish.
+- **Building blaze:** with cargo. Rebuild stage-0 with `fork/bootstrap.sh`. Run a crate's tests
+  with `cargo test --locked -p <crate>`. `blaze test` cannot run on x86-64 yet (status table
+  below). Upstream's no-cargo rule is the goal, not today's reality here.
+- **Getting a real project to build:**
+  - Run blaze against it from outside, like `fork/smoke.sh` does over the fixture. Never vendor the project into this repo.
+  - Every fix is generic, on a `patch/*` branch, with the smallest regression test that fails
+    without it.
+  - Keep project-specific code, workarounds and names out of blaze.
+  - Record findings in this file's status table and remaining-work list.
+- **Remotes:** push `main` and `patch/*` to `origin`, the owner's fork. Never open PRs or issues on, or
+  push to, `indexable-inc/blaze`. A PR tool that defaults to upstream is wrong here.
+- **Subagents:** ignore upstream's subagent and "lane" workflow unless the owner asks for it.
+
 ## Branches
 
 | Branch | Starts from | Holds |
@@ -26,7 +50,7 @@ on x86-64 Linux (see Verification), because no blaze runs on this host yet.
 - To propose one later, rebase that branch onto current upstream:
   `git rebase --onto upstream/main fork-base patch/<topic>`.
 - AGENTS.md is generated. Edit `INTRO` in `scripts/src/bin/rules.rs`, then run
-  `$BF/target/release/rules '{"command": "write", "root": "."}'`, which is built by cargo with
+  `target/release/rules '{"command": "write", "root": "."}'`, which is built by cargo with
   `-p scripts --bin rules`. It must stay at or under 140 lines.
 
 ## Layout on this machine
@@ -35,14 +59,15 @@ on x86-64 Linux (see Verification), because no blaze runs on this host yet.
 |---|---|
 | Fork checkout (branch `main`) | `~/dev/blaze` |
 | Isolated rustup and cargo (pinned nightly only) | `$BF/rustup`, `$BF/cargo-home` |
-| Stage-0 cargo outputs | `$BF/target` |
+| Stage-0 cargo outputs | `target/` (Cargo's default, already ignored upstream) |
 | Stage-0 binaries | `$BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}` |
 | Isolated blaze home (shelf, store) | `$BF/home` (blaze runs with `HOME=$BF/home`) |
-| Fixture (its own git repo, outside any workspace) | `$BF/fixtures/hello-x86` |
+| Fixture (its own `[workspace]`, not a member of blaze's) | `fork/fixtures/hello-x86` |
 | Logs | `$BF/logs` |
-| Shell environment | `$BF/env.sh` |
+| Shell environment (bash/zsh: `. fork/env.sh`) | `fork/env.sh` |
 
-`$BF` is `/mnt/fast-storage/blaze-fork`: everything large stays there, outside the checkout.
+`$BF` is the checkout's `.fork/`. Git ignores it through `.git/info/exclude` (`fork/bootstrap.sh`
+adds the line), so it stays ignored on `patch/*` branches too.
 The owner's `~/.blaze`, `~/.cargo/bin/blaze`, `~/.rustup` and rustup default (`stable`) are
 not touched.
 
@@ -143,7 +168,7 @@ makes one SQPOLL ring per driver (`ENTRIES` 4096, `COMPLETIONS` 16384). Each nee
 256–512 KiB of physically contiguous memory.
 
 - **The cause is most likely memory fragmentation, not `RLIMIT_MEMLOCK`.** On kernel 7.3 a raw
-  `io_uring_setup` probe (`$BF/tools/uringprobe 4096 16384 138`) made 64 such rings under the
+  `io_uring_setup` probe (`fork/tools/uringprobe`, run with `4096 16384 138`) made 64 such rings under the
   8 MiB memlock limit. While `check` was failing, `/proc/buddyinfo` showed no free blocks of
   1 MiB or more, and `compact_fail` was about half of `compact_stall`. An earlier reading
   that "memlock allows about 5 rings" was taken under the same memory pressure and was wrong.
@@ -160,7 +185,7 @@ not carried (see the comment above `STD_SCRIPT_CFG`). The fixture uses
 ## Verification
 
 ```sh
-. /mnt/fast-storage/blaze-fork/env.sh   # isolated toolchain and dirs; also sets HOME-free vars
+. fork/env.sh                            # isolated toolchain and dirs (bash/zsh)
 fork/bootstrap.sh                       # stage-0 (about 21 min cold at -j4, nice 19), shelf cut and checked
 fork/smoke.sh                           # check, build, build --release, run, test over the fixture
 # patch tests:
