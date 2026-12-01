@@ -17,7 +17,7 @@ use core::fmt::Display;
 
 use blaze_build_script::{
     fact_pins::{self, CLANG_GUEST_DIR, FactPinsError, OwnedPins, SYSTEM_VERSION_PLIST, UserlandError},
-    facts,
+    facts, sandbox_off,
 };
 use blaze_pins::CLANG_JSON;
 use blaze_ids::ContentId;
@@ -36,6 +36,7 @@ impl FactPins {
             clang_version_text: pins.clang_version_text.as_str().to_owned(),
             macos_product_version: pins.macos_product_version.as_str().to_owned(),
             macos_build_version: pins.macos_build_version.as_str().to_owned(),
+            host_pkg_config: None,
         }
     }
 
@@ -150,16 +151,22 @@ pub fn linux_pinned_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSet
 /// the derived facts' pins from the host's userland, read here; for a pinned Linux host, the
 /// derived facts' pins from `pins/clang.json` (no Apple userland); a read or a pin that fails stops
 /// the command naming it. Any other host gets [`SpawnSetting::off`] and each fact is refused by
-/// name at its spawn.
-pub fn command_spawn_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
-    if host.ends_with("-apple-darwin") {
+/// name at its spawn. `host_pkg_config`: `BLAZE_SANDBOX=off:pkg-config`'s program, found at the
+/// command's edge ([`crate::host_pkg_config::resolve`]), which then answers `pkg-config` in
+/// place of the pinned database; `None` keeps the sandbox whole.
+pub fn command_spawn_setting<'a>(host: &str, host_pkg_config: Option<&str>, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
+    let mut setting = if host.ends_with("-apple-darwin") {
         let text = read_apple_userland(alloc)?;
-        return pinned_setting(host, &text, alloc);
+        pinned_setting(host, &text, alloc)?
+    } else if fact_pins::is_pinned_linux(host) {
+        linux_pinned_setting(host, alloc)?
+    } else {
+        return Ok(SpawnSetting::off());
+    };
+    if let Some(pins) = &mut setting.pins {
+        pins.host_pkg_config = host_pkg_config.map(str::to_owned);
     }
-    if fact_pins::is_pinned_linux(host) {
-        return linux_pinned_setting(host, alloc);
-    }
-    Ok(SpawnSetting::off())
+    Ok(setting)
 }
 
 /// What a read subject says now, when it is a derived fact's.
@@ -219,10 +226,26 @@ fn fact_now_pinned(subject: &str, pins: Option<&FactPins>, alloc: Alloc<'_>) -> 
     }
     let mut lines = subject.split('\n');
     let head = lines.next().unwrap_or("");
+    // `BLAZE_SANDBOX=off:pkg-config`: the host's pkg-config asked again now, on this machine;
+    // with the opt-out off there is no answer now, so the script runs again (sandbox_off.rs).
+    if head == sandbox_off::HOST_PKG_CONFIG_HEAD {
+        let program = pins.and_then(|pins| pins.host_pkg_config.as_deref());
+        let asked = sandbox_off::parse_host_subject(subject, alloc);
+        let (Some(program), Some((env, args))) = (program, asked) else { return FactNow::Answer(None) };
+        return match crate::host_pkg_config::ask(program, &env, &args) {
+            Ok((code, stdout, stderr)) => FactNow::Answer(Some(reply_digest(code, &stdout, &stderr))),
+            Err(_) => FactNow::Answer(None),
+        };
+    }
     if !matches!(head, "pkg-config" | "sw_vers" | "cc-version") {
         return FactNow::NotAFact;
     }
     let Some(pins) = pins else { return FactNow::NoPins };
+    // With the opt-out on, a script's `pkg-config` is the host's, not the pinned database's: a
+    // pinned answer is not what it would get now.
+    if head == "pkg-config" && pins.host_pkg_config.is_some() {
+        return FactNow::Answer(None);
+    }
     let mut args: AVec<'_, &str> = Vec::new_in(alloc);
     for line in lines {
         args.push(line);

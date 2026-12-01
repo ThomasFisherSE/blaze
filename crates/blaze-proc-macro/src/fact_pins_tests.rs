@@ -8,7 +8,7 @@
 //! the spawn is refused by name. A fact read is reused only under the same pins (rule 21).
 //!
 //! Expected from `lanecheck.sh blaze-proc-macro test fact_pins`:
-//! `test blaze-proc-macro: exit 0; 3 passed, 0 failed`.
+//! `test blaze-proc-macro: exit 0; 4 passed, 0 failed`.
 
 use blaze_build_script::key::CMode;
 use blaze_own::AString;
@@ -64,6 +64,56 @@ fn fact_pins_libusb1_sys_pkg_config_is_answered_with_pins() {
     assert_eq!(FactNow::Answer(read.digest), fact_now(LIBUSB_SUBJECT, script.spawn_setting.pins.as_ref(), blaze_own::testing::heap().alloc()));
 }
 
+/// `BLAZE_SANDBOX=off:pkg-config`: the machine's pkg-config (here a stand-in script that prints
+/// its arguments and the one `PKG_CONFIG_*` variable it was given) answers, given only the
+/// script's `PKG_CONFIG_*` variables; the read is the host subject with the reply's digest, which
+/// the next command answers again equal; with the opt-out off that read has no answer, and with
+/// it on the pinned read has none (each turn reruns exactly the scripts that asked). Off, a
+/// pinned not-found names the opt-out on the script's stderr.
+#[test]
+fn sandbox_off_pkg_config_is_the_hosts_and_keyed_by_its_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    let alloc = blaze_own::testing::heap().alloc();
+    let dir = std::env::temp_dir().join(format!("blaze-sandbox-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let host = dir.join("pkg-config");
+    std::fs::write(&host, "#!/bin/sh\necho \"-lasound $* ${PKG_CONFIG_ALLOW_CROSS:-unset} ${HOME:-nohome}\"\n").expect("the stand-in");
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let host = host.to_str().expect("utf-8").to_owned();
+
+    let off = command_spawn_setting("x86_64-unknown-linux-gnu", None, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let on = command_spawn_setting("x86_64-unknown-linux-gnu", Some(&host), alloc).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(on, off);
+
+    let script_on = script(CMode::Deferred, None, on.clone());
+    let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script_on));
+    let alsa = ["pkg-config", "--libs", "alsa"];
+    sandbox.spawn(&shim(&alsa, false, &[(true, "PKG_CONFIG_ALLOW_CROSS", "1"), (true, "HOME", "/h")], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
+    let (code, stdout, _) = reply(&sandbox.reply);
+    assert_eq!((code, String::from_utf8(stdout).expect("utf-8").as_str()), (0, "-lasound --libs alsa 1 nohome\n"));
+    let subject = "pkg-config-host\n1\nPKG_CONFIG_ALLOW_CROSS=1\n--libs\nalsa";
+    let read = sandbox.reads.iter().find(|read| read.subject == subject).unwrap_or_else(|| panic!("the host read: {:?}", sandbox.reads));
+    assert_eq!(fact_now(subject, on.pins.as_ref(), alloc), FactNow::Answer(read.digest), "asked again equal");
+    assert_eq!(fact_now(subject, off.pins.as_ref(), alloc), FactNow::Answer(None), "off: no answer now");
+    assert_eq!(fact_now("pkg-config\n--libs\nalsa", on.pins.as_ref(), alloc), FactNow::Answer(None), "on: the pinned read moves");
+
+    let script_off = script(CMode::Deferred, None, off);
+    let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script_off));
+    sandbox.spawn(&shim(&alsa, false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
+    assert_eq!(reply(&sandbox.reply).0, 1);
+    assert!(String::from_utf8_lossy(&sandbox.stderr).contains("BLAZE_SANDBOX=off:pkg-config"), "{}", String::from_utf8_lossy(&sandbox.stderr));
+    // Off, a question the derived fact does not answer is refused naming the opt-out; on, the
+    // host answers it.
+    let libdir = ["pkg-config", "--variable=libdir", "xext"];
+    let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script_off));
+    let Err(stop) = sandbox.spawn(&shim(&libdir, false, &[], None, b"", [2, 2])) else { panic!("answered off: {:?}", sandbox.reply) };
+    assert!(stop.0.contains("BLAZE_SANDBOX=off:pkg-config"), "{}", stop.0);
+    let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script_on));
+    sandbox.spawn(&shim(&libdir, false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused on: {}", stop.0));
+    assert_eq!(reply(&sandbox.reply).0, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn fact_pins_none_is_refused_by_name() {
     let script = script(CMode::Deferred, None, SpawnSetting::off());
@@ -104,7 +154,7 @@ fn fact_pins_reads_are_answered_again_under_todays_pins() {
 #[test]
 fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers() {
     let alloc = blaze_own::testing::heap().alloc();
-    let setting = command_spawn_setting("aarch64-unknown-linux-gnu", alloc).unwrap_or_else(|e| panic!("{e}"));
+    let setting = command_spawn_setting("aarch64-unknown-linux-gnu", None, alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(setting, linux_pinned_setting("aarch64-unknown-linux-gnu", alloc).unwrap_or_else(|e| panic!("{e}")));
     let script = script(CMode::Deferred, None, setting);
     let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script));

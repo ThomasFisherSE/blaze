@@ -41,6 +41,8 @@ pub mod hook;
 #[cfg(feature = "runtime")]
 pub mod host;
 #[cfg(feature = "runtime")]
+pub mod host_pkg_config;
+#[cfg(feature = "runtime")]
 pub mod jobserver;
 #[cfg(feature = "runtime")]
 pub mod native_bridge;

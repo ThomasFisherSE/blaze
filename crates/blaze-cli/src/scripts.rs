@@ -408,6 +408,24 @@ fn held_bytes<'f>(bytes: &[u8], frame: &'f Frame) -> &'f [u8] {
     frame.alloc_slice_copy(bytes)
 }
 
+/// `BLAZE_SANDBOX` (`value`) read at the command's edge (rule 75; blaze-build-script
+/// `sandbox_off`): with `off:pkg-config`, this machine's pkg-config found on `path` (the
+/// command's `PATH`) and the choice printed, so it shows on every command it changes; unset, the
+/// sandbox is whole (`None`). A value not read, or no pkg-config found, is the words every build
+/// script of the command then fails with (rule 3).
+pub(crate) fn host_pkg_config_at_edge<'f>(value: Option<&str>, path: Option<&str>, frame: &'f Frame) -> Result<Option<&'f str>, &'f str> {
+    let off = blaze_build_script::sandbox_off::read(value).map_err(|why| said(frame, format_args!("{why}")))?;
+    if !off.pkg_config {
+        return Ok(None);
+    }
+    let program = blaze_proc_macro::host_pkg_config::resolve(path).map_err(|why| said(frame, format_args!("{why}")))?;
+    std::eprintln!(
+        "note: {}=off:pkg-config: build scripts' pkg-config is answered by this machine's {program}, OUTSIDE THE SANDBOX; its replies are in the scripts' keys, and their records describe this machine",
+        blaze_build_script::sandbox_off::VAR
+    );
+    Ok(Some(crate::work::held_str(&program, frame)))
+}
+
 /// Words held in `frame`.
 fn said<'f>(frame: &'f Frame, words: core::fmt::Arguments<'_>) -> &'f str {
     let text = bstd::mem::format_in!(frame, "{words}");
@@ -606,7 +624,17 @@ impl<'f> Scripts<'f> {
             let _cx = cx.span("scripts: each side's probe answers (library features listed) and the native runner");
             let mut features = CommandFeatures { cx, store: records, held: bstd::mem::Bytes::new_in(cx.frame(), "a library-features record") };
             blaze_world::script_setting::ScriptSetup::open_recorded(
-                blaze_world::script_setting::ScriptSetupOpts { world, target: host, macro_target: MACRO_TARGET, native: native_opts, alloc: alloc.clone() },
+                blaze_world::script_setting::ScriptSetupOpts {
+                    world,
+                    target: host,
+                    macro_target: MACRO_TARGET,
+                    native: native_opts,
+                    host_pkg_config: match env.host_pkg_config {
+                        Ok(program) => program.map(|program| crate::work::held_str(program, frame)),
+                        Err(words) => return Err(SetupError::Setting(crate::work::held_str(words, frame))),
+                    },
+                    alloc: alloc.clone(),
+                },
                 tool.0,
                 &mut features,
             )
