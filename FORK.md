@@ -33,7 +33,18 @@ These override upstream's AGENTS.md and skills where they conflict.
   - Record findings in this file's status table and remaining-work list.
 - **Remotes:** push `main` and `patch/*` to `origin`, the owner's fork. Never open PRs or issues on, or
   push to, `indexable-inc/blaze`. A PR tool that defaults to upstream is wrong here.
-- **Subagents:** ignore upstream's subagent and "lane" workflow unless the owner asks for it.
+- **Subagents:** a coordinator thread delegates work to child threads (owner, 2026-12-01).
+  - Each child works in its own git worktree, on `patch/*` branches cut from `fork-base`.
+  - A child sources the main checkout's `~/dev/blaze/fork/env.sh` (one shared toolchain and blaze
+    home), then sets `CARGO_TARGET_DIR` to a `target/` inside its own worktree.
+  - At most two children build at once. Only the coordinator merges into `main`, rebuilds
+    stage-0 and pushes.
+  - Upstream's "lane" workflow (one shared directory, `land.py`, PRs) still does not apply.
+- **Goal (owner, 2026-12-01):** `check`, `build`, `run` and `test` all work on a real Bevy
+  workspace, so blaze replaces cargo for local development there.
+- **Native build scripts** (`cc`, `cmake`): the fork may run them unsandboxed on the host behind
+  an explicit, named opt-out, on its own `patch/*` branch. Upstream's design is the micro-VM
+  sandbox, so that patch is not proposable as is.
 
 ## Branches
 
