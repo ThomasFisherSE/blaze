@@ -173,15 +173,7 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
     let ran = l.finish_held(ran);
     *log = l.b.take_log();
     ran?;
-    // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
-    // (`Lower::universal`), as closure.rs does.
-    for &(r, o) in l.uni.iter() {
-        match r {
-            Region::Static => externals.push((o, External::Static)),
-            Region::Param(i) => externals.push((o, External::OwnerParam(i))),
-            Region::Late { .. } => {}
-        }
-    }
+    crate::closure::push_maker_externals(&l, &mut externals);
     let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
     if l.local_ty.len() != flow.locals as usize {

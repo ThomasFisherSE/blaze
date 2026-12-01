@@ -232,6 +232,9 @@ impl Owner for Own<'_> {
         // No body type in these tables.
         None
     }
+    fn body_captures(&self, _: PTy) -> Option<&[crate::BodyCapture]> {
+        None
+    }
 }
 
 /// The recording double of the emit seam.
@@ -1619,6 +1622,7 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn clauses(&self) -> &[ClauseView<'_>] { &self.views }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn body_captures(&self, _: PTy) -> Option<&[crate::BodyCapture]> { None }
     }
 
     // Positive: caller has `Param(0): for<'a> Tr<&'a u8>`, callee demands `Param(0): Tr<&'x u8>`
@@ -1757,6 +1761,7 @@ fn implied_alias_outlives_from_owner_signature() {
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn sig(&self) -> Option<Typed<'_>> { self.sig }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn body_captures(&self, _: PTy) -> Option<&[crate::BodyCapture]> { None }
     }
 
     const SIG_COL: &[Region] = &[Region::Param(0), Region::Param(0)];
@@ -2249,6 +2254,7 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         fn param(&self, _p: u32) -> Option<Origin> { None }
         fn bound(&self, _p: u32, _trait_: ItemKey) -> Option<Typed<'_>> { None }
         fn body_params(&self, _body: PTy) -> Option<&[u32]> { None }
+        fn body_captures(&self, _body: PTy) -> Option<&[crate::BodyCapture]> { None }
         fn clauses(&self) -> &[ClauseView<'_>] {
             self.0
         }
@@ -2714,6 +2720,8 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
         fn param(&self, _: u32) -> Option<Origin> { None }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
+        // No capture: the closure's one own slot is its signature's.
+        fn body_captures(&self, _: PTy) -> Option<&[crate::BodyCapture]> { Some(&[]) }
         fn closure_sig(&self, ordinal: u32) -> Option<crate::ClosureSig<'_>> {
             (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: 1, col: P00 })
         }
@@ -2918,6 +2926,7 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn clauses(&self) -> &[ClauseView<'_>] { self.clauses }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn body_captures(&self, _: PTy) -> Option<&[crate::BodyCapture]> { None }
     }
     let multi_cv = [
         ClauseView { nth: 0, binders: 0, col: ColView::of(&c_other), outlives: None },

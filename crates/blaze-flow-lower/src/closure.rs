@@ -366,8 +366,23 @@ fn lower_closure_with_override<A: Allocator + Copy, F: Facts, R: crate::one_call
     let ran = l.finish_held(ran);
     *log = l.b.take_log();
     ran?;
-    // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
-    // (`Lower::universal`).
+    push_maker_externals(&l, &mut externals);
+    for p in l.param_origs.iter() {
+        externals.push((p.origin, External::Param(p.param)));
+    }
+    let stats = l.stats;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
+    Ok(ClosureFlow { lowered: Lowered { flow, stats, params, coarse: l.coarse.get() }, externals })
+}
+
+/// What a nested body's walk (a closure's, an async block's) met of its maker's regions, as
+/// externals: `'static` and the enclosing fn's lifetime parameters (`Lower::universal`), and
+/// each canonical higher-ranked `dyn for<..>` placeholder a call made (`dyn_bound_placeholders`:
+/// a capture `Box<dyn FnMut(&T)>` passed on equals one), so a requirement naming one is the
+/// maker's to prove, never a "hidden" region refused.
+pub(crate) fn push_maker_externals<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule>(l: &Lower<'_, '_, F, A, R>, externals: &mut Vec<(Origin, External), A>) {
     for &(r, o) in l.uni.iter() {
         match r {
             Region::Static => externals.push((o, External::Static)),
@@ -375,19 +390,11 @@ fn lower_closure_with_override<A: Allocator + Copy, F: Facts, R: crate::one_call
             Region::Late { .. } => {}
         }
     }
-    for p in l.param_origs.iter() {
-        externals.push((p.origin, External::Param(p.param)));
-    }
     for (idx, &o) in l.dyn_bound_placeholders.iter().enumerate() {
         if let Ok(ord) = u32::try_from(idx) {
             externals.push((o, External::DynPlaceholder(ord)));
         }
     }
-    let stats = l.stats;
-    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
-    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
-    let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
-    Ok(ClosureFlow { lowered: Lowered { flow, stats, params, coarse: l.coarse.get() }, externals })
 }
 
 /// The body of an `async fn` (`BodyView::coroutine` is `Some`) as its own flow, its `.await`s
