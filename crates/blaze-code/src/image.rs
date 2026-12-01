@@ -20,7 +20,7 @@ use blaze_ids::Hasher;
 use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, Vec};
 
 use crate::a64::{ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
-use crate::record::{CodeView, OWN_CODE, OWN_RELRO, PositionRow, SiteKind, Space, Symbol, Target};
+use crate::record::{Arch, CodeView, OWN_CODE, OWN_RELRO, PositionRow, SiteKind, Space, Symbol, Target};
 
 const FOLD_DOMAIN: &str = "blaze-code fold 1";
 
@@ -214,7 +214,7 @@ pub fn lay_out_positions<'a>(
         }
         for s in 0..m.record.sites() {
             let site = m.record.site(s);
-            if site.kind == SiteKind::Relro {
+            if site.kind.is_relro() {
                 continue;
             }
             let t = m.record.target(site.target as usize);
@@ -238,6 +238,26 @@ pub fn lay_out_positions<'a>(
         for s in 0..m.record.sites() {
             let site = m.record.site(s);
             let pc = code_at[i] + u64::from(site.at);
+            if site.kind.arch() == Arch::X86_64 {
+                // The segment's offsets are its addresses (it starts at 0 and moves whole), and
+                // the field at `pc` counts from its end (x64.rs).
+                if site.kind.is_relro() {
+                    let to = relro_at + relro_off[i] + u64::from(site.addend);
+                    crate::x64::direct(&mut code, pc, pc, site.kind, to, symbol)?;
+                    continue;
+                }
+                let t = m.record.target(site.target as usize);
+                match relaxed(t) {
+                    Some(home) => crate::x64::direct(&mut code, pc, pc, site.kind, home, symbol)?,
+                    None => {
+                        let Ok(index) = imports.binary_search(&t) else {
+                            unreachable!("every unrelaxed target was put in the import table above");
+                        };
+                        crate::x64::through_word(&mut code, pc, pc, site.kind, imports_at + 8 * index as u64, symbol)?;
+                    }
+                }
+                continue;
+            }
             if site.kind == SiteKind::Relro {
                 let to = relro_at + relro_off[i] + u64::from(site.addend);
                 let first = expect(&code, pc, ADRP, symbol, "adrp")?;

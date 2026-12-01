@@ -62,7 +62,7 @@ fn a_bad_held_value_or_subject_is_refused() {
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
     let x31 = TrapRow { at: 4, kind: TrapKind::Discriminant, site: None, held: Held::Reg(31), subject: None };
-    assert_eq!(sealed(&[x31], alloc).err(), Some(RecordError::HeldReg { at: 4, reg: 31 }));
+    assert_eq!(sealed(&[x31], alloc).err(), Some(RecordError::HeldReg { at: 4, reg: 31, arch: crate::record::Arch::Arm64 }));
 
     let row = TrapRow { at: 4, kind: TrapKind::Discriminant, site: None, held: Held::Reg(9), subject: Some(alignment_enum()) };
     let mut bytes = sealed(&[row], alloc).unwrap();

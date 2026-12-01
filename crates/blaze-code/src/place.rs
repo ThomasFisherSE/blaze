@@ -23,14 +23,14 @@ use core::fmt;
 
 use crate::a64::{ADD64, ADRP, BLR, LDR64, adrp, add_lo12, expect, ldr_lo12, write32};
 use crate::image::ImageError;
-use crate::record::{CodeView, OWN_CODE, OWN_RELRO, PositionPart, PositionRow, SiteKind, Space, Symbol, Target};
+use crate::record::{Arch, CodeView, OWN_CODE, OWN_RELRO, PositionPart, PositionRow, SiteKind, Space, Symbol, Target};
 
 /// What the run's table answers for a record's targets. The control thread implements it over
 /// its slot table; asking it a symbol first seen numbers a new slot whose word names its stub.
 pub trait Words {
-    /// The address of the 8-byte word a site of `target` loads. `call` is true for a
-    /// [`SiteKind::Call`] (a function's slot word) and false for a [`SiteKind::Load`] (for a
-    /// function, the word holding its entry thunk's address).
+    /// The address of the 8-byte word a site of `target` loads. `call` is true for a site that
+    /// calls through it ([`SiteKind::is_call`]: a function's slot word) and false for a load
+    /// (for a function, the word holding its entry thunk's address).
     fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError>;
     /// The value a relro word naming `target` holds, before its addend: a function's entry
     /// thunk, a static's or vtable's address, a thread-local's index in the run's thread-local
@@ -153,6 +153,20 @@ pub fn place_positions(
         let site = record.site(s);
         let off = u64::from(site.at);
         let pc = at.code + off;
+        if site.kind.arch() == Arch::X86_64 {
+            // The field's own address is `pc`; it counts from its end (x64.rs).
+            if site.kind.is_relro() {
+                crate::x64::direct(code, off, pc, site.kind, at.relro + u64::from(site.addend), symbol)?;
+                continue;
+            }
+            let target = record.target(site.target as usize);
+            let word = words.word(target, site.kind.is_call())?;
+            if word % 8 != 0 {
+                return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
+            }
+            crate::x64::through_word(code, off, pc, site.kind, word, symbol)?;
+            continue;
+        }
         let first = expect(code, off, ADRP, symbol, "adrp")?;
         if site.kind == SiteKind::Relro {
             let second = expect(code, off + 4, ADD64, symbol, "add")?;

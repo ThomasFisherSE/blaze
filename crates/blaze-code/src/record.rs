@@ -1,7 +1,8 @@
 //! One function instance's code record (run.md, "End state", "The code record"): the value
 //! blaze-keyed's `CodeRecord` (tag 27) holds.
 //!
-//! - `code`: AArch64 machine code and its pure read-only data, position-independent. It holds no
+//! - `code`: machine code of the record's architecture ([`Arch`]: AArch64 or x86-64) and its
+//!   pure read-only data, position-independent. It holds no
 //!   address: every reference outside the record is a [`Site`] that loads an import word, and
 //!   every address in data is a [`Word`] of the `relro` part.
 //! - `targets`: what the sites and words name, each a [`Target`] (a space and a symbol), sorted
@@ -34,6 +35,11 @@ use blaze_own::{AVec, Alloc, Vec};
 /// and `10` are blaze-tier's own forms (record/form.rs), so this form skips them and a record
 /// of one form is never read as another's. A record of an older form of this one is refused
 /// naming its form ([`DecodeError::Older`]) and rebuilt, never read (rule 26).
+///
+/// The head's architecture byte ([`Arch`]) took a byte every `bzcode09` record holds zero, and
+/// zero is [`Arch::Arm64`]: every record written before it is a record of this form and means
+/// what it meant, so the form keeps its number. A reader from before the byte refuses a record
+/// whose byte is not zero (it checked both bytes), so no x86-64 record is ever read as AArch64.
 pub const MAGIC: [u8; 8] = *b"bzcode09";
 
 /// The forms before [`MAGIC`] that were this record's: refused by name, never read.
@@ -123,7 +129,55 @@ pub struct Target {
     pub symbol: Symbol,
 }
 
-/// The instructions at a site, which the segment's layout completes.
+/// The instruction set a record's code is: its sites' kinds, its trap instruction and its
+/// frame word are this architecture's, and every layout completes it by this architecture's
+/// rules. The head's byte 14 (zero in every record before x86-64 had records, so those read as
+/// [`Arch::Arm64`], unchanged).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum Arch {
+    /// AArch64 (A64): sites are `adrp` pairs ([`crate::a64`]), traps `brk #imm16`.
+    Arm64 = 0,
+    /// x86-64: sites are rip-relative `disp32` fields ([`crate::x64`]), traps `ud1`.
+    X86_64 = 1,
+}
+
+impl Arch {
+    const ALL: [Arch; 2] = [Arch::Arm64, Arch::X86_64];
+
+    pub fn from_byte(byte: u8) -> Option<Arch> {
+        Arch::ALL.get(usize::from(byte)).copied()
+    }
+
+    /// The architecture's name as a target triple writes it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "aarch64",
+            Arch::X86_64 => "x86_64",
+        }
+    }
+
+    /// The highest general register a [`Held::Reg`] may name: `x30`, or `r15`.
+    const fn most_reg(self) -> u8 {
+        match self {
+            Arch::Arm64 => 30,
+            Arch::X86_64 => 15,
+        }
+    }
+
+    /// Whether a trap at code offset `at` is a whole trap instruction of `code_len` bytes of
+    /// code: a 4-aligned `brk`, or an x86-64 `ud1` ([`crate::x64::TRAP_LEN`] bytes) anywhere.
+    fn trap_fits(self, at: u32, code_len: u32) -> bool {
+        match self {
+            Arch::Arm64 => at % 4 == 0 && u64::from(at) + 4 <= u64::from(code_len),
+            Arch::X86_64 => u64::from(at) + crate::x64::TRAP_LEN <= u64::from(code_len),
+        }
+    }
+}
+
+/// The instructions at a site, which the segment's layout completes. The first three are
+/// AArch64's, the rest x86-64's ([`SiteKind::arch`]); a record holds only its own
+/// architecture's ([`RecordError::SiteArch`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
 pub enum SiteKind {
@@ -135,28 +189,79 @@ pub enum SiteKind {
     /// `adrp xN, r@PAGE` at `at`, `add xN, xN, r@PAGEOFF` at `at + 4`: the address of byte
     /// `addend` of this record's relro part. Its target is [`NO_TARGET`].
     Relro = 2,
+    /// x86-64 `mov r64, [rip + word]` whose `disp32` is at `at`: the target's import word's value
+    /// in the register, as [`SiteKind::Load`] ([`crate::x64`] says every x86-64 site's bytes).
+    RipLoad = 3,
+    /// x86-64 `call qword [rip + word]` whose `disp32` is at `at`: a call of a function through
+    /// its word, as [`SiteKind::Call`].
+    RipCall = 4,
+    /// x86-64 `jmp qword [rip + word]` whose `disp32` is at `at`: a tail call of a function
+    /// through its word, which reaches what a [`SiteKind::RipCall`] would.
+    RipJump = 5,
+    /// x86-64 `lea r64, [rip + r]` whose `disp32` is at `at`: the address of byte `addend` of
+    /// this record's relro part, as [`SiteKind::Relro`]. Its target is [`NO_TARGET`].
+    RipRelro = 6,
 }
 
 impl SiteKind {
-    const ALL: [SiteKind; 3] = [SiteKind::Load, SiteKind::Call, SiteKind::Relro];
+    const ALL: [SiteKind; 7] =
+        [SiteKind::Load, SiteKind::Call, SiteKind::Relro, SiteKind::RipLoad, SiteKind::RipCall, SiteKind::RipJump, SiteKind::RipRelro];
 
     fn from_byte(byte: u8) -> Option<SiteKind> {
         SiteKind::ALL.get(usize::from(byte)).copied()
     }
 
-    /// The bytes of code the site covers.
-    pub fn len(self) -> u32 {
+    /// The architecture whose instructions the site is.
+    pub const fn arch(self) -> Arch {
+        match self {
+            SiteKind::Load | SiteKind::Call | SiteKind::Relro => Arch::Arm64,
+            SiteKind::RipLoad | SiteKind::RipCall | SiteKind::RipJump | SiteKind::RipRelro => Arch::X86_64,
+        }
+    }
+
+    /// The bytes of code from `at` the site covers: AArch64's instructions, or x86-64's
+    /// `disp32` field (which ends its instruction).
+    pub const fn len(self) -> u32 {
         match self {
             SiteKind::Load | SiteKind::Relro => 8,
             SiteKind::Call => 12,
+            SiteKind::RipLoad | SiteKind::RipCall | SiteKind::RipJump | SiteKind::RipRelro => 4,
         }
+    }
+
+    /// The bytes before `at` the site's instruction holds (x86-64's prefix, opcode and ModRM
+    /// before the field); 0 for AArch64's, which start at `at`.
+    pub const fn head(self) -> u32 {
+        match self {
+            SiteKind::Load | SiteKind::Call | SiteKind::Relro => 0,
+            SiteKind::RipLoad | SiteKind::RipRelro => crate::x64::MOV_HEAD,
+            SiteKind::RipCall | SiteKind::RipJump => crate::x64::BRANCH_HEAD,
+        }
+    }
+
+    /// The offset one past the site's last byte (an x86-64 field ends its instruction, so this
+    /// is also where a call there returns to).
+    pub const fn end(self, at: u32) -> u64 {
+        at as u64 + self.len() as u64
+    }
+
+    /// Whether the site reaches its target's address in this record's relro part.
+    pub const fn is_relro(self) -> bool {
+        matches!(self, SiteKind::Relro | SiteKind::RipRelro)
+    }
+
+    /// Whether the site calls (or tail-calls) through the word it loads: the word is a
+    /// function's slot word, never its entry thunk's ([`crate::place::Words::word`]).
+    pub const fn is_call(self) -> bool {
+        matches!(self, SiteKind::Call | SiteKind::RipCall | SiteKind::RipJump)
     }
 }
 
 /// Instructions of the code that name a target (or the record's own relro part).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Site {
-    /// The first instruction's offset from the code's first byte (4-aligned).
+    /// The first instruction's offset from the code's first byte (4-aligned), or an x86-64
+    /// site's `disp32` field's ([`SiteKind::head`] bytes of its instruction before it).
     pub at: u32,
     pub kind: SiteKind,
     /// The target's index in the record's targets, or [`NO_TARGET`] for [`SiteKind::Relro`].
@@ -340,7 +445,8 @@ impl TrapKind {
 pub enum Held {
     /// Not known: the `brk` is not reached from one switch alone, or the value is not kept.
     Unknown,
-    /// In general register `xN` (`N` up to 30).
+    /// In general register `N`: AArch64's `xN` (`N` up to 30), x86-64's by its encoding number
+    /// (`rax` 0 .. `r15` 15).
     Reg(u8),
     /// In the 8 bytes at `sp + offset`.
     Stack(u32),
@@ -384,7 +490,8 @@ impl Subject {
 /// One `unreachable`'s `brk` in the code: WHICH construct it ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TrapRow {
-    /// The `brk`'s offset from the code's first byte (4-aligned).
+    /// The trap instruction's offset from the code's first byte (a 4-aligned `brk`, or an
+    /// x86-64 `ud1` anywhere: [`crate::x64::trap`]).
     pub at: u32,
     pub kind: TrapKind,
     /// The construct's place, item-relative (rule 71): the item whose text holds it (the body's
@@ -413,8 +520,6 @@ pub struct TrapSource {
 /// A [`TrapRow`]'s encoded site field meaning none.
 const NO_SITE: u32 = u32::MAX;
 
-/// The highest general register a [`Held::Reg`] names (`x30`).
-const MOST_REG: u8 = 30;
 
 /// Why a record was not sealed: the first broken rule, naming the offset it is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -425,6 +530,8 @@ pub enum RecordError {
     SiteOutside { at: u32, len: u32, code: u32 },
     /// A site's first instruction at `at` is not 4-aligned.
     SiteMisaligned { at: u32 },
+    /// The site at `at` is of `kind`, another architecture's than the record's `arch`.
+    SiteArch { at: u32, kind: SiteKind, arch: Arch },
     /// The site at `at` overlaps the one before it.
     SitesOverlap { at: u32 },
     /// A relro site at `at` addresses relro byte `addend`, past the relro part's `relro` bytes.
@@ -454,8 +561,8 @@ pub enum RecordError {
     TrapsTwice { at: u32 },
     /// A trap row's site names byte `NO_SITE`, the encoding's word for none.
     TrapSite { at: u32 },
-    /// A trap row's held value names register `reg`, past `x30`.
-    HeldReg { at: u32, reg: u8 },
+    /// A trap row's held value names register `reg`, past the architecture's last (`x30`, `r15`).
+    HeldReg { at: u32, reg: u8, arch: Arch },
     /// The `part`'s (`"code"` or `"relro part"`) alignment `align` (log2) is below its least
     /// ([`LEAST_CODE_ALIGN`], [`LEAST_RELRO_ALIGN`]) or past [`MOST_PART_ALIGN`].
     Align { part: &'static str, align: u8 },
@@ -466,7 +573,8 @@ impl fmt::Display for RecordError {
         match *self {
             RecordError::NoSuchTarget { at, target } => write!(f, "a code record's reference at {at} names target {target}, which the record does not list (run.md, \"The code record\")"),
             RecordError::SiteOutside { at, len, code } => write!(f, "a code record's site at {at} covers {len} bytes past its {code} bytes of code"),
-            RecordError::SiteMisaligned { at } => write!(f, "a code record's site at {at} is not on an instruction (4-aligned)"),
+            RecordError::SiteMisaligned { at } => write!(f, "a code record's site at {at} is not on an instruction (4-aligned on AArch64; after its instruction's head on x86-64)"),
+            RecordError::SiteArch { at, kind, arch } => write!(f, "a code record's site at {at} is an {} {kind:?} site in a record of {} code", kind.arch().name(), arch.name()),
             RecordError::SitesOverlap { at } => write!(f, "a code record's site at {at} overlaps the site before it"),
             RecordError::RelroOutside { at, addend, relro } => write!(f, "a code record's site at {at} addresses relro byte {addend}, past its {relro} relro bytes"),
             RecordError::WordOutside { at, relro } => write!(f, "a code record's relro word at {at} is past its {relro} relro bytes"),
@@ -489,7 +597,7 @@ impl fmt::Display for RecordError {
                 f,
                 "a code record's {part} asks an alignment of 2^{align}: below its least (code 2^{LEAST_CODE_ALIGN}, relro 2^{LEAST_RELRO_ALIGN}) or past a page (2^{MOST_PART_ALIGN})"
             ),
-            RecordError::HeldReg { at, reg } => write!(f, "a code record's trap row at {at} says register x{reg} holds the switched value, past x{MOST_REG}"),
+            RecordError::HeldReg { at, reg, arch } => write!(f, "a code record's trap row at {at} says register {reg} holds the switched value, past {}'s last ({})", arch.name(), arch.most_reg()),
         }
     }
 }
@@ -499,6 +607,10 @@ impl core::error::Error for RecordError {}
 /// A code record being built. Targets may be added in any order and more than once;
 /// [`CodeRecord::seal`] sorts, merges and renumbers them.
 pub struct CodeRecord<'a> {
+    /// The architecture of `code` (its sites, traps and frame word). [`CodeRecord::new_in`]
+    /// makes an AArch64 record, the one architecture every producer made before x86-64; an
+    /// x86-64 producer sets [`Arch::X86_64`] before the seal.
+    pub arch: Arch,
     pub code: AVec<'a, u8>,
     pub relro: AVec<'a, u8>,
     pub targets: AVec<'a, Target>,
@@ -524,8 +636,15 @@ pub struct CodeRecord<'a> {
 }
 
 impl<'a> CodeRecord<'a> {
+    /// An empty AArch64 record ([`CodeRecord::arch`]).
     pub fn new_in(alloc: Alloc<'a>) -> CodeRecord<'a> {
+        CodeRecord::for_arch(Arch::Arm64, alloc)
+    }
+
+    /// An empty record of `arch`'s code.
+    pub fn for_arch(arch: Arch, alloc: Alloc<'a>) -> CodeRecord<'a> {
         CodeRecord {
+            arch,
             code: Vec::new_in(alloc),
             relro: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
@@ -572,7 +691,7 @@ impl<'a> CodeRecord<'a> {
     /// sites and words sorted by offset, pads by start, names by symbol; every rule of the form
     /// checked once here, so a [`Sealed`] needs no check again (rule 74).
     pub fn seal(self) -> Result<Sealed<'a>, RecordError> {
-        let CodeRecord { code, relro, targets, mut sites, mut words, mut positions, frame, code_align, relro_align, mut pads, mut traps, names, text, alloc } = self;
+        let CodeRecord { arch, code, relro, targets, mut sites, mut words, mut positions, frame, code_align, relro_align, mut pads, mut traps, names, text, alloc } = self;
         if !(LEAST_CODE_ALIGN..=MOST_PART_ALIGN).contains(&code_align) {
             return Err(RecordError::Align { part: "code", align: code_align });
         }
@@ -600,31 +719,39 @@ impl<'a> CodeRecord<'a> {
         let code_len = code.len() as u32;
         let relro_len = relro.len() as u32;
         for site in sites.iter_mut() {
-            match site.kind {
-                SiteKind::Relro => {
-                    if site.target != NO_TARGET {
-                        return Err(RecordError::NoSuchTarget { at: site.at, target: site.target });
-                    }
-                    if u64::from(site.addend) >= u64::from(relro_len) {
-                        return Err(RecordError::RelroOutside { at: site.at, addend: site.addend, relro: relro_len });
-                    }
+            if site.kind.arch() != arch {
+                return Err(RecordError::SiteArch { at: site.at, kind: site.kind, arch });
+            }
+            if site.kind.is_relro() {
+                if site.target != NO_TARGET {
+                    return Err(RecordError::NoSuchTarget { at: site.at, target: site.target });
                 }
-                SiteKind::Load | SiteKind::Call => match renumber.get(site.target as usize) {
+                if u64::from(site.addend) >= u64::from(relro_len) {
+                    return Err(RecordError::RelroOutside { at: site.at, addend: site.addend, relro: relro_len });
+                }
+            } else {
+                match renumber.get(site.target as usize) {
                     Some(&new) => site.target = new,
                     None => return Err(RecordError::NoSuchTarget { at: site.at, target: site.target }),
-                },
+                }
             }
         }
         sites.sort_unstable_by_key(|s| s.at);
         let mut end = 0u64;
         for site in sites.iter() {
-            if site.at % 4 != 0 {
+            // An AArch64 site starts on an instruction; an x86-64 one's instruction starts
+            // `head` bytes before its field, inside the code.
+            let misaligned = match arch {
+                Arch::Arm64 => site.at % 4 != 0,
+                Arch::X86_64 => site.at < site.kind.head(),
+            };
+            if misaligned {
                 return Err(RecordError::SiteMisaligned { at: site.at });
             }
-            if u64::from(site.at) < end {
+            if u64::from(site.at - site.kind.head()) < end {
                 return Err(RecordError::SitesOverlap { at: site.at });
             }
-            end = u64::from(site.at) + u64::from(site.kind.len());
+            end = site.kind.end(site.at);
             if end > u64::from(code_len) {
                 return Err(RecordError::SiteOutside { at: site.at, len: site.kind.len(), code: code_len });
             }
@@ -671,7 +798,7 @@ impl<'a> CodeRecord<'a> {
         fits(traps.len(), "trap table")?;
         traps.sort_unstable_by_key(|t| t.at);
         for (i, trap) in traps.iter().enumerate() {
-            if trap.at % 4 != 0 || u64::from(trap.at) + 4 > u64::from(code_len) {
+            if !arch.trap_fits(trap.at, code_len) {
                 return Err(RecordError::TrapOutside { at: trap.at, code: code_len });
             }
             if i > 0 && traps[i - 1].at == trap.at {
@@ -681,9 +808,9 @@ impl<'a> CodeRecord<'a> {
                 return Err(RecordError::TrapSite { at: trap.at });
             }
             if let Held::Reg(reg) = trap.held
-                && reg > MOST_REG
+                && reg > arch.most_reg()
             {
-                return Err(RecordError::HeldReg { at: trap.at, reg });
+                return Err(RecordError::HeldReg { at: trap.at, reg, arch });
             }
         }
         // One form (rule 25): a subject's discriminants past the ones it keeps are 0.
@@ -725,6 +852,7 @@ impl<'a> CodeRecord<'a> {
         }
         fits(packed.len(), "names' text")?;
         Ok(Sealed(CodeRecord {
+            arch,
             code,
             relro,
             targets: sorted,
@@ -758,7 +886,8 @@ fn check_position_references<T>(
     if positions.is_empty() {
         return Ok(());
     }
-    let code = sites.map(|s| (PositionPart::Code, s.at, s.kind.len()));
+    // A site owns its instruction's head before `at` (x86-64's) as well as its own bytes.
+    let code = sites.map(|s| (PositionPart::Code, s.at.saturating_sub(s.kind.head()), s.kind.head() + s.kind.len()));
     let relro = words.map(|w| (PositionPart::Relro, w.at, 8));
     for (part, at, len) in code.chain(relro) {
         // A malformed reference could start within a position slot, so include the slot
@@ -788,7 +917,7 @@ impl<'a> Sealed<'a> {
         let start = out.len();
         out.extend_from_slice(&MAGIC);
         put32(out, r.frame);
-        out.extend_from_slice(&[r.code_align, r.relro_align, 0, 0]);
+        out.extend_from_slice(&[r.code_align, r.relro_align, r.arch as u8, 0]);
         let subjects = r.traps.iter().filter(|t| t.subject.is_some()).count();
         for count in [r.code.len(), r.relro.len(), r.targets.len(), r.sites.len(), r.words.len(), r.pads.len(), r.names.len(), r.text.len(), r.traps.len(), subjects, r.positions.len()] {
             put32(out, count as u32);
@@ -895,6 +1024,10 @@ pub enum DecodeError {
     Space { row: u32, byte: u8 },
     /// Site `row` has the kind byte `byte`.
     Kind { row: u32, byte: u8 },
+    /// The head's architecture byte names no [`Arch`].
+    Arch { byte: u8 },
+    /// Site `row` is of another architecture's kind than the record's.
+    SiteArch { row: u32, kind: SiteKind, arch: Arch },
     /// Trap row `row` has the kind byte `byte`.
     TrapKind { row: u32, byte: u8 },
     /// Trap row `row`'s held value is malformed: an unknown tag, or a register past `x30`.
@@ -911,7 +1044,7 @@ pub enum DecodeError {
     /// `bzcode05`, which held no part alignments): never read, rebuilt (rule 26).
     Older { form: [u8; 8] },
     /// The head's `part` alignment `align` (log2) is outside what [`CodeRecord::seal`] allows,
-    /// or the two bytes after the alignments are not zero (`align` is then the first such byte).
+    /// or the byte after the architecture's is not zero (`align` is then that byte).
     Align { part: &'static str, align: u8 },
 }
 
@@ -937,6 +1070,10 @@ impl fmt::Display for DecodeError {
             DecodeError::Length { need, have } => write!(f, "a code record's head counts {need} bytes; it has {have}"),
             DecodeError::Space { row, byte } => write!(f, "a code record's target {row} has the unknown space {byte}"),
             DecodeError::Kind { row, byte } => write!(f, "a code record's site {row} has the unknown kind {byte}"),
+            DecodeError::Arch { byte } => write!(f, "a code record's head names the unknown architecture {byte} (0 is AArch64, 1 x86-64)"),
+            DecodeError::SiteArch { row, kind, arch } => {
+                write!(f, "a code record's site {row} is an {} {kind:?} site in a record of {} code", kind.arch().name(), arch.name())
+            }
         }
     }
 }
@@ -945,7 +1082,7 @@ impl core::error::Error for DecodeError {}
 
 /// An encoded record read in place. Layout (little-endian; every section starts 8-aligned from
 /// the record's first byte): `MAGIC`; `frame: u32`, `code_align: u8`, `relro_align: u8` (log2
-/// of each part's placement alignment), two zero bytes; eleven `u32` counts (code
+/// of each part's placement alignment), `arch: u8` ([`Arch`]), a zero byte; eleven `u32` counts (code
 /// bytes, relro bytes, targets, sites, words, pads, names, text bytes, traps, subjects,
 /// positions) and four zero bytes; the
 /// code; the relro part; targets (space `u8`, 7 zero bytes, symbol 32); sites (`at: u32`, kind
@@ -959,6 +1096,7 @@ impl core::error::Error for DecodeError {}
 #[derive(Clone, Copy)]
 pub struct CodeView<'b> {
     bytes: &'b [u8],
+    arch: Arch,
     frame: u32,
     code_align: u8,
     relro_align: u8,
@@ -1048,8 +1186,11 @@ impl<'b> CodeView<'b> {
         if !(LEAST_RELRO_ALIGN..=MOST_PART_ALIGN).contains(&relro_align) {
             return Err(DecodeError::Align { part: "relro part", align: relro_align });
         }
-        if let Some(&byte) = bytes[14..16].iter().find(|&&b| b != 0) {
-            return Err(DecodeError::Align { part: "head's zero bytes", align: byte });
+        let Some(arch) = Arch::from_byte(bytes[14]) else {
+            return Err(DecodeError::Arch { byte: bytes[14] });
+        };
+        if bytes[15] != 0 {
+            return Err(DecodeError::Align { part: "head's zero bytes", align: bytes[15] });
         }
         let count = |i: usize| get32(bytes, 16 + 4 * i) as usize;
         let lens = [
@@ -1096,7 +1237,7 @@ impl<'b> CodeView<'b> {
                 return Err(DecodeError::TrapKind { row: row as u32, byte });
             }
             let (tag, reg) = (traps[row * TRAP_ROW + 5], traps[row * TRAP_ROW + 6]);
-            if tag > 2 || (tag == 1 && reg > MOST_REG) {
+            if tag > 2 || (tag == 1 && reg > arch.most_reg()) {
                 return Err(DecodeError::Held { row: row as u32 });
             }
         }
@@ -1118,11 +1259,14 @@ impl<'b> CodeView<'b> {
         }
         for row in 0..count(3) {
             let byte = sites[row * SITE_ROW + 4];
-            if SiteKind::from_byte(byte).is_none() {
+            let Some(kind) = SiteKind::from_byte(byte) else {
                 return Err(DecodeError::Kind { row: row as u32, byte });
+            };
+            if kind.arch() != arch {
+                return Err(DecodeError::SiteArch { row: row as u32, kind, arch });
             }
         }
-        let view = CodeView { bytes, frame, code_align, relro_align, code, relro, targets, sites, words, pads, traps, subjects, positions, names, text };
+        let view = CodeView { bytes, arch, frame, code_align, relro_align, code, relro, targets, sites, words, pads, traps, subjects, positions, names, text };
         check_position_references(
             positions,
             |row| (row[24], get32(row, 20)),
@@ -1146,6 +1290,11 @@ impl<'b> CodeView<'b> {
     /// The whole encoding: equal records are equal bytes.
     pub fn bytes(&self) -> &'b [u8] {
         self.bytes
+    }
+
+    /// The architecture of the code ([`Arch`]): which rules complete its sites.
+    pub fn arch(&self) -> Arch {
+        self.arch
     }
 
     pub fn frame(&self) -> u32 {

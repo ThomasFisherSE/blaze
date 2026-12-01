@@ -3,6 +3,7 @@
 //! | module | what |
 //! |---|---|
 //! | [`a64`] | the AArch64 instructions a layout completes at a site (`adrp`, `ldr`, `add`, `bl`), in one home for the segment and blaze-export |
+//! | [`x64`] | the x86-64 instructions a layout completes at a site (a rip-relative `disp32` of `mov`, `lea`, `call`, `jmp`, and their direct forms) and x86-64's trap (`ud1` with its code), in one home |
 //! | [`record`] | one function instance's code record: position-independent code, a relro part, its targets by (space, symbol), its sites and words, its frame word and landing pads; sealed into one canonical form, encoded, read in place |
 //! | [`unwind`] | the record's unwind rows: what the frame word and the landing pads mean, read in place and checked |
 //! | [`eh`] | the bytes a platform's unwinder reads for one placed record: a CIE, its FDE and the LSDA, as the pinned library's personality routine parses them |
@@ -30,6 +31,7 @@ pub mod tls;
 pub mod trap;
 pub mod unwind;
 pub mod eh;
+pub mod x64;
 
 #[cfg(test)]
 mod datum_tests;
@@ -45,3 +47,5 @@ mod record_held_tests;
 mod record_trap_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod x64_tests;
