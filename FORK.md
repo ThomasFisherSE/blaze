@@ -1,0 +1,172 @@
+# Local fork: native x86-64 Linux
+
+A personal, **local-only** fork of `indexable-inc/blaze`. It is a project-agnostic proof of
+concept that fixes the Blaze problems the owner actually hits, starting with native
+x86-64 Linux on the owner's desktop. Nothing here is pushed or proposed yet.
+
+Keep project-specific dependencies, workarounds and tests (such as Big Pit) out of this branch.
+Everything in this file and in `fork/` is fork-only bookkeeping. Each patch commit stands alone
+and can be proposed upstream on its own.
+
+## Layout on this machine
+
+| What | Where |
+|---|---|
+| Fork checkout (branch `x86-64-linux`) | `/mnt/fast-storage/blaze-fork/src` |
+| Isolated rustup and cargo (pinned nightly only) | `$BF/rustup`, `$BF/cargo-home` |
+| Stage-0 cargo outputs | `$BF/target` |
+| Stage-0 binaries | `$BF/stage0/{blaze,blaze-launcher,blaze-fact-shim}` |
+| Isolated blaze home (shelf, store) | `$BF/home` (blaze runs with `HOME=$BF/home`) |
+| Fixture (its own git repo, outside any workspace) | `$BF/fixtures/hello-x86` |
+| Logs | `$BF/logs` |
+| Shell environment | `$BF/env.sh` |
+
+`$BF` is `/mnt/fast-storage/blaze-fork`. The owner's `~/.blaze`, `~/.cargo/bin/blaze`,
+`~/.rustup` and rustup default (`stable`) are not touched.
+
+**v2's home comes from `HOME`, not `BLAZE_HOME`.** blaze-core `home::decide` reads only
+`HOME`, so isolation needs `HOME=$BF/home`.
+
+## Upstream base
+
+- Remote `upstream` is `https://github.com/indexable-inc/blaze.git`. Its push URL is
+  `DISABLED--read-only-upstream`, so a push fails.
+- The base is tag **`v0.20261127.0`**, commit `d4aa9b55df87bf41271804b47c087306e48b1dda`,
+  dated 2026-11-27. The local tag `fork-base` points at it.
+- Why this base:
+  - It is upstream's "Latest" (stable) release.
+  - It is the last release seeded by a plain `cargo +nightly-2026-10-27 build`
+    (release.yaml's "Temporary seed build"). Every later release is built only by a previous
+    blaze, and no x86-64 blaze exists to start that chain.
+  - It already contains PR #2338 (`b02b176f1`, the x86-64 Sota backend).
+  - As of 2026-12-01, upstream `main` (`6ccd12aa9`, 2026-11-29, about 1,400 commits later)
+    has not had a green `blaze` gate run in its last 200 runs.
+- At survey time, upstream/main was `6ccd12aa99b0c70890c699aa4feb8dc712295ff3`.
+
+## What upstream already has, and what it lacks (surveyed 2026-12-01)
+
+What upstream has:
+
+- `crates/blaze-emit/src/sota/{x86_64.rs,enc_x64.rs}` and `table_gen/x86_64.rs`: an
+  x86-64 machine-code emitter, reachable only from its unit tests. No commit after the base
+  touches these files.
+- `site/install.sh` maps x86_64 Linux to an `x86_64-unknown-linux-gnu` archive. The 11-27
+  releases publish none: they ship arm64 only (`b0f2631d8`).
+
+Linux-generic upstream commits after the base that are worth taking when those paths are
+reached:
+
+- `d44ca426e`: `DT_NEEDED libm.so.6` in the launcher and ELF exports.
+- `bccf3c4aa`: `.init_array` statics.
+- `8cd860408`: NixOS glibc sysroot.
+- `b0d5c65ae`: `--build-id=sha1`.
+
+No upstream commit claims, or tests, x86-64 Linux end to end.
+
+The status of each command on x86-64 Linux, at this branch's head (from `fork/smoke.sh`):
+
+| Command | Result | Where it stops |
+|---|---|---|
+| `check` | **works**: 0 errors, and a planted type error is reported (E0308) | |
+| `build` (JIT default) | refused | `engine_native.rs image_for`: blaze-native `Platform` is `{MacosArm64, LinuxArm64}` |
+| `build --release` | refused | `engine_export.rs host_platform()` is arm64 only |
+| `run` | refused | same as `build` |
+| `test` | refused | `run_parent::isa()`: "code records are AArch64 and this machine is not" |
+
+### The remaining work (MULTI-DAY)
+
+These are ordered by dependency. Each item was read in code at the base.
+
+1. **A record format for x86-64.** `blaze-code` `SiteKind` (Load, Call, Relro) encodes
+   only AArch64 `adrp`/`ldr`/`blr` sequences. x86-64 needs RIP-relative GOT load, call and
+   `lea` site kinds, and the record must carry its architecture.
+2. **Emit records for `Machine { arch: X86_64 }`.**
+   - `emit_sota_record_for_machine_with_abi` (sota/mod.rs) always runs the AArch64 core and
+     falls back to the AArch64 Reference emitter. It ignores `machine.arch`.
+   - `x86_64::emit_sota_x64` emits `Pc32`/`GotPc32`, which the bzcode08 placer refuses
+     (blaze-tier `record/place.rs`).
+   - What's needed: an x86-64 record adapter, then thread an arch through
+     `blaze_emit::Isa`, `run_parent::isa()`, `code_records::{triple, export_machine}`
+     (which hard-code Arm64), and the code key.
+   - The Reference tier, which makes every JIT entry and is every export fallback, is
+     AArch64 only. x86-64 needs a fallback of its own, or a refusal by name.
+3. **The ELF writer.**
+   - `blaze-export`: add `Platform::LinuxX86_64`, `EM_X86_64`, `/lib64/ld-linux-x86-64.so.2`,
+     and the `R_X86_64_{RELATIVE,GLOB_DAT,64,TPOFF64,TLSDESC}` relocations.
+   - Write an x86-64 `_start` (start.rs).
+   - Thread-locals: x86-64 uses `%fs`, so `blaze-launch-rt` `tls::thunk` and the export's
+     TLS runtime need x86-64 forms.
+4. **The native image**: blaze-native `Platform::LinuxX86_64` (`engine_native.rs`).
+5. **`run`/`test`**: launcher run mode on x86-64. `blaze-launch-rt` `run_mode.rs` refuses
+   it, and `ladder` `stub.rs`/`trap.rs` are AArch64 only.
+
+The shortest route to a first native executable is `build --release` (items 1–4). That avoids
+the JIT launcher entirely.
+
+## Patches (oldest first)
+
+| Commit | Fixes | Proposable alone | Test |
+|---|---|---|---|
+| `toolchain: cut the pinned shelf for x86_64-unknown-linux-gnu too` | Every command on x86-64 stopped at "the pinned toolchain … not there" or NoCut: `PINNED` was cut for arm64 and wasm only. Adds the triple to the three CI and release cut lists and re-cuts `PINNED` (`77c414…` becomes `4b7f70…`). Re-cutting the old list reproduces `77c414…` byte for byte. | yes | `toolchain_cut … "check": true` passes |
+| `blaze-world: std's build-script cfg row for x86_64-unknown-linux-gnu` | `check` resolved no names: "std's build-script cfg is not known for x86_64-unknown-linux-gnu". Adds the row, which is identical to aarch64 Linux's (library/std/build.rs). | yes (independent of the shelf patch) | `blaze-world` `script_cfg_tests`: 2 tests; the first fails without the row |
+| `fork: FORK.md, bootstrap and smoke scripts` | Fork bookkeeping. **Never propose.** | no | none |
+
+## Host notes (this desktop)
+
+**`--workers 4` fails here; `--workers 3` works.** blaze's io_uring driver
+(blaze-core `uring.rs`: `ENTRIES` 4096, `COMPLETIONS` 16384, SQPOLL) costs about 1.5 MiB of
+locked memory per ring on this kernel (7.3). `RLIMIT_MEMLOCK` is 8 MiB soft and hard here.
+A raw `io_uring_setup` probe (`$BF/tools/uringprobe`) makes 5 such rings, then gets
+`ENOMEM`. With 4 workers, blaze stops with "io_uring_setup failed with ENOMEM". CI hides this
+by raising memlock to unlimited (`.github/actions/blaze`).
+
+Fixes for the host, both the owner's decision:
+
+- Raise the hard memlock limit, for example with a `limits.d` file at 64 MiB.
+- Keep `--workers 3`.
+
+A blaze-side fix would size rings from `RLIMIT_MEMLOCK` and the driver count. That is not
+done: upstream's rule is "no fallback", so it is a design call for upstream.
+
+**`std::env::consts::ARCH` does not build under blaze on any target.** `STD_ENV_ARCH` is
+not carried (see the comment above `STD_SCRIPT_CFG`). The fixture uses
+`cfg!(target_arch)` instead.
+
+## Verification
+
+```sh
+. /mnt/fast-storage/blaze-fork/env.sh   # isolated toolchain and dirs; also sets HOME-free vars
+fork/bootstrap.sh                       # stage-0 (about 21 min cold at -j4, nice 19), shelf cut and checked
+fork/smoke.sh                           # check, build, build --release, run, test over the fixture
+# patch tests:
+cargo test --locked -p blaze-world --lib script_cfg_tests   # inside env.sh's environment
+```
+
+Every build is under `nice -n 19` with `CARGO_BUILD_JOBS=4` and at most 4 blaze workers.
+Output goes to `$BF/logs`. No daemon is left running: blaze v2 has none, and each command
+exits.
+
+## Updating the fork
+
+```sh
+git fetch upstream --tags
+git log --oneline fork-base..upstream/main -- crates/blaze-emit/src/sota/x86_64.rs \
+    crates/blaze-export crates/blaze-native crates/blaze-world/src/toolchain.rs \
+    crates/blaze-toolchain scripts/src/bin/toolchain_cut.rs .github/workflows/release.yaml
+```
+
+Pick the new base:
+
+- **Prefer a release tag.** If upstream ships an x86-64 release, or `main` gets a green gate,
+  move to it.
+- If it is still cargo-buildable, run `git rebase --onto <new-base> fork-base x86-64-linux`,
+  then `git tag -f fork-base <new-base>`.
+- **Re-cut `PINNED`.** Run `toolchain_cut` with `write_pin: true` and the four targets, and
+  amend the shelf commit. `PINNED` changes whenever `library/` or the crates beneath bstd change.
+- **Drop the std cfg patch** if upstream adds the x86-64 `STD_SCRIPT_CFG` row or runs std's
+  build script.
+- **Bootstrap problem.** If the new base no longer builds with cargo, a stage-0 needs an
+  existing blaze that runs on this host, and none exists for x86-64. Either stay on a
+  cargo-buildable base, or cross-build from an arm64 machine.
+
+Then rerun `fork/bootstrap.sh` and `fork/smoke.sh`, and update the tables above.
