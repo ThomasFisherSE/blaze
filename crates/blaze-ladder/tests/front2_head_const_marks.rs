@@ -164,3 +164,54 @@ fn a_macro_written_heads_constant_reads_by_its_tokens_marks() {
         }
     }
 }
+
+/// A TYPE macro's expansion: its constants are read by the marks the expansion's own view
+/// holds (types.rs `Builder::const_term_at`), in a signature (pattern_ty.rs `macro_ty`) and in
+/// a body's `let` type. syn's `custom_punctuation_repr!` writes `[Span; 0 +
+/// $crate::custom_punctuation_len!(lenient, -)]`, whose `$crate` names syn by its mark alone;
+/// read unmarked, bevy_scene_macros's `custom_punctuation!(TwoMinus, --)` was refused "`$crate`
+/// outside an expansion". In one crate the same rule shows as a def-site `macro` of `a` (where
+/// `K` is 2) whose array type names `K`, written in `b` (where `K` is 1): an expression `K + 0`
+/// (an anonymous constant) and a plain path `K` (a constant item's value). Unmarked, the
+/// signature's length read `b::K` and the wrong twin checked clean, silently; the body's read
+/// `K` at the crate root, where there is none. Each fn that must hold checks clean and its
+/// twin is a diagnostic of the program (E0308). Expected lines: `type macro marks: sig_two:
+/// clean`, `.. sig_one: diags [..]`, `.. path_two: clean`, `.. path_one: diags [..]`, `..
+/// let_two: clean`, `.. let_one: diags [..]`.
+#[test]
+fn a_type_macros_constant_reads_by_its_expansions_marks() {
+    const TYPE_TEXT: &str = "#![feature(decl_macro)]
+mod a {
+    pub const K: usize = 2;
+    pub macro arr() { [u8; K + 0] }
+    pub macro arr_k() { [u8; K] }
+}
+mod b {
+    pub const K: usize = 1;
+    pub fn take(x: crate::a::arr!()) -> u8 { x[0] }
+    pub fn take_k(x: crate::a::arr_k!()) -> u8 { x[0] }
+}
+fn sig_two() -> u8 { b::take([0u8; 2]) }
+fn sig_one() -> u8 { b::take([0u8; 1]) }
+fn path_two() -> u8 { b::take_k([0u8; 2]) }
+fn path_one() -> u8 { b::take_k([0u8; 1]) }
+fn let_two() { let _x: a::arr!() = [0u8; 2]; }
+fn let_one() { let _x: a::arr!() = [0u8; 1]; }
+fn main() {}
+";
+    let fns = ["sig_two", "sig_one", "path_two", "path_one", "let_two", "let_one"];
+    let clean = [true, false, true, false, true, false];
+    let got = check_fns(TYPE_TEXT, &fns);
+    let lines: Vec<String> = got.iter().map(|(n, o)| format!("type macro marks: {n}: {o}")).collect();
+    for l in &lines {
+        println!("{l}");
+    }
+    assert_eq!(got.len(), clean.len(), "{}", lines.join("\n"));
+    for ((n, o), want) in got.iter().zip(clean) {
+        if want {
+            assert_eq!(o, "clean", "`{n}` must check clean\n{}", lines.join("\n"));
+        } else {
+            assert!(o.starts_with("diags "), "`{n}` must be an error of the program (E0308), not clean and not a gap\n{}", lines.join("\n"));
+        }
+    }
+}

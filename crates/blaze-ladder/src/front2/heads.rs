@@ -1052,7 +1052,7 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
             Some(c) => {
                 let at = v.const_range(c)?;
                 let cr = v.site(at)?;
-                let made = match b.const_term(tys, env, v.text_at(at)?, cr, &|_| Ok(ty)) {
+                let made = match b.const_term_at(tys, env, v, at, &|_| Ok(ty)) {
                     Ok(made) => made,
                     Err(why @ Why::NeedConst(..)) => {
                         need.get_or_insert(why);
@@ -3035,7 +3035,7 @@ fn own_defaults<'n, S: NamesSource<'n>, O: Extend<Option<PTy>>>(b: &Builder<'_, 
                     let r = v.site(at)?;
                     let want = env.consts.iter().find(|(c, _)| *c == i).map(|&(_, t)| t);
                     let want = want.ok_or(Why::Program("a const parameter with no type".into(), r))?;
-                    Some(b.const_term(tys, env, v.text_at(at)?, r, &|_| Ok(want))?)
+                    Some(b.const_term_at(tys, env, v, at, &|_| Ok(want))?)
                 }
                 None => None,
             })),

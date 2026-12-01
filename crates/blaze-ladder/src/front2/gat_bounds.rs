@@ -82,8 +82,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
                         if const_param { self.const_term(tys, env, text, v.site(at)?, &want)? } else { self.ty(tys, env, v, t)? }
                     }
                     lf::GenericArg::Const(c) => {
-                        let at = v.const_range(c)?;
-                        self.const_term(tys, env, v.text_at(at)?, v.site(at)?, &want)?
+                        self.const_term_at(tys, env, v, v.const_range(c)?, &want)?
                     }
                     lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => {
                         return Err(Why::Program(format!("`{shown}`: a binding or a bound is written among the arguments of an associated type bound").into_boxed_str(), r));
