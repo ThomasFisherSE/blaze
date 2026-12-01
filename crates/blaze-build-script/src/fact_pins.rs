@@ -179,12 +179,20 @@ fn triple_stem(target: &str) -> Option<&'static str> {
 }
 
 /// The pinned clang's default triple on Linux (`clang --version`'s `Target:` line carries no host
-/// kernel release, unlike Darwin).
+/// kernel release, unlike Darwin). A Linux host with a row here has the derived facts' pins
+/// ([`is_pinned_linux`]).
 fn linux_triple(target: &str) -> Option<&'static str> {
     match target {
         "aarch64-unknown-linux-gnu" => Some("aarch64-unknown-linux-gnu"),
+        "x86_64-unknown-linux-gnu" => Some("x86_64-unknown-linux-gnu"),
         _ => None,
     }
+}
+
+/// Whether `target` is a Linux host whose derived facts are pinned ([`linux_fact_pins`] gives
+/// them): the one list of such hosts, which the command's spawn setting asks.
+pub fn is_pinned_linux(target: &str) -> bool {
+    linux_triple(target).is_some()
 }
 
 /// The validated `(version, repository, revision)` from the clang pin table `pin`.

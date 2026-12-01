@@ -156,7 +156,7 @@ pub fn command_spawn_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSe
         let text = read_apple_userland(alloc)?;
         return pinned_setting(host, &text, alloc);
     }
-    if host == "aarch64-unknown-linux-gnu" {
+    if fact_pins::is_pinned_linux(host) {
         return linux_pinned_setting(host, alloc);
     }
     Ok(SpawnSetting::off())
