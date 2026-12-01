@@ -37,8 +37,10 @@ These override upstream's AGENTS.md and skills where they conflict.
   - Each child works in its own git worktree, on `patch/*` branches cut from `fork-base`.
   - A child sources the main checkout's `~/dev/blaze/fork/env.sh` (one shared toolchain and blaze
     home), then sets `CARGO_TARGET_DIR` to a `target/` inside its own worktree.
-  - At most two children build at once. Only the coordinator merges into `main`, rebuilds
-    stage-0 and pushes.
+  - Any number of children may work, but at most two heavy commands run at once. Every cargo
+    build, test or check, and every blaze run over a large workspace, goes through
+    `~/dev/blaze/fork/buildslot.sh <command>`, which waits for a free slot.
+  - Only the coordinator merges into `main`, rebuilds stage-0 and pushes.
   - Upstream's "lane" workflow (one shared directory, `land.py`, PRs) still does not apply.
 - **Goal (owner, 2026-12-01):** `check`, `build`, `run` and `test` all work on a real Bevy
   workspace, so blaze replaces cargo for local development there.
