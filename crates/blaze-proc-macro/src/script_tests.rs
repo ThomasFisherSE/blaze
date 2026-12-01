@@ -521,6 +521,50 @@ fn git_follows_a_linked_worktree_to_its_common_folder() {
     assert_eq!(ask(&tree, "wt", &["rev-parse", "HEAD"]).0, Err(git::Refused::Outside(git::GitFile::Gitdir)));
 }
 
+/// A checkout made by `git worktree add` from a repository outside the served tree (its `.git`
+/// file names `<repo>/.git/worktrees/<name>`, absolute): read because that folder's `gitdir`
+/// file names the checkout's `.git` back, as git writes it; its paths are shown under
+/// `git::LINKED_COMMON`, never the machine's. Twin: the same folder linked back to another
+/// checkout is refused as outside.
+#[test]
+fn git_reads_a_linked_worktree_outside_the_tree_through_its_link_back() {
+    let repo = folder("git-linked-repo");
+    let gitdir = repo.join(".git/worktrees/wt");
+    std::fs::create_dir_all(gitdir.join("refs")).expect("a folder");
+    std::fs::create_dir_all(repo.join(".git/refs/heads")).expect("a folder");
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("a fixture file");
+    std::fs::write(repo.join(".git/refs/heads/main"), format!("{COMMIT_A}\n")).expect("a fixture file");
+    std::fs::write(gitdir.join("HEAD"), format!("{COMMIT_B}\n")).expect("a fixture file");
+    std::fs::write(gitdir.join("commondir"), "../..\n").expect("a fixture file");
+    let (root, tree) = checkout("git-linked-wt", &[("crates/app/Cargo.toml", "")]);
+    std::fs::write(root.join(".git"), format!("gitdir: {}\n", gitdir.display())).expect("the .git file");
+    std::fs::write(gitdir.join("gitdir"), format!("{}\n", root.join(".git").display())).expect("the link back");
+
+    assert_eq!(ask(&tree, "crates/app", &["rev-parse", "--verify", "HEAD"]).0, Ok((0, format!("{COMMIT_B}\n"))));
+    assert_eq!(ask(&tree, "", &["symbolic-ref", "-q", "HEAD"]).0, Ok((1, String::new())));
+    let absolute = ["rev-parse", "--path-format=absolute", "--git-path"];
+    assert_eq!(ask(&tree, "", &[&absolute[..], &["HEAD"]].concat()).0, Ok((0, "/git-common/worktrees/wt/HEAD\n".to_owned())));
+    assert_eq!(ask(&tree, "", &[&absolute[..], &["packed-refs"]].concat()).0, Ok((0, "/git-common/packed-refs\n".to_owned())));
+
+    std::fs::write(gitdir.join("gitdir"), format!("{}\n", repo.join("other/.git").display())).expect("a link back elsewhere");
+    assert_eq!(ask(&tree, "", &["rev-parse", "HEAD"]).0, Err(git::Refused::Outside(git::GitFile::Gitdir)));
+}
+
+/// The folder a `git` spawn asks in: `CARGO_MANIFEST_DIR/../..` of a member two folders down is
+/// the workspace's root (the script's own opens take `..` out the same way); a relative folder
+/// is from the package's; above the mount is outside. Before, any `..` was outside, and the
+/// script was stopped with `NoRepository`.
+#[test]
+fn git_asks_in_a_folder_with_dot_dot_inside_the_tree() {
+    use blaze_expand::seen::SeenRoot;
+    let member = SeenRoot::member("crates/app").expect("a member folder");
+    assert_eq!(crate::script_sandbox::git_folder(member, None).as_deref(), Some("crates/app"));
+    assert_eq!(crate::script_sandbox::git_folder(member, Some("/workspace/crates/app/../..")).as_deref(), Some(""));
+    assert_eq!(crate::script_sandbox::git_folder(member, Some("../sibling")).as_deref(), Some("crates/sibling"));
+    assert_eq!(crate::script_sandbox::git_folder(member, Some("/workspace/crates/app/../../..")), None);
+    assert_eq!(crate::script_sandbox::git_folder(SeenRoot::Package, Some("/package/./src/..")).as_deref(), Some(""));
+}
+
 /// turso_core's build.rs (2026-11-21) on a copy with no `.git`: it asks `rev-parse --git-dir`,
 /// then `rev-parse --git-common-dir`, `rev-parse HEAD` and `show -s --format=%ct HEAD`, and
 /// treats a failure as "no git" (its comment: "Silently ignored if git unavailable"); blaze

@@ -16,7 +16,15 @@
 //! - with no `.git` from the script's folder up to the served tree's root: every question but
 //!   `--version` gets git's own failure, exit 128 and [`NOT_A_REPOSITORY`];
 //! - the branch: `rev-parse --abbrev-ref [--symbolic-full-name] HEAD`, `branch --show-current`,
-//!   `symbolic-ref HEAD` (on a detached head: git's own exit 128 and message).
+//!   `symbolic-ref HEAD` (on a detached head: git's own exit 128 and message; with `-q` or
+//!   `--quiet`, git's silent exit 1);
+//! - `rev-parse [--path-format=absolute|relative] --git-path <name>`: where `<name>` is in the
+//!   git folder, in the worktree's own folder or the common one as git's `common_list` places it
+//!   ([`is_common`]), named as the script sees it ([`guest`]);
+//! - a linked worktree whose git folders are outside the served tree (`git worktree add` from a
+//!   checkout elsewhere): read only when [`GitFiles::grant`] grants them, which proves the folder
+//!   is this checkout's by git's own link back (`<gitdir>/gitdir` names the `.git` file); shown to
+//!   the script under [`LINKED_COMMON`], never at the machine's path (rule 25).
 //!
 //! - `status --porcelain` (with `-uno` or `-uall`) and `describe --dirty`: from the index, a stat
 //!   of each tracked file and the ignore files; after a change, from the previous answer and the
@@ -36,6 +44,12 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 /// What `git --version` prints, without its newline: blaze's fixed answer, not a real git's.
 pub const VERSION: &str = "git version 2.51.0";
 
+/// Where a linked worktree's common git folder is shown to the script when it is outside the
+/// served tree (`rev-parse --git-common-dir`, `--git-dir`, `--git-path`): a fixed guest path,
+/// so no answer holds the machine's path (rule 25). The worktree's own folder is under it
+/// (`worktrees/<name>`), as `git worktree add` makes it.
+pub const LINKED_COMMON: &str = "/git-common";
+
 /// The checkout's files as the sandbox serves them.
 pub trait GitFiles {
     /// Appends the bytes of the file `rel` (`/`-separated, from the served tree's root) to
@@ -52,6 +66,20 @@ pub trait GitFiles {
     /// `path`, absolute as a worktree's `.git` file names it, from the served tree's root;
     /// `None` when it is outside the tree.
     fn within<'p>(&self, path: &'p str) -> Option<&'p str>;
+    /// Where the served tree's root is mounted in the script's sandbox (`/workspace`,
+    /// `/package`): what an absolute answer (`--path-format=absolute`) is rooted at.
+    fn mount(&self) -> &str;
+    /// Whether the git folder `path` (absolute, `.` and `..` resolved), outside the served tree,
+    /// may be read, as the file `named_by` names it: a `.git` file of the tree (a path from the
+    /// tree's root) when `path`'s `gitdir` file names that `.git` file back (git's own link from
+    /// a linked worktree's folder to its checkout), or a file under a folder already granted
+    /// (its `commondir`, its `objects/info/alternates`). Once granted, `path` and what is under
+    /// it are read by their absolute paths. A reader that serves nothing outside the tree keeps
+    /// this default, and such a folder is refused ([`Refused::Outside`]).
+    fn grant(&mut self, named_by: &str, path: &str) -> bool {
+        let _ = (named_by, path);
+        false
+    }
     /// Appends the target text of the symlink `rel` (its own bytes, as `readlink` gives them) to
     /// `into`. The link is never followed: git stores a link as a blob of exactly this text
     /// (`ce_compare_link`), so its target may name anything, inside the tree or not. A reader
@@ -201,7 +229,7 @@ pub enum Vcs {
 
 /// What a `git` spawn asks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Question {
+pub enum Question<'q> {
     Version,
     InsideWorkTree,
     /// The full commit HEAD names.
@@ -216,8 +244,12 @@ pub enum Question {
     Branch,
     /// The branch's short name, empty when detached.
     ShowCurrent,
-    /// The full name of the ref HEAD points to.
-    SymbolicRef,
+    /// The full name of the ref HEAD points to; `quiet` (`-q`, `--quiet`): a detached HEAD is
+    /// git's silent exit 1 rather than its exit 128 and message.
+    SymbolicRef { quiet: bool },
+    /// `rev-parse --git-path <name>`: where `name` is in the git folder, as a path from the
+    /// folder asked in, or absolute (`--path-format=absolute`) as the script sees it.
+    GitPath { name: &'q str, absolute: bool },
     /// An abbreviated `HEAD` commit (`rev-parse --short[=N] HEAD`), lengthened until unique in
     /// the object store.
     Short { min_len: Option<usize> },
@@ -240,7 +272,7 @@ pub enum Question {
 }
 
 /// Reads `git`'s arguments (the program name not among them).
-pub fn question(args: &[&str]) -> Question {
+pub fn question<'q>(args: &[&'q str]) -> Question<'q> {
     match args {
         ["--version"] | ["version"] => Question::Version,
         ["rev-parse", "--is-inside-work-tree"] => Question::InsideWorkTree,
@@ -251,7 +283,11 @@ pub fn question(args: &[&str]) -> Question {
         | ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "HEAD"]
         | ["rev-parse", "--symbolic-full-name", "--abbrev-ref", "HEAD"] => Question::Branch,
         ["branch", "--show-current"] => Question::ShowCurrent,
-        ["symbolic-ref", "HEAD"] => Question::SymbolicRef,
+        ["symbolic-ref", "HEAD"] => Question::SymbolicRef { quiet: false },
+        ["symbolic-ref", "-q" | "--quiet", "HEAD"] => Question::SymbolicRef { quiet: true },
+        ["rev-parse", "--git-path", name] => git_path(name, false),
+        ["rev-parse", "--path-format=relative", "--git-path", name] => git_path(name, false),
+        ["rev-parse", "--path-format=absolute", "--git-path", name] => git_path(name, true),
         ["rev-parse", rest @ ..] if rest.iter().any(|arg| *arg == "--short" || arg.starts_with("--short=")) => rev_parse_short(rest),
         ["status", "--porcelain"] => Question::Status { untracked: true, all: false },
         ["status", "--porcelain", "--untracked-files=no"] | ["status", "--porcelain", "-uno"] => Question::Status { untracked: false, all: false },
@@ -266,10 +302,60 @@ pub fn question(args: &[&str]) -> Question {
     }
 }
 
+/// `--git-path <name>`: a plain relative name (no empty, `.` or `..` part, not absolute, no
+/// newline); any other is [`Question::Other`].
+fn git_path(name: &str, absolute: bool) -> Question<'_> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\n') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Question::Other;
+    }
+    Question::GitPath { name, absolute }
+}
+
+/// Whether the git-folder path `name` is in a linked worktree's common folder rather than its
+/// own: git's `common_list` (path.c), the longest entry that is `name` or a folder above it;
+/// a name under none is the worktree's own (`HEAD`, `index`, `logs/HEAD`).
+pub fn is_common(name: &str) -> bool {
+    /// (path, is a folder, is common), as path.c lists them.
+    const COMMON_LIST: &[(&str, bool, bool)] = &[
+        ("branches", true, true),
+        ("common", true, true),
+        ("config", false, true),
+        ("gc.pid", false, true),
+        ("hooks", true, true),
+        ("info", true, true),
+        ("info/sparse-checkout", false, false),
+        ("logs", true, true),
+        ("logs/HEAD", false, false),
+        ("logs/refs/bisect", true, false),
+        ("logs/refs/rewritten", true, false),
+        ("logs/refs/worktree", true, false),
+        ("lost-found", true, true),
+        ("objects", true, true),
+        ("packed-refs", false, true),
+        ("refs", true, true),
+        ("refs/bisect", true, false),
+        ("refs/rewritten", true, false),
+        ("refs/worktree", true, false),
+        ("remotes", true, true),
+        ("rr-cache", true, true),
+        ("shallow", false, true),
+        ("svn", true, true),
+        ("worktrees", true, true),
+    ];
+    let mut best: Option<(usize, bool)> = None;
+    for &(path, folder, common) in COMMON_LIST {
+        let hit = name == path || (folder && name.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')));
+        if hit && best.is_none_or(|(len, _)| path.len() > len) {
+            best = Some((path.len(), common));
+        }
+    }
+    best.is_some_and(|(_, common)| common)
+}
+
 /// A `log`/`show` format argument: `--pretty=format:<f>` (no newline after the one commit),
 /// `--format=<f>` (`--pretty=tformat:<f>`: a newline after it); any other is
 /// [`Question::Other`].
-fn log_format(format: &str) -> Question {
+fn log_format(format: &str) -> Question<'static> {
     if let Some(text) = format.strip_prefix("--pretty=format:") {
         Question::Log(LogFormat::parse(text))
     } else if let Some(text) = format.strip_prefix("--format=") {
@@ -555,7 +641,7 @@ impl Answer<'_> {
 
 /// `question`, asked in `folder` (from the served tree's root), answered from `vcs`: a
 /// fetched source's commit, or the served tree's `.git` through `files`.
-pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Answer<'a>, Refused> {
+pub fn answer<'a>(question: Question<'_>, folder: &str, vcs: Vcs, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Answer<'a>, Refused> {
     let ok = |text: &str| {
         let mut stdout = String::from_str_in(text, alloc);
         if !text.is_empty() {
@@ -574,7 +660,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             Question::Head => Ok(ok(hex)),
             Question::Branch => Ok(ok("HEAD")),
             Question::ShowCurrent => Ok(ok("")),
-            Question::SymbolicRef => Ok(Answer { code: 128, stdout: String::new_in(alloc), stderr: "fatal: ref HEAD is not a symbolic ref\n" }),
+            Question::SymbolicRef { quiet } => Ok(detached_symbolic_ref(quiet, alloc)),
             // Clean: no tracked file differs from the commit, and no file is untracked.
             Question::Status { .. } => Ok(ok("")),
             Question::Short { min_len } => {
@@ -594,7 +680,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             Question::Describe { always: true, .. } => Ok(ok(&hex[..FALLBACK_DEFAULT_ABBREV])),
             // A fetched source serves no `.git` folder to name: a script would read files under
             // it that are not there.
-            Question::GitDir | Question::CommonDir | Question::Dirty | Question::Other => Err(Refused::CannotAnswerYet),
+            Question::GitDir | Question::CommonDir | Question::GitPath { .. } | Question::Dirty | Question::Other => Err(Refused::CannotAnswerYet),
         };
     }
     match question {
@@ -617,8 +703,12 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
     };
     match question {
         Question::InsideWorkTree => return Ok(ok("true")),
-        Question::GitDir => return Ok(ok(&relative_to(folder, &repo.gitdir, alloc))),
-        Question::CommonDir => return Ok(ok(&relative_to(folder, &repo.common, alloc))),
+        Question::GitDir => return Ok(ok(&shown(&repo, &repo.gitdir, folder, false, files.mount(), alloc)?)),
+        Question::CommonDir => return Ok(ok(&shown(&repo, &repo.common, folder, false, files.mount(), alloc)?)),
+        Question::GitPath { name, absolute } => {
+            let path = join(if is_common(name) { &repo.common } else { &repo.gitdir }, name, alloc);
+            return Ok(ok(&shown(&repo, &path, folder, absolute, files.mount(), alloc)?));
+        }
         Question::Short { min_len } => {
             let commit = head_commit(&repo, files, alloc)?;
             let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
@@ -710,10 +800,60 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         (Question::Branch, None) => ok("HEAD"),
         (Question::ShowCurrent, Some(name)) => Answer { code: 0, stdout: short_branch(name), stderr: "" },
         (Question::ShowCurrent, None) => ok(""),
-        (Question::SymbolicRef, Some(name)) => ok(name),
-        (Question::SymbolicRef, None) => Answer { code: 128, stdout: String::new_in(alloc), stderr: "fatal: ref HEAD is not a symbolic ref\n" },
+        (Question::SymbolicRef { .. }, Some(name)) => ok(name),
+        (Question::SymbolicRef { quiet }, None) => detached_symbolic_ref(quiet, alloc),
         _ => return Err(Refused::CannotAnswerYet),
     })
+}
+
+/// `symbolic-ref HEAD` on a detached head: git's exit 128 and message, or with `quiet` its
+/// silent exit 1 (builtin/symbolic-ref.c: `if (!quiet) die(...); else exit(1)`).
+fn detached_symbolic_ref(quiet: bool, alloc: Alloc<'_>) -> Answer<'_> {
+    match quiet {
+        false => Answer { code: 128, stdout: String::new_in(alloc), stderr: "fatal: ref HEAD is not a symbolic ref\n" },
+        true => Answer { code: 1, stdout: String::new_in(alloc), stderr: "" },
+    }
+}
+
+/// `path` (a git folder's path: from the tree's root, or absolute outside it) as the script
+/// sees it ([`guest`]), and as git prints it: absolute when `absolute` or when it is outside
+/// the tree (git prints a linked worktree's folders absolute), else from `folder`
+/// ([`relative_to`]).
+fn shown<'a>(repo: &Repo<'_>, path: &str, folder: &str, absolute: bool, mount: &str, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+    if !absolute && !path.starts_with('/') {
+        return Ok(relative_to(folder, path, alloc));
+    }
+    guest(repo, path, mount, alloc)
+}
+
+/// `path` as the script sees it, absolute: under `mount` when it is in the tree, under
+/// [`LINKED_COMMON`] when it is in a linked worktree's common folder outside it. Nothing of the
+/// machine's paths is shown (rule 25).
+fn guest<'a>(repo: &Repo<'_>, path: &str, mount: &str, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+    let (root, rest) = match path.strip_prefix('/') {
+        None => (mount, path),
+        Some(_) => {
+            let rest = path.strip_prefix(repo.common.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('/')).ok_or(Refused::Outside(GitFile::Gitdir))?;
+            (LINKED_COMMON, rest.strip_prefix('/').unwrap_or(rest))
+        }
+    };
+    let mut out = String::from_str_in(root, alloc);
+    if !rest.is_empty() {
+        out.push('/');
+        out.push_str(rest);
+    }
+    Ok(out)
+}
+
+/// The common git folder of the tree's root's repository when it is a linked worktree's folder
+/// outside the tree (absolute, granted by [`GitFiles::grant`]): what the script sees at
+/// [`LINKED_COMMON`]. `None` when the root's repository is in the tree, or there is none.
+pub fn linked_common<'a>(files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Option<AString<'a>>, Refused> {
+    match find("", files, alloc) {
+        Ok(repo) => Ok(repo.common.starts_with('/').then_some(repo.common)),
+        Err(Refused::NoRepository) => Ok(None),
+        Err(why) => Err(why),
+    }
 }
 
 /// git's `describe` with no tag reachable and no `--always` (exit 128).
@@ -727,7 +867,7 @@ pub const FALLBACK_DEFAULT_ABBREV: usize = 7;
 pub const FETCHED_NO_COMMIT_OBJECT: &str = "fatal: blaze: a fetched git source keeps no commit object, only its id (D54)\n";
 
 /// `rev-parse` with `--short` or `--short=N` (optionally `--verify`) for `HEAD`.
-fn rev_parse_short(args: &[&str]) -> Question {
+fn rev_parse_short(args: &[&str]) -> Question<'static> {
     let mut min_len: Option<usize> = None;
     let mut saw_short = false;
     let mut saw_head = false;
@@ -759,7 +899,7 @@ fn rev_parse_short(args: &[&str]) -> Question {
 /// `describe`'s arguments read: only `--always`, `--tags` and `--match <glob>` (which change
 /// nothing when no tag exists) and `--dirty` (or `--dirty=-dirty`, git's own mark); another
 /// mark is [`Question::Dirty`], any other argument [`Question::Other`].
-fn describe(args: &[&str]) -> Question {
+fn describe(args: &[&str]) -> Question<'static> {
     let mut always = false;
     let mut dirty = false;
     let mut at = 0;
@@ -871,7 +1011,8 @@ pub fn status_after<'a, F: GitFiles>(
 }
 
 /// A repository: its own git folder (HEAD, index), the common one (refs, objects), and its
-/// worktree (the folder holding `.git`), from the tree's root.
+/// worktree (the folder holding `.git`), from the tree's root; a git folder outside the tree
+/// that [`GitFiles::grant`] granted is absolute.
 struct Repo<'a> {
     gitdir: AString<'a>,
     common: AString<'a>,
@@ -889,7 +1030,7 @@ fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result
         if files.read(&dot, &mut bytes) {
             let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Gitdir))?;
             let path = text.strip_prefix("gitdir: ").ok_or(Refused::Malformed(GitFile::Gitdir))?.trim_end();
-            let gitdir = locate(at, path, GitFile::Gitdir, files, alloc)?;
+            let gitdir = locate(at, path, GitFile::Gitdir, &dot, files, alloc)?;
             let common = common_dir(&gitdir, files, alloc)?;
             return Ok(Repo { gitdir, common, work: String::from_str_in(at, alloc) });
         }
@@ -908,24 +1049,29 @@ fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result
 /// The common folder of `gitdir`: its `commondir` file's, or itself.
 fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(gitdir, "commondir", alloc), &mut bytes) {
+    let named_by = join(gitdir, "commondir", alloc);
+    if !files.read(&named_by, &mut bytes) {
         return Ok(String::from_str_in(gitdir, alloc));
     }
     let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Commondir))?.trim_end();
-    locate(gitdir, text, GitFile::Commondir, files, alloc)
+    locate(gitdir, text, GitFile::Commondir, &named_by, files, alloc)
 }
 
-/// `path` as a `.git` file in `base` names it (absolute, or relative to `base`), from the
-/// tree's root, `.` and `..` resolved.
-pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+/// `path` as the file `named_by` in `base` names it (absolute, or relative to `base`), from the
+/// tree's root, `.` and `..` resolved. A folder outside the tree is kept absolute when
+/// [`GitFiles::grant`] grants it to `named_by`, else refused ([`Refused::Outside`]).
+pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, named_by: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
     if path.is_empty() {
         return Err(Refused::Malformed(file));
     }
-    let joined = if path.starts_with('/') {
-        String::from_str_in(files.within(path).ok_or(Refused::Outside(file))?, alloc)
-    } else {
-        join(base, path, alloc)
+    let joined = match path.strip_prefix('/') {
+        Some(_) => match files.within(path) {
+            Some(inside) => String::from_str_in(inside, alloc),
+            None => String::from_str_in(path, alloc),
+        },
+        None => join(base, path, alloc),
     };
+    let absolute = joined.starts_with('/');
     let mut parts: AVec<'_, &str> = Vec::new_in(alloc);
     for part in joined.split('/') {
         match part {
@@ -938,10 +1084,21 @@ pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl Git
     }
     let mut out = String::new_in(alloc);
     for (at, part) in parts.iter().enumerate() {
-        if at > 0 {
+        if at > 0 || absolute {
             out.push('/');
         }
         out.push_str(part);
+    }
+    if !absolute {
+        return Ok(out);
+    }
+    // An outside folder named back into the tree (a `commondir` of `../..` from a granted
+    // folder that is the tree's): the tree's own path.
+    if let Some(inside) = files.within(&out) {
+        return Ok(String::from_str_in(inside, alloc));
+    }
+    if out.is_empty() || !files.grant(named_by, &out) {
+        return Err(Refused::Outside(file));
     }
     Ok(out)
 }

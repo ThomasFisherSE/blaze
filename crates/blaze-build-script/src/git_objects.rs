@@ -53,7 +53,8 @@ impl<'a> Store<'a> {
         let objects = join(common, "objects", alloc);
         let mut dirs = Vec::new_in(alloc);
         let mut bytes = Vec::new_in(alloc);
-        if files.read(&join(&objects, "info/alternates", alloc), &mut bytes) {
+        let alternates = join(&objects, "info/alternates", alloc);
+        if files.read(&alternates, &mut bytes) {
             let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Alternates))?;
             for line in text.lines() {
                 if line.is_empty() || line.starts_with('#') {
@@ -62,7 +63,7 @@ impl<'a> Store<'a> {
                 if dirs.len() == MOST_ALTERNATES {
                     return Err(Refused::Malformed(GitFile::Alternates));
                 }
-                let dir = crate::git::locate(&objects, line, GitFile::Alternates, files, alloc)?;
+                let dir = crate::git::locate(&objects, line, GitFile::Alternates, &alternates, files, alloc)?;
                 let mut nested = Vec::new_in(alloc);
                 if files.read(&join(&dir, "info/alternates", alloc), &mut nested) {
                     return Err(Refused::NestedAlternates);
