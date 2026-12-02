@@ -1876,12 +1876,53 @@ pub fn build_records<P: FrontEnd>(program: &mut P, records: &mut crate::code_rec
 /// [`build_records`] over the new front end, the program read as [`build_new`] reads it: the
 /// run path of `blaze run` on front2 (run.md piece 3).
 pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, records: &mut crate::code_records::RecordRun<'_>, alloc: Alloc<'static>) -> Result<(), RunError> {
+    with_records_program(files, root, new, records, None, alloc, |program, records| build_records(program, records, alloc))
+}
+
+/// [`build_records_new`] as a census of the walk (`records` a
+/// [`RecordRun::census`](crate::code_records::RecordRun::census)): the program read by the
+/// survey front ([`Front2Program::survey`]), so a reached fn that does not check is LEFT OUT
+/// (named in `left_out` with its cause) and each refusal of an instance (a left-out callee, the
+/// builder's, the emitter's) is filed in `refused` by its fn and typed name, the walk going on.
+/// Never run: what it counts is what a run's walk meets and what each tier makes of the bodies
+/// built.
+pub fn census_records_new(
+    files: &[SourceFile<'_>],
+    root: &str,
+    new: NewFront<'_>,
+    records: &mut crate::code_records::RecordRun<'_>,
+    left_out: &mut Vec<(Box<str>, crate::front2::program::LeftOut), Global>,
+    refused: &mut Vec<(Box<str>, Box<str>), Global>,
+    alloc: Alloc<'static>,
+) -> Result<SurveyCounts, RunError> {
+    with_records_program(files, root, new, records, Some(left_out), alloc, |program, records| {
+        let mut counts = SurveyCounts { built: 0, tried: 0, no_instance: Vec::new_in(Global) };
+        let overflow = records.builder.settings.overflow_checks;
+        let panic = crate::panic_strategy::of_strategy(records.builder.settings.panic);
+        let ub = blaze_build::UbChecks::of_debug_assertions(records.builder.settings.debug_assertions);
+        let plan = BuildPlan { entry: BuildEntry::Program, stub_refusals: false, overflow, ub, panic };
+        build_from(program, Some((refused, &mut counts)), Some(records), plan, alloc)?;
+        Ok(counts)
+    })
+}
+
+/// The record path's program over the new front end, handed to `then` with `records`: its
+/// inputs made from the key's strategy (`records.builder`), so the code and the key it is filed
+/// under cannot disagree (rule 21) and nothing compares two copies. With `left_out`, read by
+/// the survey front ([`Front2Program::survey`]); without, by the strict one.
+fn with_records_program<R>(
+    files: &[SourceFile<'_>],
+    root: &str,
+    new: NewFront<'_>,
+    records: &mut crate::code_records::RecordRun<'_>,
+    left_out: Option<&mut Vec<(Box<str>, crate::front2::program::LeftOut), Global>>,
+    alloc: Alloc<'static>,
+    then: impl FnOnce(&mut Front2Program<'_>, &mut crate::code_records::RecordRun<'_>) -> Result<R, RunError>,
+) -> Result<R, RunError> {
     let key = records.builder.settings.overflow_checks;
     if new.overflow != key {
         return Err(RunError::OverflowDisagrees { walk: new.overflow, key });
     }
-    // The record path: the program's inputs are made from the key's strategy, so the code and
-    // the key it is filed under cannot disagree (rule 21) and nothing compares two copies.
     let panic = crate::panic_strategy::of_strategy(records.builder.settings.panic);
     let tc = crate::library_set::toolchain_for(files, root, new, panic, alloc)?;
     let texts = ProgramTexts::new(files, root, new, &tc, panic)?;
@@ -1891,8 +1932,12 @@ pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>
     let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, erased.bump()).map_err(|e| RunError::Names { shown: std::format!("{e}").into_boxed_str() })?;
-    let mut program = Front2Program::new(&names, &frame, files, alloc).map_err(RunError::Front2)?;
-    build_records(&mut program, records, alloc)
+    let mut program = match left_out {
+        Some(left_out) => Front2Program::survey(&names, &frame, files, left_out, alloc),
+        None => Front2Program::new(&names, &frame, files, alloc),
+    }
+    .map_err(RunError::Front2)?;
+    then(&mut program, records)
 }
 
 /// What [`build_survey`] tried: instances built clean, instances tried, and the generic fns no
