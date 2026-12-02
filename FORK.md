@@ -187,9 +187,12 @@ Each is a known stop between today and a large Bevy workspace building and runni
    ran about 50x slower than `cargo --release` (measured 2026-12-02). `build --release`
    binaries were 4–10x slower than cargo's. `i128` bodies (the hash path of `foldhash`) still
    take the Reference tier. `opt-level` in `[profile.*]` is read by nothing.
-5. **x86-64 `asm!` and `xgetbv`.** `__cpuid_count` (inline `asm!`) and the `llvm.x86.xgetbv`
-   intrinsic are not built, so runtime CPU-feature detection (memchr's dispatch, and
-   `is_x86_feature_detected!`) leaves unbuilt stubs that trap when called.
+5. **`#[rustc_legacy_const_generics]` in the borrow check, and `#[target_feature]`.** A call
+   such as `_mm_shuffle_ps(a, a, IMM)` passes three value arguments to a function declaring two;
+   the borrow check's call lowering refuses it (`ValueArgs`), which leaves 388 of glam's SSE2
+   bodies unchecked, and an unchecked workspace body is not run. Separately, `#[target_feature]`
+   does not reach LIR: the Sota tier picks instructions from the build machine's features, which
+   is wrong for a `build --release` binary run on an older CPU.
 6. **Features and profiles.** Under `-p`, features are unified across the whole workspace,
    unlike cargo; dev-dependency features leak into `build` and `run`; `opt-level` and the other
    codegen profile keys are dropped without a note.
@@ -257,6 +260,8 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/native-fini-array` (on `x86-native-objects`) | `.fini_array` was refused (`aws-lc`'s archive has one). ELF now runs it at exit and at `dlclose`. | yes | `x86_64_native_fini` |
 | `patch/linux-library-sonames` (on `linux-libm` + `elf-shared-reader`) | `-l<name>` outside glibc's table was refused. The soname is read from the library and is part of the image key. Only the host's default library folders are searched. | yes | `link_inputs`; `engine_native` |
 | `patch/c-assembler-helper` (on `linux-libm`) | A `.S` compile in the C sandbox was refused, because clang starts its assembler as a helper process. | yes | end to end only: its unit test was not run |
+| `patch/x86-inline-asm` (on `x86-spin-pause`) | x86-64 inline `asm!` was not built (so `__cpuid` was an unbuilt stub). blaze's own assembler for the templates (Intel and AT&T syntax, 630 mnemonics, checked byte for byte against the shelf clang) and the lowering in the Reference tier. `ymm`/`zmm`/`k` operands, pinned `rbx`/`r12–r15`, `asm goto` and EVEX are refused. | yes | `blaze-emit` asm tests incl. the clang oracle; cpuid against the host |
+| `patch/x86-cpu-intrinsics` (on `x86-inline-asm`) | 87 `llvm.x86.*` intrinsics from one table (`xgetbv`, `rdtsc`, `rdrand`, CRC32, BMI, AES, SHA, PCLMULQDQ, the SSE/AVX2 rows the workload uses), each tested against `core::arch` or a portable model. AVX-512 rows stay refused. | yes | `blaze-emit` 350, `blaze-lir`, `blaze-build` |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
