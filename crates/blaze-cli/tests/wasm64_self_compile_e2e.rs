@@ -567,7 +567,7 @@ pub extern "C-unwind" fn main() -> u32 {
     let pkg = Arc::new(Package::new(Files::Folder(pkg_dir), env).expect("Package"));
 
     let input = lex("struct SelfCompiled;", Edition::E2024, a).expect("lex");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
 
     let ran = rt
         .expand(&loaded, &record.macros[0], &call, Edition::E2024, Arc::clone(&pkg), Limits::STANDARD, a)

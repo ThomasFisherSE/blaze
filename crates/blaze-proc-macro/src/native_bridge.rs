@@ -1400,12 +1400,7 @@ fn main() {
             let alloc = Alloc::global();
             let input = blaze_expand::lex("struct Point { x: u64, y: u64 }", blaze_expand::Edition::E2024, alloc)
                 .expect("lex struct Point");
-            let call = ProcCall {
-                kind: ProcKind::Derive,
-                input: &input,
-                attr_args: None,
-                file: Ok("src/lib.rs"),
-            };
+            let call = ProcCall { kind: ProcKind::Derive, input: &input, attr_args: None, file: Ok("src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
             let pool = NativeServerPool::new();
             let produced = pool
                 .expand_macro(serde_dylib, "Serialize", &call, Edition::E2024, &[], None, None, alloc)

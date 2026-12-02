@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use blaze_expand::ProcLimit;
+use blaze_expand::{CALL_COLUMN, CALL_LINE, ProcLimit};
 use blaze_ids::ContentId;
 use blaze_wasi::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
@@ -349,6 +349,52 @@ pub const CALL_FILE: &str = "place:file";
 /// machine's folder (rule 25).
 pub fn call_file_digest(shown: &str) -> ContentId {
     digest(shown.as_bytes())
+}
+
+/// The subject of the read `Span::local_file` makes: where the sandbox serves the call's file
+/// ([`served_file`]), which is the call's file and the package's root together.
+pub const CALL_LOCAL_FILE: &str = "place:local_file";
+
+/// The subject of the read the call site's `file` or `local_file` makes beside [`CALL_FILE`]:
+/// whether the call is itself written in that file (blaze-expand `ProcCall::written`; an
+/// attribute's or a derive's is), which the answer took for granted. A call an expansion
+/// wrote, under the same key, is refused, not answered by a kept row.
+pub const CALL_SITE: &str = "place:site";
+
+/// What the read [`CALL_LINE`] or [`CALL_COLUMN`] is answered by: the number's little-endian
+/// bytes (the subject tells which number it is).
+pub fn call_number_digest(number: u32) -> ContentId {
+    digest(&number.to_le_bytes())
+}
+
+/// What a proc macro's `Span::local_file` answers for the call's file `shown` (as `file!()`
+/// shows it) in `package`: where the macro's sandbox serves that file, under the root its
+/// `CARGO_MANIFEST_DIR` names (`/workspace/crates/a/src/lib.rs`, `/package/src/lib.rs`;
+/// blaze-expand `SeenRoot::write_served`). rustc answers the file's path on disk; the macro's
+/// whole file system is its sandbox, where this is the path that opens the file, and it holds
+/// nothing of this machine (rule 25). `None`: `shown` is no path the package's root shows.
+pub fn served_file(package: &Package, shown: &str) -> Option<String> {
+    let mut out = String::new();
+    match package.files.seen().write_served(shown, &mut out) {
+        Ok(true) => Some(out),
+        Ok(false) | Err(_) => None,
+    }
+}
+
+/// What a read of the call's place (a `place:` subject: [`CALL_FILE`], [`CALL_LINE`],
+/// [`CALL_COLUMN`], [`CALL_LOCAL_FILE`]) is answered by now, for `call` in `package`; `None`
+/// when `subject` is none of them. The inner `None`: the call is not placed so (no answer).
+/// The one valuing of these reads: the table's (table.rs `list_holds`) and the run's (host.rs)
+/// both take their answers from here.
+pub fn call_place_now(package: &Package, call: &blaze_expand::ProcCall<'_>, subject: &str) -> Option<Option<ContentId>> {
+    Some(match subject {
+        CALL_FILE => call.file.ok().map(call_file_digest),
+        CALL_LINE => call.written.ok().and_then(|at| at.line()).map(call_number_digest),
+        CALL_COLUMN => call.written.ok().and_then(|at| at.column()).map(call_number_digest),
+        CALL_LOCAL_FILE => call.file.ok().and_then(|shown| served_file(package, shown)).map(|path| digest(path.as_bytes())),
+        CALL_SITE => matches!(call.written, Ok(_) | Err(blaze_expand::Unplaced::AttrOrDerive)).then(|| digest(CALL_SITE.as_bytes())),
+        _ => return None,
+    })
 }
 
 /// Why a read's subject has no answer now: a subject of no known form, or a variable whose

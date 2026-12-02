@@ -30,6 +30,7 @@ mod attr_value;
 mod attrs;
 mod call_scratch;
 mod dep_proc_macro_exports;
+mod call_site_place;
 mod derive_where_shape;
 mod blocks;
 mod block_cfg;

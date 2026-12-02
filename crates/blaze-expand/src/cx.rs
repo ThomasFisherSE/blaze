@@ -46,6 +46,37 @@ pub trait ExpandCx {
         self.place(what)
     }
 
+    /// Where the call being expanded is itself written: its file's whole text and the byte its
+    /// invocation starts at, what a proc macro's `Span::call_site().line()` and `.column()`
+    /// count from ([`ProcCall::written`]). Unlike [`Self::place`] (core `line!`: the OUTERMOST
+    /// call), this is the call's own place, so a call an expansion wrote is
+    /// [`Unplaced::Elsewhere`] (rustc places its call site in the text of the macro that wrote
+    /// it). Asked for a proc macro's call only, and no read: the run records the line or column
+    /// it asked ([`CALL_LINE`]), and the expansion then its file's bytes
+    /// ([`Self::read_written_file`]). The default places nothing.
+    fn written(&self) -> Result<WrittenAt<'_>, Unplaced> {
+        Err(Unplaced::NoPlace)
+    }
+
+    /// [`Self::written`] for the call written at byte `call` of the text this host was made for
+    /// (item-relative, as [`Self::place_of_call`]): a body's host is told which call. The
+    /// default is its `written`.
+    fn written_of_call(&self, call: u32) -> Result<WrittenAt<'_>, Unplaced> {
+        let _ = call;
+        self.written()
+    }
+
+    /// Records that the expansion read the bytes of the file its call is written in
+    /// ([`Self::written`]'s text): asked after a proc macro's run that asked its call site's
+    /// line or column ([`CALL_LINE`], [`CALL_COLUMN`]), an answer any byte before the call
+    /// moves. The host records it where its task's read list takes a file's bytes (a data
+    /// read, as `include_bytes!`'s), so an edit of the file asks the expansion again while a
+    /// call that asked nothing of its place keeps reading only the file's items (rule 71).
+    /// Refused by default: a host that answers [`Self::written`] records it.
+    fn read_written_file(&self) -> Result<(), HostError> {
+        Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused })
+    }
+
     /// Runs the proc macro `def` on `call`, in its sandbox. Its output tokens come with their
     /// origins, one per token: an index of the input or attribute arguments it passed on, or
     /// made at `Span::call_site` ([`crate::Transparency::Transparent`]), `mixed_site`
@@ -261,6 +292,71 @@ pub struct ProcCall<'a> {
     /// macro asks it: the run records it then, and a kept answer that read it is taken for a
     /// call only where it is answered the same (blaze-proc-macro table.rs).
     pub file: Result<&'a str, HostError>,
+    /// Where the call itself is written ([`ExpandCx::written`]), or why it is not placed: what
+    /// its call site's `Span::line`, `column` and `file` answer. Counted only when the macro, or
+    /// a kept answer's read list, asks: an expansion that asks for no position keeps keys and
+    /// rows of item-relative inputs alone (rule 71), and does not run again when its item moves.
+    pub written: Result<WrittenAt<'a>, Unplaced>,
+}
+
+/// The subject of the read a proc macro's `Span::line` of its call site makes (blaze-proc-macro
+/// server.rs): the line the call starts on ([`ProcCall::written`]). A fact of the call, the
+/// one input of the expansion that moves when a line is added above the call, and an input only
+/// of the expansions that asked it (rule 71: an absolute position is an input of the one record
+/// that reads it, never of the rest). An expansion whose run read it reads its file's bytes
+/// ([`ExpandCx::read_written_file`]).
+pub const CALL_LINE: &str = "place:line";
+
+/// The subject of the read `Span::column` of the call site makes: the column, in characters
+/// from 1, the call starts at. As [`CALL_LINE`].
+pub const CALL_COLUMN: &str = "place:column";
+
+/// Where a call is written ([`ExpandCx::written`]): the whole text of its file and the byte its
+/// invocation starts at (a function-like call's path; rustc's `Span::call_site` starts there).
+/// Its line and column are counted from the text only when asked, by the one count
+/// ([`PlaceOf::counted`]); the place is no input of any key until a run reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WrittenAt<'a> {
+    pub text: &'a str,
+    pub at: u32,
+}
+
+impl WrittenAt<'_> {
+    /// The line the call starts on, from 1 (rustc's `Span::line`). `None`: `at` is no
+    /// character boundary of the text.
+    pub fn line(&self) -> Option<u32> {
+        PlaceOf::Line.counted(self.text, usize::try_from(self.at).ok()?)
+    }
+
+    /// The column the call starts at, from 1, in characters (rustc's `Span::column`: the
+    /// source map's `CharPos` plus one).
+    pub fn column(&self) -> Option<u32> {
+        PlaceOf::Column.counted(self.text, usize::try_from(self.at).ok()?)
+    }
+}
+
+/// Why a call has no [`WrittenAt`] place: each a refusal of the position a proc macro asks
+/// (never a made-up place, rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Unplaced {
+    /// The host was made for no file's text (a host that places no call).
+    NoPlace,
+    /// The call is not written in the text the host counts in: an expansion wrote it (rustc
+    /// places its call site where that macro's text is), or it stands in a body a macro wrote.
+    Elsewhere,
+    /// An attribute or derive call: rustc's call site is the attribute (`#[..]`) or the derive's
+    /// path inside `#[derive(..)]`, which the hosts do not place yet (they place the item).
+    AttrOrDerive,
+}
+
+impl fmt::Display for Unplaced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Unplaced::NoPlace => "the host places no call",
+            Unplaced::Elsewhere => "the call is written by an expansion, whose text blaze does not place for a macro",
+            Unplaced::AttrOrDerive => "an attribute or derive call's own place (its attribute) is not placed by blaze yet",
+        })
+    }
 }
 
 /// What a proc macro gave back: its tokens, each one's origin, and the outside reads its run

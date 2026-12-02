@@ -35,7 +35,7 @@
 use core::cell::LazyCell;
 
 use blaze_expand::seen::SeenRoot;
-use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
+use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream, Unplaced, WrittenAt};
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{AString, Alloc};
 use blaze_scope::resolve::{At, SourceTexts};
@@ -375,6 +375,36 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         }
     }
 
+    /// A proc macro's call written at byte `call` of the body's text: the file's text and the
+    /// call's byte in it ([`Placed::of`]), counted only if the macro asks its call site's line
+    /// or column. A body copied from an expansion ([`Placed::fixed`]: its calls are placed at
+    /// the call that wrote it, as `line!` is) has its calls written by that expansion:
+    /// [`Unplaced::Elsewhere`], as rustc places such a call site in the macro's text. No
+    /// place at all ([`Placed::of`] `None`): [`Unplaced::NoPlace`].
+    fn written_of_call(&self, call: u32) -> Result<WrittenAt<'_>, Unplaced> {
+        let Placed { text, start, fixed } = (*self.placed).ok_or(Unplaced::NoPlace)?;
+        if fixed {
+            return Err(Unplaced::Elsewhere);
+        }
+        let at = start.checked_add(call).ok_or(Unplaced::NoPlace)?;
+        Ok(WrittenAt { text, at })
+    }
+
+    /// A read of the body's file's bytes, listed with that file as an include of it is
+    /// ([`Self::include`]): the body's row then holds the file's raw-bytes cell, so an edit of
+    /// the file checks the body again and the proc-macro table runs again only the calls whose
+    /// line or column moved.
+    fn read_written_file(&self) -> Result<(), HostError> {
+        let sources = self.sources.ok_or(refused(HostAsk::Place))?;
+        let file = (*self.file).ok_or(refused(HostAsk::Place))?;
+        let package = sources.folder(self.krate).ok_or(refused(HostAsk::Place))?;
+        let from = file.package.in_package(package, self.alloc).ok_or(refused(HostAsk::Place))?;
+        match sources.read_data(self.krate, &from, &from) {
+            Some(_) => Ok(()),
+            None => Err(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }),
+        }
+    }
+
     fn run_proc_macro<'b>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
         self.sources.ok_or(refused(HostAsk::ProcMacro))?.run_proc_macro(self.krate, def, call, alloc)
     }
@@ -396,7 +426,15 @@ mod tests {
             (krate == 0 && path == "/package/3/src/abi.json").then_some("[]")
         }
         fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]> {
-            (krate == 0 && from == "/package/3/src/lib.rs" && path == "/package/3/src/abi.json").then_some(b"[]")
+            match (krate, from, path) {
+                (0, "/package/3/src/lib.rs", "/package/3/src/abi.json") => Some(b"[]"),
+                // The body's own file, read by itself: a proc macro asked its call's line.
+                (0, "/package/3/src/lib.rs", "/package/3/src/lib.rs") => {
+                    SELF_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    Some(TEXT.as_bytes())
+                }
+                _ => None,
+            }
         }
         fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
             match (krate, name) {
@@ -430,6 +468,9 @@ mod tests {
         // Its one data file is in its package: nothing to tell.
         fn left_package(&self, _: usize, _: blaze_scope::include_place::LeftPackage<'_>) {}
     }
+
+    /// How many times [`One`] was asked the body's own file as data.
+    static SELF_READS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     /// A file whose second item `fn b` starts at byte 10 (line 2, column 1) and writes
     /// `tracing::info!` at its byte 13 (line 3, column 5).
@@ -513,6 +554,19 @@ mod tests {
         assert_eq!(written_by_a_macro.place_of_call(PlaceOf::Line, 13), Err(refused), "control: an item a macro wrote is not placed here");
         let past = h.place_of_call(PlaceOf::Line, 1000);
         assert_eq!(past, Err(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }), "a call past the file is unreadable, never a line");
+    }
+
+    /// A proc macro that asked its call site's line read where in the body's file its call is:
+    /// the host reads that file's bytes as data, listed with the file itself (the body's row
+    /// then holds the file's raw-bytes cell, so an edit above the call checks the body again).
+    /// Control: a host with no sources refuses by name, never answers. Prints nothing; passes.
+    #[test]
+    fn a_placed_call_s_expansion_reads_its_body_s_file_bytes() {
+        static SOURCES: One = One;
+        let before = SELF_READS.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(host(Some(&SOURCES)).read_written_file(), Ok(()), "the body's file, read as data from itself");
+        assert_eq!(SELF_READS.load(core::sync::atomic::Ordering::Relaxed), before + 1, "one read of the body's file's bytes");
+        assert_eq!(host(None).read_written_file(), Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused }), "control: no sources");
     }
 
     /// tempo rt-loop a2000 (394 items not checked): tracing's `event!` writes its callsite
