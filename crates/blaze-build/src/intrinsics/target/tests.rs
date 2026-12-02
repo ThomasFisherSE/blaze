@@ -154,6 +154,18 @@ fn x86_intrinsics_are_named_and_build_their_rows() {
     let sixty_four = b.iconst(Ty::I64, 0x2_0011);
     assert!(super::x86_imm(&mut b, sixty_four).is_ok(), "an `i64` constant");
     super::build_x86(&mut b, clmul, &[x, y, imm, out]).expect("pclmulqdq builds");
+    // `_mm_prefetch::<3>` passes `(STRATEGY >> 2) & 1`, `STRATEGY & 3` and 1: folded to the
+    // instruction's 0, 3 and 1.
+    let Ok(Target::X86(prefetch)) = named("llvm.prefetch.p0") else { panic!("prefetch is a row") };
+    let (strategy, two, one) = (b.iconst(Ty::I32, 3), b.iconst(Ty::I32, 2), b.iconst(Ty::I32, 1));
+    let shifted = b.binary(Op::Ashr, Flags::NONE, strategy, two);
+    let rw = b.binary(Op::And, Flags::NONE, shifted, one);
+    let three = b.iconst(Ty::I32, 3);
+    let locality = b.binary(Op::And, Flags::NONE, strategy, three);
+    let rw = super::x86_imm(&mut b, rw).expect("a constant expression");
+    let locality = super::x86_imm(&mut b, locality).expect("a constant expression");
+    let cache = super::x86_imm(&mut b, one).expect("a constant");
+    super::build_x86(&mut b, prefetch, &[x, rw, locality, cache]).expect("prefetch builds");
     assert_eq!(super::x86_imm(&mut b, x), Err("an immediate that is not a constant"));
     assert_eq!(super::build_x86(&mut b, clmul, &[x, y, x, out]), Err("an operand not of the type its intrinsic takes"));
     assert_eq!(super::build_x86(&mut b, clmul, &[x, y, imm]), Err("a call with other than its intrinsic's operands"));
@@ -161,11 +173,15 @@ fn x86_intrinsics_are_named_and_build_their_rows() {
     let func = b.finish_checked().expect("a hand-built function builds");
     let view = func.view();
     let calls: Vec<usize> = (0..view.ops.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic).collect();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     let mut o = view.operands(calls[0]);
     assert_eq!(view.intrinsic_name(o.intrinsic()), b"llvm.x86.pclmulqdq");
     let args: Vec<_> = o.values().iter().collect();
     assert_eq!(args.len(), 4);
     assert_eq!((view.op(args[2].index()), view.data[args[2].index()]), (Op::Iconst, 0x11));
+    let mut o = view.operands(calls[1]);
+    assert_eq!(view.intrinsic_name(o.intrinsic()), b"llvm.prefetch.p0");
+    let imms: Vec<_> = o.values().iter().skip(1).map(|v| (view.op(v.index()), view.data[v.index()])).collect();
+    assert_eq!(imms, [(Op::Iconst, 0), (Op::Iconst, 3), (Op::Iconst, 1)]);
     println!("{} x86-64 rows named; pclmulqdq built with imm 0x11", blaze_lir::target_x86::ALL.len());
 }

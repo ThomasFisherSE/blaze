@@ -248,32 +248,17 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     Ok(())
 }
 
-/// The most casts [`x86_imm`] reads through (`IMM8 as u8` is one; a cast of a cast two).
-const IMM_CASTS_MOST: usize = 4;
-
-/// The immediate operand of an x86-64 intrinsic from the library's argument `value`: an
-/// `iconst`, or a `trunc`, `zext` or `sext` of one to 8 bits or more (stdarch passes a const
-/// generic, often cast: `pclmulqdq(a, b, IMM8 as u8)`), each of which keeps its low byte.
-/// Answers an `i32` `iconst` of that byte, the `imm8` the instruction encodes (`iconst`'s one
-/// data word holds the low 32 bits at every width: `Op::Iconst`'s rule). Anything else is
-/// refused: the instruction encodes its immediate.
+/// The immediate operand of an x86-64 intrinsic from the library's argument `value`: a
+/// constant, as blaze-lir's `arith::constant_int` folds one (stdarch passes a const generic,
+/// often cast or masked: `pclmulqdq(a, b, IMM8 as u8)`, `_mm_prefetch`'s
+/// `prefetch(p, (STRATEGY >> 2) & 1, STRATEGY & 3, 1)`). Answers an `i32` `iconst` of its low
+/// byte, the `imm8` the instruction encodes. Anything else is refused: the instruction encodes
+/// its immediate.
 pub fn x86_imm<A: Allocator + Clone>(b: &mut Builder<A, Full>, value: Value) -> Result<Value, &'static str> {
-    let view = b.func().view();
-    let mut at = value;
-    for _ in 0..=IMM_CASTS_MOST {
-        if at.index() >= view.len() {
-            break;
-        }
-        match view.op(at.index()) {
-            Op::Iconst => {
-                let word = view.data[at.index()];
-                return Ok(b.iconst(Ty::I32, u128::from(word & 0xff)));
-            }
-            Op::Trunc | Op::Zext | Op::Sext if view.ty(at).bits(64) >= 8 => at = view.operands(at.index()).value(),
-            _ => break,
-        }
-    }
-    Err("an immediate that is not a constant")
+    let Some(constant) = blaze_lir::arith::constant_int(&b.func().view(), value) else {
+        return Err("an immediate that is not a constant");
+    };
+    Ok(b.iconst(Ty::I32, constant & 0xff))
 }
 
 /// Builds a call of x86-64 intrinsic `x` (blaze-lir target_x86.rs): `target_intrinsic` of its

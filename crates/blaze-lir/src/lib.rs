@@ -54,7 +54,7 @@
 /// LIR's integer arithmetic, one home: what the evaluator runs and the simplify stage folds by.
 
 extern crate alloc;
-mod arith;
+pub mod arith;
 /// Bodies by identity and what a direct call reaches: the evaluator's and the inliner's seam.
 pub mod body;
 pub mod builder;

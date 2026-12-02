@@ -10,7 +10,7 @@
 //!
 //! Values are `u128`s holding a `width`-bit integer, the bits above the width zero.
 
-use crate::{IntCond, Op};
+use crate::{IntCond, Op, Value, View};
 
 /// Why a run stopped by a trap.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,4 +207,51 @@ pub(crate) fn iconst_value(word: u32, width: u32) -> u128 {
 pub(crate) fn wide_value(words: &[u32], width: u32) -> u128 {
     let value = words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word));
     value & mask(width)
+}
+
+/// The most instructions [`constant_int`] reads: an operand an instruction encodes is a const
+/// generic, cast and masked a few times at most (stdarch's `_mm_prefetch` passes
+/// `(STRATEGY >> 2) & 1`: three instructions).
+pub const CONSTANT_STEPS_MOST: usize = 8;
+
+/// The value of the scalar integer `value` of `view` when it is a constant: an `iconst`, an
+/// `iconst_wide`, or a conversion or two-operand operation of constants, reading at most
+/// [`CONSTANT_STEPS_MOST`] instructions. By the functions above, so it is what the reference
+/// evaluator gives for it (which, as here, gives a flagged operation its wrapping value).
+/// `None` for anything else, a trap, or more instructions than that.
+pub fn constant_int(view: &View<'_>, value: Value) -> Option<u128> {
+    let mut steps = CONSTANT_STEPS_MOST;
+    constant_within(view, value, &mut steps)
+}
+
+fn constant_within(view: &View<'_>, value: Value, steps: &mut usize) -> Option<u128> {
+    *steps = steps.checked_sub(1)?;
+    let inst = value.index();
+    if inst >= view.len() {
+        return None;
+    }
+    let ty = view.ty(value);
+    if !ty.is_scalar() || !ty.is_int() {
+        return None;
+    }
+    let width = ty.bits(view.head.ptr_bits);
+    let op = view.op(inst);
+    let mut o = view.operands(inst);
+    match op {
+        Op::Iconst => Some(iconst_value(o.imm(), width)),
+        Op::IconstWide => Some(wide_value(o.constant(), width)),
+        Op::Zext | Op::Sext | Op::Trunc => {
+            let from = o.value();
+            let from_width = view.ty(from).bits(view.head.ptr_bits);
+            Some(convert(op, constant_within(view, from, steps)?, from_width, width))
+        }
+        Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
+        | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umin | Op::Umax
+        | Op::Smin | Op::Smax => {
+            let (a, b) = (o.value(), o.value());
+            let (a, b) = (constant_within(view, a, steps)?, constant_within(view, b, steps)?);
+            binary(op, a, b, width).ok()
+        }
+        _ => None,
+    }
 }
