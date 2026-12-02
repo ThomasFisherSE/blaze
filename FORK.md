@@ -175,8 +175,11 @@ Each is a known stop between today and a large Bevy workspace building and runni
 3. **Native objects in an x86-64 program.** An x86-64 native image holds shared libraries only;
    an object with text, fixups or TLS is refused by name. `blake3`, `ring` and `aws-lc-sys` need
    it.
-4. **The optimizing tier.** Every x86-64 record comes from the Reference tier; the x86-64 Sota
-   emitter is not used, and there is no inline bulk memory. Too slow for a game.
+4. **Speed.** The x86-64 Sota tier is wired in, but `blaze run` emits every body at the Fast
+   profile with no mid-end and no inlining, and nothing promotes hot code: a warm numeric loop
+   ran about 50x slower than `cargo --release` (measured 2026-12-02). `build --release`
+   binaries were 4–10x slower than cargo's. `i128` bodies (the hash path of `foldhash`) still
+   take the Reference tier. `opt-level` in `[profile.*]` is read by nothing.
 5. **x86-64 `asm!` and `xgetbv`.** `__cpuid_count` (inline `asm!`) and the `llvm.x86.xgetbv`
    intrinsic are not built, so runtime CPU-feature detection (memchr's dispatch, and
    `is_x86_feature_detected!`) leaves unbuilt stubs that trap when called.
@@ -239,6 +242,10 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/uring-ring-sizing` (from `fork-base`) | Rings sized 512/1024 so the kernel needs two order-3 blocks, not an order-7 and an order-6; the ENOMEM message names the real cause; ring counters in `--stats`. | yes | `uring::tests` 49 (short `TMPDIR`) |
 | `patch/uring-driver-per-root` (from `fork-base`) | One driver ring per root instead of one per `Io::beside`/`Fs::home` call; the proc-macro runner's panic on a refused ring is a typed error. | yes | `io/tests.rs`; a simulation of a refused second tree, with a planted bug |
 | `patch/wasm-host-imports-complete` (from `fork-base`) | A proc-macro module that imports a host call the sandbox never defined (`blaze_seed::create_dir`, in `logos-derive`) failed to load. Every host now defines the whole import surface from one table; an ungranted call is denied at the call (`EPERM`). | yes | `blaze-wasi` 5; `blaze-proc-macro` `seed_imports_tests` |
+| `patch/read-back-host-isa` (on `x86-reference-tier`) | The read-back test harness emitted AArch64 on any host, so those tests segfaulted on x86-64. | yes | `read_back` 3 |
+| `patch/lir-eval-atomics` (on `linux-libm`) | The LIR evaluator runs atomics (single-threaded), so differential tests cover them. | yes | `blaze-lir` 386 |
+| `patch/lir-add-self-i1` (on `lir-eval-atomics`) | **A mid-end miscompile shared with arm64:** `add x, x` was rewritten to `shl x, 1`, which is wrong at `i1`. | yes | `blaze-lir` 387 |
+| `patch/x86-sota-records` (on `lir-add-self-i1`) | The x86-64 Sota tier makes records: about 93% of reached bodies (1,286 of 19,652 still go to the Reference tier, 90% of those for `i128`). Sota first, Reference per function when it refuses, as on arm64. | yes | `blaze-emit` 334; `sota_x64_run_tests` 20/20 incl. 1,878 random programs against the evaluator |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
