@@ -251,6 +251,8 @@ fn mac() -> TargetDesc<'static> {
             None => CfgAtom::flag(name, g()),
         });
     }
+    // The `dev` profile's atom (blaze-unit-graph rule 13: the desc carries it).
+    cfg.push(CfgAtom::flag("debug_assertions", g()));
     TargetDesc::new("aarch64-apple-darwin", cfg, g())
 }
 

@@ -207,5 +207,28 @@ pub fn dev_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result<blaze_
     Ok(blaze_ladder::panic_strategy::of_profile(dev_profile_panic(cx, root, frame)?))
 }
 
+/// What of a profile the unit graph's target takes (graph.rs `target_of`): its `panic` (the
+/// program's strategy, from which each unit's `cfg(panic)` is derived) and its
+/// `debug-assertions` (`cfg(debug_assertions)`), both as the root manifest sets them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProfileFacts {
+    pub panic: panic::ProfilePanic,
+    pub debug_assertions: bool,
+}
+
+/// The [`ProfileFacts`] of `which`, the profile the command builds with (graph.rs
+/// `GraphAsk::profile`): `debug-assertions` on in `dev`, off in `release`, unless the root's
+/// `[profile.<name>]` says otherwise (blaze-manifest `layout::profile::debug_assertions`).
+pub fn profile_facts(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &Frame) -> Result<ProfileFacts, CliError> {
+    let panic = profile_panic(cx, root, which, frame)?;
+    let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
+    let mut bytes = Bytes::new_in(frame, "the root manifest");
+    root.read_all(cx, &Path::new(ROOT_MANIFEST)?, &mut bytes)?;
+    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let erased = blaze_own::Erased::new(frame);
+    let debug_assertions = profile::debug_assertions(text, ManifestId(0), ROOT_MANIFEST, which, erased.handle()).map_err(|e| refused(&e))?;
+    Ok(ProfileFacts { panic, debug_assertions })
+}
+
 /// The workspace root's manifest, under the checkout's root.
 const ROOT_MANIFEST: &str = "Cargo.toml";

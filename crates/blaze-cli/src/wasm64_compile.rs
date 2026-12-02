@@ -1509,6 +1509,9 @@ fn resolve_wasm64_graph<'r>(
             None => CfgAtom::flag(name, alloc),
         });
     }
+    // The modules build under `dev`'s `cfg(debug_assertions)` in every profile (graph.rs
+    // `target_of`, `wasm_host_of`): the desc carries it (blaze-unit-graph rule 13).
+    cfg_atoms.push(CfgAtom::flag(crate::graph::DEBUG_ASSERTIONS, alloc));
     let wasm_desc = TargetDesc::new(WASM64_TARGET, cfg_atoms, alloc);
 
     // Seed the wasm64 host resolution with ALL `BuildScript` and `ProcMacro` units from

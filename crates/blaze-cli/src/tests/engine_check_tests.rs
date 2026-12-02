@@ -2484,8 +2484,9 @@ fn engine_check_scoped_skips_unrelated_sibling_and_preserves_whole_answer() {
     let asked = |scope, features| crate::engine_answer::scoped_root_name("ws", scope, features, cx.frame());
     let whole = crate::engine_check::CheckScope::Whole;
     let scoped = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
-    let (whole_x, whole_all, scoped_x) = (asked(whole, x), asked(whole, all), asked(scoped, x));
-    for (one, other) in [(&whole_x, whole_root.as_str()), (&whole_x, whole_all.as_str()), (&scoped_x, test_root.as_str()), (&scoped_x, whole_x.as_str())] {
+    let release = crate::graph::GraphAsk { profile: blaze_manifest::layout::profile::BuiltinProfile::Release, ..none };
+    let (whole_x, whole_all, scoped_x, whole_release) = (asked(whole, x), asked(whole, all), asked(scoped, x), asked(whole, release));
+    for (one, other) in [(&whole_x, whole_root.as_str()), (&whole_x, whole_all.as_str()), (&scoped_x, test_root.as_str()), (&scoped_x, whole_x.as_str()), (&whole_release, whole_root.as_str())] {
         assert_ne!(one.as_str(), other, "a feature flag names a root of its own");
     }
     assert!(crate::engine_answer::is_checkout_root(whole_x.as_str(), whole_root.as_str()), "a feature-asked root is the checkout's for `blaze clean`");

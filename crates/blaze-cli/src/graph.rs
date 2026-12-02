@@ -257,29 +257,48 @@ impl Parts {
 /// `Source::ask`), and the stored answer's root is named by them (engine_answer.rs
 /// `asked_root_name`), so a toggle never stands on an answer of other features and toggling
 /// back finds its own.
+///
+/// And the profile the command builds with ([`GraphAsk::profile`]): `dev` for `check`, `run`,
+/// `test` and `build`'s JIT, `release` for a program `build` exports (engine_export.rs
+/// `build_profile`). Its settings are read from the root manifest (a read of the layout); which
+/// profile is read is no file's, so it names the root as the features do. The graph's target
+/// takes the profile's `panic` and `debug-assertions` ([`target_of`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GraphAsk<'f> {
     pub features: &'f [&'f str],
     pub all_features: bool,
     pub no_default_features: bool,
+    pub profile: blaze_manifest::layout::profile::BuiltinProfile,
 }
 
 impl<'f> GraphAsk<'f> {
-    /// No flag: each root's `default`.
-    pub const NONE: GraphAsk<'static> = GraphAsk { features: &[], all_features: false, no_default_features: false };
+    /// No flag, the `dev` profile: each root's `default`, every root name as it always was.
+    pub const NONE: GraphAsk<'static> = GraphAsk { features: &[], all_features: false, no_default_features: false, profile: blaze_manifest::layout::profile::BuiltinProfile::Dev };
 
-    /// The flags of `flags`, canonical, in `frame`.
+    /// The flags of `flags`, canonical, in `frame`, and the profile they build with.
     pub(crate) fn of(flags: &crate::Flags<'_>, frame: &'f Frame) -> GraphAsk<'f> {
         let mut features: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(flags.features.len(), frame);
         features.extend(flags.features.iter().map(|feature| &*frame.alloc_str(feature)));
         features.sort_unstable();
         features.dedup();
-        GraphAsk { features: features.into_bump_slice(), all_features: flags.all_features, no_default_features: flags.no_default_features }
+        GraphAsk {
+            features: features.into_bump_slice(),
+            all_features: flags.all_features,
+            no_default_features: flags.no_default_features,
+            profile: crate::engine_export::build_profile(flags),
+        }
     }
 
-    /// Whether no flag was given.
+    /// No feature flag, the `dev` profile: the answer's root is named as it always was, and the
+    /// answer may be a base of another worktree (engine_answer.rs `BASES_ROOT`).
     pub fn is_none(&self) -> bool {
         *self == GraphAsk::NONE
+    }
+
+    /// No feature flag: the graph is the same whatever the selection (each root takes its
+    /// `default`), so a scoped check may stand on the whole answer of its profile.
+    pub fn selection_free(&self) -> bool {
+        self.features.is_empty() && !self.all_features && !self.no_default_features
     }
 
     /// The ask's bytes, each part handed to `part` (engine_answer.rs names a root by them).
@@ -290,6 +309,8 @@ impl<'f> GraphAsk<'f> {
             part(feature.as_bytes());
         }
         part(&[u8::from(self.all_features), u8::from(self.no_default_features)]);
+        part(b"profile");
+        part(self.profile.name().as_bytes());
     }
 }
 
@@ -504,7 +525,7 @@ pub fn rustflags_config(
 /// `--target`, so a build script's unit takes the flags as a library's does (cargo's rule
 /// without `--target`; the rule's twin is tested in blaze-manifest rustflags_tests.rs).
 pub fn target_of(
-    cx: &Cx, env: &crate::fetch::FetchEnv<'_>, config: &blaze_manifest::rustflags::RustflagsConfig<'_>, program: blaze_manifest::layout::panic::ProfilePanic, kind: &blaze_unit_graph::UnitKind<'_>, frame: &Frame,
+    cx: &Cx, env: &crate::fetch::FetchEnv<'_>, config: &blaze_manifest::rustflags::RustflagsConfig<'_>, program: crate::program::ProfileFacts, kind: &blaze_unit_graph::UnitKind<'_>, frame: &Frame,
 ) -> Result<Targeted, CliError> {
     if TRIPLE.is_empty() {
         return Err(CliError::Text { what: "this build's machine has no target triple the toolchain is cut for" });
@@ -520,7 +541,7 @@ pub fn target_of(
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     // The build script's run target is this machine's (the unit graph's host today).
     let cuts = blaze_world::panic::Cuts::read(view, TRIPLE).map_err(|e| refused(&e))?;
-    let panic = blaze_world::panic::unit_panic(program, blaze_world::Side::Target, kind, &cuts).map_err(|e| refused(&e))?;
+    let panic = blaze_world::panic::unit_panic(program.panic, blaze_world::Side::Target, kind, &cuts).map_err(|e| refused(&e))?;
     let atoms = view.cfg(TRIPLE).ok_or(CliError::Text { what: "the pinned toolchain was not cut for this machine's target" })?;
     let mut listed = Vec::new_in(frame);
     listed.extend(atoms);
@@ -540,6 +561,14 @@ pub fn target_of(
         });
     }
     cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, blaze_world::panic::cfg_value(panic), heap));
+    // The profile's `cfg(debug_assertions)` (blaze-unit-graph rule 13: the desc carries it).
+    // The host's units (build scripts, proc macros and what they depend on) keep it on in every
+    // profile: they run as wasm64 modules built under `dev`'s (wasm64_compile.rs, `wasm_host_of`),
+    // and what they are checked under is what runs. cargo gives them the profile's (its
+    // `build-override` inherits `debug-assertions`), so under `release` blaze differs there.
+    if program.debug_assertions || matches!(kind, blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::ProcMacro) {
+        cfg.push(CfgAtom::flag(DEBUG_ASSERTIONS, heap));
+    }
     for (name, value) in flags.cfg.iter() {
         cfg.push(match value {
             Some(value) => CfgAtom::pair(name.as_str(), value.as_str(), heap),
@@ -577,8 +606,13 @@ pub fn wasm_host_of(
             None => CfgAtom::flag(name, heap),
         });
     }
+    // `dev`'s, in every profile: what wasm64_compile.rs builds the modules under ([`target_of`]).
+    cfg.push(CfgAtom::flag(DEBUG_ASSERTIONS, heap));
     Ok(Some(TargetDesc::new(crate::wasm64_compile::WASM64_TARGET, cfg, heap)))
 }
+
+/// The cfg atom of a profile whose `debug-assertions` is on.
+pub(crate) const DEBUG_ASSERTIONS: &str = "debug_assertions";
 
 /// The note of the rustflags a unit takes that blaze does not apply ([`RUSTFLAGS_NOT_APPLIED`]),
 /// and of `target.'cfg(..)'` tables that did not settle in cargo's two turns.

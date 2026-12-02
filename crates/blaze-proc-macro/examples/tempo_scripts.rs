@@ -140,6 +140,8 @@ fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
             None => CfgAtom::flag(name, alloc),
         });
     }
+    // The `dev` profile's atom (blaze-unit-graph rule 13: the desc carries it).
+    cfg.push(CfgAtom::flag("debug_assertions", alloc));
     TargetDesc::new(TARGET, cfg, alloc)
 }
 

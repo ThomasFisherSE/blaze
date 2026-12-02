@@ -1968,6 +1968,25 @@ mod tests {
             assert!(matches!(flags(&dep), Err(CliError::Usage(_))), "{command}: `dep:` is refused");
         }
         assert!(matches!(flags(&args_of(&["blaze", "why", "src/lib.rs", "--features", "a"])), Err(CliError::UsageText(_))));
+        // The profile: `release` for a program `build` exports, `dev` for the rest (cargo's
+        // `--release`); either names the stored answer's root (engine_answer.rs).
+        // CONTROL: before, every command's graph was `dev`'s (`cfg(debug_assertions)` on).
+        use blaze_manifest::layout::profile::BuiltinProfile;
+        for (words, profile) in [
+            (&["blaze", "build", "--release"][..], BuiltinProfile::Release),
+            (&["blaze", "build", "--standalone"], BuiltinProfile::Release),
+            (&["blaze", "build", "--target", "wasm64"], BuiltinProfile::Release),
+            (&["blaze", "build"], BuiltinProfile::Dev),
+            (&["blaze", "run"], BuiltinProfile::Dev),
+            (&["blaze", "test"], BuiltinProfile::Dev),
+            (&["blaze", "check"], BuiltinProfile::Dev),
+        ] {
+            let args = args_of(words);
+            let ask = crate::graph::GraphAsk::of(&flags(&args).expect("flags"), &frame);
+            assert_eq!(ask.profile, profile, "{words:?}");
+            assert_eq!(ask.is_none(), profile == BuiltinProfile::Dev, "{words:?}");
+            assert!(ask.selection_free(), "{words:?}");
+        }
     }
 
     /// `blaze-cli-spec::blaze_app::BLAZE_APP` is the single source of truth for help, `export -> build`

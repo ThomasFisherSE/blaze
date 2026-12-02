@@ -48,8 +48,8 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// inputs ([`not_applied`]): the toolchain file ([`TOOLCHAIN_FILES`]: blaze builds with its own
 /// toolchain whatever a project pins, docs/toolchain.md), each cargo config key but `include`
 /// and the two `rustflags` (blaze-manifest rustflags.rs `RustflagsConfig::not_read`), and a
-/// root profile's `debug-assertions = false` (blaze's `cfg(debug_assertions)` is always on,
-/// blaze-world toolchain.rs `PROFILE`).
+/// `debug-assertions` blaze does not read (another profile's than `dev` and `release`, a
+/// `package.<spec>` override's, a `build-override`'s: [`told_profiles`]).
 pub const INPUT_NOT_APPLIED: u16 = 50;
 /// The toolchain files rustup reads in a project's folder, in its order: `rust-toolchain` is
 /// taken over `rust-toolchain.toml` when both are there. Each is a read of the layout, so making,
@@ -352,21 +352,39 @@ fn told_config(config: &blaze_manifest::rustflags::RustflagsConfig<'_>, made: &m
     }
 }
 
-/// [`INPUT_NOT_APPLIED`] for each `[profile.<name>] debug-assertions = false` of the root's
-/// manifest `text`, at its line: blaze's `cfg(debug_assertions)` is on in every unit. A manifest
-/// that is no TOML says nothing here: the layout refuses it by name.
+/// [`INPUT_NOT_APPLIED`] for each `debug-assertions` of the root's manifest `text` blaze does not
+/// apply, at its line. Applied, and so not said: `[profile.dev]`'s and `[profile.release]`'s
+/// (graph.rs `target_of`, for the target's units). Said: another profile's (`test`, `bench`, a
+/// custom one: blaze builds with `dev` and `release` alone), a `package.<spec>` override's and a
+/// `build-override`'s (blaze reads a profile's own table alone). A manifest that is no TOML says
+/// nothing here: the layout refuses it by name.
 fn told_profiles(text: &str, made: &mut Made<'_>, frame: &Frame) {
+    const OTHER: &str = "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone, each `cfg(debug_assertions)` as its own `[profile.<name>]` table sets it";
+    const OVERRIDE: &str = "blaze reads a profile's own `debug-assertions` alone: every unit takes the profile's";
     let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame) else { return };
     let Some(profiles) = doc.root().get("profile") else { return };
-    for profile in profiles.children() {
-        let Some(setting) = profile.get("debug-assertions") else { continue };
-        if setting.as_bool() != Some(false) {
-            continue;
-        }
+    let mut say = |setting: &blaze_toml::Item<'_, '_, &Frame>, written: &str, why: &str| {
         let span = setting.span();
         let at = (u32::try_from(span.start).unwrap_or(0), u32::try_from(span.end).unwrap_or(0));
-        let written = bstd::mem::format_in!(frame, "profile.{}.debug-assertions = false", profile.key());
-        made.find(INPUT_NOT_APPLIED, at, &[MANIFEST_NAME, "\x1f", written.as_str(), "\x1f", "`cfg(debug_assertions)` is on in every unit blaze checks and builds"]);
+        let written = bstd::mem::format_in!(frame, "{written}.debug-assertions = {}", setting.as_bool().map_or("?", |on| if on { "true" } else { "false" }));
+        made.find(INPUT_NOT_APPLIED, at, &[MANIFEST_NAME, "\x1f", written.as_str(), "\x1f", why]);
+    };
+    for profile in profiles.children() {
+        let name = profile.key();
+        if let Some(setting) = profile.get("debug-assertions")
+            && !matches!(name, "dev" | "release")
+        {
+            say(&setting, bstd::mem::format_in!(frame, "profile.{name}").as_str(), OTHER);
+        }
+        if let Some(setting) = profile.get("build-override").and_then(|table| table.get("debug-assertions")) {
+            say(&setting, bstd::mem::format_in!(frame, "profile.{name}.build-override").as_str(), OVERRIDE);
+        }
+        let Some(packages) = profile.get("package") else { continue };
+        for package in packages.children() {
+            if let Some(setting) = package.get("debug-assertions") {
+                say(&setting, bstd::mem::format_in!(frame, "profile.{name}.package.{:?}", package.key()).as_str(), OVERRIDE);
+            }
+        }
     }
 }
 
@@ -1235,8 +1253,8 @@ mod tests {
 
     /// The root's units say each input cargo would apply and blaze does not
     /// (`INPUT_NOT_APPLIED`, a note): the toolchain file with the channel it pins and blaze's
-    /// own, each cargo config key but `rustflags` (one note a key), and a profile's
-    /// `debug-assertions = false` at its line. Both toolchain files are reads of the layout,
+    /// own, each cargo config key but `rustflags` (one note a key), and each `debug-assertions`
+    /// blaze does not read, at its line. Both toolchain files are reads of the layout,
     /// there or not, and editing the pin moves the units' source. CONTROL: the member alone
     /// says nothing (before this, every one of these was ignored without a word).
     #[test]
@@ -1261,7 +1279,7 @@ mod tests {
         assert!(none.is_empty(), "{none:?}");
         assert_eq!(rows, [("rust-toolchain".to_owned(), false), ("rust-toolchain.toml".to_owned(), false)]);
         let mut files = MEMBER.to_vec();
-        files[0].1 = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ndebug-assertions = false\n";
+        files[0].1 = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ndebug-assertions = false\n\n[profile.dev.package.\"*\"]\ndebug-assertions = true\n\n[profile.test]\ndebug-assertions = false\n";
         files.push(("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\ncomponents = [\"clippy\"]\n"));
         files.push((".cargo/config.toml", "[env]\nFOO = \"bar\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n"));
         let (told, pinned, _) = said(&files);
@@ -1272,7 +1290,10 @@ mod tests {
         assert_eq!(
             told,
             [
-                args(["Cargo.toml", "profile.dev.debug-assertions = false", "`cfg(debug_assertions)` is on in every unit blaze checks and builds"]),
+                // `[profile.dev] debug-assertions` is applied (graph.rs `target_of`): not said.
+                // CONTROL: before it was applied, it was said here.
+                args(["Cargo.toml", "profile.dev.package.\"*\".debug-assertions = true", "blaze reads a profile's own `debug-assertions` alone: every unit takes the profile's"]),
+                args(["Cargo.toml", "profile.test.debug-assertions = false", "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone, each `cfg(debug_assertions)` as its own `[profile.<name>]` table sets it"]),
                 args(["rust-toolchain.toml", "channel = \"1.100.0\"", &pin]),
                 args([".cargo/config.toml", "env", config]),
                 args([".cargo/config.toml", "target.x86_64-unknown-linux-gnu.linker", config]),

@@ -550,6 +550,20 @@ const fn select_build_mode(target: BuildTarget, release: bool, standalone: bool)
     }
 }
 
+/// The profile a command's units are built with (graph.rs `GraphAsk::profile`, which names the
+/// stored answer's root and gives the graph's target its `panic` and `debug-assertions`):
+/// `release` for a program `blaze build` exports ([`export_program`], which reads
+/// `[profile.release]`: `--release`, `--standalone`, `--target wasm64`), else `dev` (`check`,
+/// `run`, `test`, `build`'s JIT). A `--target` blaze does not know is `dev` here and refused by
+/// [`command`] before anything is checked.
+pub(crate) fn build_profile(flags: &crate::Flags<'_>) -> blaze_manifest::layout::profile::BuiltinProfile {
+    use blaze_manifest::layout::profile::BuiltinProfile;
+    match parse_build_target(flags.target) {
+        Ok(target) if select_build_mode(target, flags.release, flags.standalone) != BuildMode::JitOnCall => BuiltinProfile::Release,
+        _ => BuiltinProfile::Dev,
+    }
+}
+
 /// Top-level `blaze build` command entry point, dispatched from `main.rs`.
 #[expect(clippy::too_many_arguments, reason = "top-level command entry: each argument one capability extracted at main")]
 pub(crate) fn command(

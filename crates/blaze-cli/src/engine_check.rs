@@ -3517,16 +3517,18 @@ fn checking<'f, 's: 'f>(
     }
     // 0. The stored answer (engine_answer.rs): its pointer, then the sweep of what it read.
     // Nothing moved, nothing owed and no findings kept: the certificate, from the pointer alone.
-    // Both roots are named by cargo's feature flags (engine_answer.rs `asked_root_name`): what
-    // the stored answer read cannot tell two asks apart, the root's name does. An answer made for
-    // another selection is of the same graph only under no flag (the flags apply to the selected
-    // members, so `-p a --features x` and `--features x` resolve differently): under flags a
-    // scoped check never starts from or certifies on this checkout's whole answer, and no check
-    // starts from another worktree's (`foreign_answers_apply`); the home's bases (`BASES_ROOT`)
-    // are answers under no flag alone (the save below keeps no other).
+    // Both roots are named by cargo's feature flags and the profile (engine_answer.rs
+    // `asked_root_name`): what the stored answer read cannot tell two asks apart, the root's name
+    // does. An answer made for another selection is of the same graph only under no feature flag
+    // (the flags apply to the selected members, so `-p a --features x` and `--features x`
+    // resolve differently): under flags a scoped check never starts from or certifies on this
+    // checkout's whole answer (`own_whole_applies`). The home's bases (`BASES_ROOT`) are answers
+    // under no flag and the `dev` profile alone (the save below keeps no other), and no other
+    // check starts from one (`bases_apply`).
     let whole_root = crate::engine_answer::asked_root_name(place.checkout, features, frame);
     let answer_root = crate::engine_answer::scoped_root_name(place.checkout, check_scope, features, frame);
-    let foreign_answers_apply = features.is_none();
+    let own_whole_applies = features.selection_free();
+    let bases_apply = features.is_none();
     let view_slot = crate::engine_lines::ViewSlot::load(&opened.lent, answer_root.as_str(), fresh, shown, &tools, frame)?;
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FallbackFrom {
@@ -3544,7 +3546,7 @@ fn checking<'f, 's: 'f>(
         lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
         root: &Dir<ReadWrite>,
         check_scope: CheckScope<'_>,
-        foreign_answers_apply: bool,
+        (own_whole_applies, bases_apply): (bool, bool),
         whole_root: &str,
         toolchain: blaze_toolchain::ToolchainId,
         tools: &blaze_engine::Tools,
@@ -3555,7 +3557,7 @@ fn checking<'f, 's: 'f>(
         frame: &'f Frame,
     ) -> Result<Option<(crate::engine_answer::LoadedBase<'m, 'a>, FallbackFrom)>, CliError> {
         if !check_scope.is_whole()
-            && foreign_answers_apply
+            && own_whole_applies
             && let Some(loaded) = crate::engine_answer::open_named_base(
                 cx,
                 store,
@@ -3571,7 +3573,7 @@ fn checking<'f, 's: 'f>(
         {
             return Ok(Some((loaded, FallbackFrom::OwnWhole)));
         }
-        if foreign_answers_apply
+        if bases_apply
             && let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, exclude, require_current_tools, alloc, frame)?
         {
             return Ok(Some((loaded, FallbackFrom::OtherWorkspace)));
@@ -3599,7 +3601,7 @@ fn checking<'f, 's: 'f>(
         if !fresh {
             match recovery {
                 StoredRecovery::SkipOwn { exclude } => {
-                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                         && from != FallbackFrom::Toolchain
                     {
                         pointer = Some(loaded.pointer);
@@ -3622,7 +3624,7 @@ fn checking<'f, 's: 'f>(
                         None => {
                             let mut loaded_own_whole = false;
                             if !check_scope.is_whole()
-                                && foreign_answers_apply
+                                && own_whole_applies
                                 && let Some(Ok(whole_ptr)) = crate::engine_answer::load_pointer(cx, &mut store, &whole_root)?
                                 && let Ok(lines) = crate::engine_answer::load_lines_in(cx, &mut store, whole_ptr.lines, frame, heap.shared())?
                             {
@@ -3632,7 +3634,7 @@ fn checking<'f, 's: 'f>(
                                 loaded_own_whole = true;
                             }
                             if !loaded_own_whole
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -3650,7 +3652,7 @@ fn checking<'f, 's: 'f>(
                         Some(Err(why)) => {
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             if allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -3678,7 +3680,7 @@ fn checking<'f, 's: 'f>(
                             let mut used_fallback = false;
                             if !own_ptr.certifies_under(&tools)
                                 && allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                                 && from != FallbackFrom::Toolchain
                             {
                                 pointer = Some(loaded.pointer);
@@ -3697,7 +3699,7 @@ fn checking<'f, 's: 'f>(
                                     }
                                     Err(why) => {
                                         if allow_stale_fallback
-                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                                         {
                                             pointer = Some(loaded.pointer);
                                             last_lines = Some(loaded.lines);
@@ -3915,7 +3917,7 @@ fn checking<'f, 's: 'f>(
     if !fresh
         && !check_scope.is_whole()
         && !own_whole
-        && foreign_answers_apply
+        && own_whole_applies
         && recovery == StoredRecovery::Normal
         && (own_scoped_moved || base != crate::engine_ready_edit::StoredBase::Own)
         && let Some(Ok(whole_ptr)) = crate::engine_answer::load_pointer(cx, &mut store, whole_root.as_str())?
@@ -4042,7 +4044,7 @@ fn checking<'f, 's: 'f>(
                         | crate::engine_answer::Unreadable::MissingReach { .. }
                 );
                 let fallback = if !other_checkout && allow_stale_fallback {
-                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, foreign_answers_apply, &whole_root, toolchain, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
+                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, (own_whole_applies, bases_apply), &whole_root, toolchain, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
                 } else {
                     None
                 };
@@ -4351,7 +4353,9 @@ fn checking<'f, 's: 'f>(
             phases.mark_cx(cx, "layout", frame);
             let units = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             if let (Some(lockfile), Some(parts)) = (laid_here.lock.as_ref(), laid_here.parts.take()) {
-                let program = crate::program::dev_profile_panic(cx, root, frame)?;
+                // The profile the command builds with (graph.rs `GraphAsk::profile`): its `panic`
+                // and `debug-assertions`, as the root manifest sets them.
+                let program = crate::program::profile_facts(cx, root, features.profile, frame)?;
                 // Each with the rustflags cargo gives its unit (graph.rs `target_of`): a `--cfg`
                 // of the checkout's `.cargo/config.toml` reaches every unit's cfg.
                 let target = crate::graph::target_of(cx, &env, &laid_here.rustflags, program, &blaze_unit_graph::UnitKind::Lib, frame)?;
@@ -5096,7 +5100,7 @@ fn checking<'f, 's: 'f>(
         // either: the ready path's writes the pages its changed rows sit on and no header shard
         // (engine_answer.rs `save_changes`); the phase path's rewrites the shards too (`save_edit`).
         // Only an answer under no feature flag is a base another worktree starts from.
-        let save_base = if check_scope.is_whole() && foreign_answers_apply {
+        let save_base = if check_scope.is_whole() && bases_apply {
             crate::engine_answer::SaveBase::KeepWith(crate::engine_answer::BaseAux {
                 members: next_members,
                 grains: next_grains,

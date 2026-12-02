@@ -1031,8 +1031,10 @@ enum Kind {
 }
 
 /// A unit's cfg set (rule 13): its platform's atoms, `feature = "f"` for each feature on,
-/// `debug_assertions` (`check` builds the dev profile, whose `debug-assertions` is on, build
-/// overrides included), `test` on a test harness and `proc_macro` on a proc macro; sorted.
+/// `test` on a test harness and `proc_macro` on a proc macro; sorted. `debug_assertions` is
+/// the profile's, and the profile's atoms are the desc's (the caller puts `debug_assertions` in
+/// a desc of a profile whose `debug-assertions` is on: blaze-cli graph.rs `target_of`), as its
+/// `panic` atom is.
 /// The one place it is made: the record ([`crate::record`]) holds none and remakes it here.
 ///
 /// `unwinds` ([`ignores_profile_panic`]): the unit is a test or bench, which Cargo builds with
@@ -1059,7 +1061,6 @@ pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: b
     for feature in features.iter() {
         cfg.push(CfgAtom { name: own("feature", alloc), value: Some(own(feature.as_str(), alloc)) });
     }
-    cfg.push(CfgAtom::flag("debug_assertions", alloc));
     if test {
         cfg.push(CfgAtom::flag("test", alloc));
     }

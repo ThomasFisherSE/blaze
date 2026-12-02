@@ -175,6 +175,8 @@ fn mac(alloc: Alloc<'static>, panic: blaze_ladder::run::Panic) -> TargetDesc<'st
         });
     }
     cfg.push(CfgAtom::pair(blaze_ladder::panic_strategy::CFG_KEY, blaze_ladder::panic_strategy::cfg_value(panic), alloc));
+    // The `dev` profile's atom (blaze-unit-graph rule 13: the desc carries it).
+    cfg.push(CfgAtom::flag("debug_assertions", alloc));
     TargetDesc::new(TRIPLE, cfg, alloc)
 }
 

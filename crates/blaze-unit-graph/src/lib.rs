@@ -93,9 +93,10 @@
 //!    side and its build-dependencies; its outputs (`cargo::rustc-cfg`) join the unit later.
 //!    `links` is carried for that later step.
 //! 13. **cfgs** ("Features": "`feature = \"..\"`"; "Profiles": `debug-assertions`; "Conditional
-//!    compilation" in the Reference). A unit's cfg set is its platform's atoms, a
-//!    `feature = "f"` per feature on, `debug_assertions` (check builds the dev profile), `test`
-//!    for a test unit, and `proc_macro` for a proc macro.
+//!    compilation" in the Reference). A unit's cfg set is its platform's atoms (with the
+//!    profile's: `debug_assertions` when the profile's `debug-assertions` is on, which the
+//!    caller puts in the [`TargetDesc`]), a `feature = "f"` per feature on, `test` for a test
+//!    unit, and `proc_macro` for a proc macro.
 //!
 //! # The output, and features as conditions
 //!
@@ -238,7 +239,8 @@ pub struct Unit<'a> {
     pub root: Text<'a>,
     /// Sorted.
     pub features: AVec<'a, Text<'a>>,
-    /// Sorted: the platform's atoms, the features, and `debug_assertions`, `test`, `proc_macro`.
+    /// Sorted: the platform's atoms (`debug_assertions` among them when the profile has it
+    /// on), the features, and `test`, `proc_macro`.
     pub cfg: AVec<'a, CfgAtom<'a>>,
     /// Sorted by name.
     pub deps: AVec<'a, UnitDep<'a>>,
