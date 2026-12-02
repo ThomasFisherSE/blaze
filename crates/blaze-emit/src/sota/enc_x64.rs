@@ -571,22 +571,6 @@ pub(crate) fn mfence<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
 }
 
-/// `lock xadd [ptr], val` (returns old value in `val`).
-pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(0xf0); // LOCK
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x0f);
-    buf.push(0xc1);
-    emit_mem_base_disp(buf, val, ptr, 0);
-}
-
-/// `xchg [ptr], val` (implicit LOCK on x86-64; returns old value in `val`).
-pub(crate) fn xchg64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x87);
-    emit_mem_base_disp(buf, val, ptr, 0);
-}
-
 // --- Scalar SSE2 Floating-Point (`f32`/`f64`) ---
 
 pub(crate) fn movfp_rr<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, src: XReg) {

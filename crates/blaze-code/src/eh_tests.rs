@@ -65,7 +65,8 @@ fn rows_round_trip_and_every_break_is_refused() {
 
     assert_eq!(Frame::of_word(0x3000_0000), Err(UnwindError::FrameForm { word: 0x3000_0000, form: 3 }));
     assert_eq!(Frame::of_word(0x1000_0020), Err(UnwindError::FrameBits { word: 0x1000_0020 }));
-    assert_eq!(Frame::of_word(0x2000_0001), Err(UnwindError::FrameBits { word: 0x2000_0001 }));
+    // Form 2's bits name its pushed registers (`rbx`, `r12`..`r15`): the next bit is none.
+    assert_eq!(Frame::of_word(0x2000_0020), Err(UnwindError::FrameBits { word: 0x2000_0020 }));
     assert!(matches!(Frame::Arm64 { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
 
     let word = Frame::PLAIN.word().unwrap();
@@ -419,11 +420,11 @@ fn an_x86_64_frame_reads_back() {
     ];
     let mut r = CodeRecord::for_arch(Arch::X86_64, alloc);
     r.code.extend_from_slice(&[0x90; 40]);
-    unwind::fill(&mut r, Frame::X64, &rows).unwrap();
+    unwind::fill(&mut r, Frame::X64_PLAIN, &rows).unwrap();
     let mut bytes = Vec::new_in(alloc);
     r.seal().unwrap().encode(&mut bytes);
     let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
-    assert_eq!(read.frame(), Some(Frame::X64));
+    assert_eq!(read.frame(), Some(Frame::X64_PLAIN));
     let back: StdVec<Row> = (0..read.rows()).map(|i| read.row(i)).collect();
     assert_eq!(back, rows);
 
@@ -444,7 +445,7 @@ fn an_x86_64_frame_reads_back() {
     }
     assert_eq!(find_action(&b, lsda, CODE_AT, CODE_AT + 25), Found::Terminate, "a call with no row");
 
-    let word = Frame::X64.word().unwrap();
+    let word = Frame::X64_PLAIN.word().unwrap();
     let bytes = raw(4, word, &[], alloc);
     let refused = unwind::read(CodeView::read(&bytes).unwrap()).err();
     assert_eq!(refused, Some(UnwindError::FrameArch { word, arch: Arch::Arm64 }));
@@ -457,6 +458,52 @@ fn an_x86_64_frame_reads_back() {
     let refused = unwind::read(CodeView::read(&bytes).unwrap()).err();
     assert_eq!(refused, Some(UnwindError::PadInPrologue { start: 2, prologue: 4 }));
     println!("eh: an x86-64 frame's CIE, FDE and LSDA read back; another architecture's frame word refused");
+}
+
+/// The x86-64 frame with callee-saved registers pushed after the frame pointer (unwind.rs,
+/// form 2, the x86-64 Sota prologue): `push rbp; mov rbp, rsp; push rbx; push r12; push r15`
+/// is a 9-byte prologue; each register is described from the byte after its push, the `k`th
+/// at `CFA - 24 - 8k`, so an unwinder restores them in the caller. The word round-trips; a pad
+/// inside the longer prologue and a word with a bit past `r15` are refused by name.
+///
+/// Prints `eh: an x86-64 frame's pushed rbx, r12, r15 are described at CFA-24, -32, -40`.
+#[test]
+fn an_x86_64_frame_describes_its_pushed_registers() {
+    use crate::record::Arch;
+    let alloc = blaze_own::testing::heap().alloc();
+    let frame = Frame::X64 { saved: 0b1_0011 };
+    assert_eq!(frame.prologue(), 9);
+    let word = frame.word().unwrap();
+    assert_eq!(Frame::of_word(word), Ok(Some(frame)));
+    assert_eq!(Frame::of_word(word | 0x20), Err(UnwindError::FrameBits { word: word | 0x20 }));
+    let rows = [Row { start: 20, len: 6, landing: 0, action: Action::Continue }];
+    let mut r = CodeRecord::for_arch(Arch::X86_64, alloc);
+    r.code.extend_from_slice(&[0x90; 40]);
+    unwind::fill(&mut r, frame, &rows).unwrap();
+    let mut bytes = Vec::new_in(alloc);
+    r.seal().unwrap().encode(&mut bytes);
+    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    assert_eq!(read.frame(), Some(frame));
+    let mut out = Vec::new_in(alloc);
+    let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: None };
+    eh::entry(&read, placed, &mut out).unwrap();
+    let b = out.to_vec();
+    let fp = unwind_at(&b, CODE_AT + 4);
+    assert_eq!((fp.cfa, &fp.saved[..]), ((6, 16), &[(6, -16), (16, -8)][..]));
+    let after_rbx = unwind_at(&b, CODE_AT + 5);
+    assert_eq!(&after_rbx.saved[..], &[(3, -24), (6, -16), (16, -8)][..]);
+    let body = unwind_at(&b, CODE_AT + 9);
+    assert_eq!((body.cfa, &body.saved[..]), ((6, 16), &[(3, -24), (6, -16), (12, -32), (15, -40), (16, -8)][..]));
+
+    let mut r = CodeRecord::for_arch(Arch::X86_64, alloc);
+    r.code.extend_from_slice(&[0x90; 16]);
+    r.frame = word;
+    r.pads.push(Pad { start: 6, len: 3, landing: 0, action: Action::Continue.code() });
+    let mut bytes = Vec::new_in(alloc);
+    r.seal().unwrap().encode(&mut bytes);
+    let refused = unwind::read(CodeView::read(&bytes).unwrap()).err();
+    assert_eq!(refused, Some(UnwindError::PadInPrologue { start: 6, prologue: 9 }));
+    println!("eh: an x86-64 frame's pushed rbx, r12, r15 are described at CFA-24, -32, -40");
 }
 
 /// Prints `eh: a pad one instruction late is caught: the call at 20 finds Terminate, not Cleanup(..)`.

@@ -76,7 +76,7 @@ fn records() -> [AVec<'static, u8>; 3] {
             &x64::trap(1),                  // 28
         ],
         &[(4, Ok(sym("thrower"))), (22, Err("exit"))],
-        Some(Frame::X64),
+        Some(Frame::X64_PLAIN),
         &[Row { start: 4, len: 6, landing: 17, action: Action::Cleanup }],
     );
     // thrower: a zeroed 32-byte _Unwind_Exception on the (16-aligned) stack, raised; the trap
@@ -93,7 +93,7 @@ fn records() -> [AVec<'static, u8>; 3] {
             &x64::trap(2),                        // 29
         ],
         &[(23, Err("_Unwind_RaiseException"))],
-        Some(Frame::X64),
+        Some(Frame::X64_PLAIN),
         &[],
     );
     let personality = rec(

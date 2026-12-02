@@ -45,9 +45,47 @@ unsafe extern "C" {
     fn __fixunsdfti(a: f64) -> u128;
 }
 
+/// Two integers back, in `rax` then `rdx` (psABI 3.2.3).
+#[repr(C)]
+pub(crate) struct TwoInts(pub u64, pub u64);
+
+/// Two floats back, in `xmm0` then `xmm1`.
+#[repr(C)]
+pub(crate) struct TwoFloats(pub f64, pub f64);
+
+/// An integer and a float back, in `rax` and `xmm0`.
+#[repr(C)]
+pub(crate) struct IntFloat(pub u64, pub f64);
+
+/// A test callee of two values, by C name in [`routines`]; garbage above the low byte of its
+/// first, which a caller reading an `i8` must clear.
+pub(crate) extern "C" fn blaze_test_two_ints(a: u64, b: u64) -> TwoInts {
+    TwoInts((a ^ b) | 0x5a5a_5a5a_5a5a_5a00, a.wrapping_sub(b))
+}
+
+/// A test callee of two floats.
+pub(crate) extern "C" fn blaze_test_two_floats(a: u64, b: u64) -> TwoFloats {
+    TwoFloats(f64::from_bits(b), f64::from_bits(a.rotate_left(9)))
+}
+
+/// A test callee of an integer and a float.
+pub(crate) extern "C" fn blaze_test_int_float(a: u64, b: u64) -> IntFloat {
+    IntFloat(a.wrapping_mul(b), f64::from_bits(a ^ 0x0123_4567_89ab_cdef))
+}
+
+/// A test callee that hands back its argument register whole: what a caller left above an
+/// argument's width.
+pub(crate) extern "C" fn blaze_test_whole(a: u64) -> u64 {
+    a
+}
+
 /// The routines a test function may call, by C name, with their addresses.
-fn routines() -> [(&'static str, u64); 16] {
+fn routines() -> [(&'static str, u64); 20] {
     [
+        ("blaze_test_whole", blaze_test_whole as usize as u64),
+        ("blaze_test_two_ints", blaze_test_two_ints as usize as u64),
+        ("blaze_test_two_floats", blaze_test_two_floats as usize as u64),
+        ("blaze_test_int_float", blaze_test_int_float as usize as u64),
         ("fmod", fmod as usize as u64),
         ("fmodf", fmodf as usize as u64),
         ("fma", fma as usize as u64),
@@ -67,7 +105,7 @@ fn routines() -> [(&'static str, u64); 16] {
     ]
 }
 
-struct NoNames;
+pub(crate) struct NoNames;
 
 impl Names for NoNames {
     fn name(&self, _of: Outside) -> Option<Named<'_>> {
@@ -102,6 +140,13 @@ fn placed(func: &Func<Global>) -> Executable {
     let verified = blaze_lir::verify(view).expect("the test's function is LIR");
     let (record, _, _) = emit_record_up_to(verified, &NoNames, &RoutinePlaces::NONE, X64, BULK_INLINE_MOST, alloc)
         .unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(view)));
+    placed_record(record)
+}
+
+/// An x86-64 `record` (of any tier) sealed, read back and placed at the addresses it runs at,
+/// each site of a C name completed through the test's routine table ([`routines`]).
+pub(crate) fn placed_record(record: blaze_code::record::CodeRecord<'_>) -> Executable {
+    let alloc = Alloc::global();
     assert_eq!(record.arch, Arch::X86_64);
     let sealed = record.seal().expect("the x86-64 record seals");
     let mut bytes = AVec::new_in(alloc);
@@ -123,7 +168,7 @@ fn placed(func: &Func<Global>) -> Executable {
 }
 
 /// The evaluator's one return on `args`, or `None` where it traps or calls the run undefined.
-fn reference(func: &Func<Global>, args: &[u128]) -> Option<u128> {
+pub(crate) fn reference(func: &Func<Global>, args: &[u128]) -> Option<u128> {
     let vals: Vec<Val> = args.iter().map(|&it| Val::Int(it)).collect();
     match eval::run_in(func.view(), &vals, FUEL, Global).expect("the evaluator runs it") {
         Outcome::Returned(values) => match values.first() {
@@ -309,12 +354,25 @@ fn f64s() -> [f64; 14] {
 
 /// IEEE 754-2019 `minimum`: a NaN operand gives NaN, and -0 is below +0 (`f64::minimum`'s
 /// meaning, which the pinned toolchain keeps behind `float_minimum_maximum`).
-fn minimum(a: f64, b: f64) -> f64 {
+pub(crate) fn minimum(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else if a == b {
         f64::from_bits(a.to_bits() | b.to_bits())
     } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// IEEE 754-2019 `maximum`: a NaN operand gives NaN, and +0 is above -0.
+pub(crate) fn maximum(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == b {
+        f64::from_bits(a.to_bits() & b.to_bits())
+    } else if a > b {
         a
     } else {
         b

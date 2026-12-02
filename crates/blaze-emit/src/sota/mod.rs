@@ -1371,6 +1371,187 @@ fn try_emit_sota_a64_core<'a>(
     Ok(None)
 }
 
+/// The x86-64 Sota tier's record of `func` (System V, `CallMode::GotSlot`), or why it makes
+/// none: [`RecordEmitError::Refused`] naming the tier's refusal of the last form tried, or
+/// [`RecordEmitError::NoTier`] for a convention of AArch64's alone. No other tier is tried here:
+/// [`emit_sota_record_for_machine_with_abi`] hands a refused function to the Reference tier, and
+/// a census asks this function to count what the Sota tier takes.
+///
+/// The forms tried, each until one is emitted, as `try_emit_sota_a64_core` does on AArch64:
+///
+/// 1. under [`EmitProfile::Sota`] (below the mega-function bound): the full mid-end (scalarized
+///    small bulk operations, SROA, the e-graph fixpoint) with the loop and late passes, then
+///    without the loop and late passes (an op they made that the emitter does not take);
+/// 2. the function as built (the [`EmitProfile::Fast`] form);
+/// 3. the function made scalar by legalize (a vector op SSE2 lacks), when it holds a vector.
+///
+/// A vector width other than 128 bits, `f16` or `f128` is made scalar first, as on AArch64.
+/// A form whose `unreachable`s are not the built function's in number is not taken while the
+/// build has trap sources: its trap rows could not name them.
+pub fn emit_sota_x64_record<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: SotaRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let machine = opts.machine;
+    let refused = |what: &'static str| RecordEmitError::Refused {
+        arch: Arch::X86_64,
+        refusal: TierError::Refused { tier: TierName::Sota, inst: None, what },
+    };
+    if machine.arch != Arch::X86_64 {
+        return Err(RecordEmitError::NoTier { arch: machine.arch, why: "the x86-64 Sota tier makes x86-64 code alone" });
+    }
+    if opts.internal_fast || !opts.internal_fast_callees.is_empty() {
+        return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why: "the InternalFast convention (AArch64's Sota tier alone)" });
+    }
+    if opts.preserve_all_cold {
+        return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why: "the ColdPreserveAll convention (AArch64's Sota tier alone)" });
+    }
+    if (func.view().head.attrs & FnAttrs::NAKED) != 0 {
+        return Err(refused("a `#[unsafe(naked)]` function"));
+    }
+    let unreachables = |v: blaze_lir::View<'_>| (0..v.len()).filter(|&i| v.op(i) == Op::Unreachable).count();
+    let built_unreachables = unreachables(func.view());
+    // One form through the emitter and into a record: the tier's refusal by name.
+    let attempt = |v: Verified<'_>| -> Result<(CodeRecord<'a>, u32), RecordEmitError> {
+        if !traps.is_empty() && unreachables(v.view()) != built_unreachables {
+            return Err(refused("the mid-end changed the function's `unreachable`s, which the build's trap sources name"));
+        }
+        let (emitted, insts) = x86_64::emit_sota_x64_insts(v.view(), names, CallMode::GotSlot, machine.features, alloc)
+            .map_err(|refusal| RecordEmitError::Refused { arch: Arch::X86_64, refusal })?;
+        x64_emitted_to_code_record(emitted, insts, traps, alloc)
+            .ok_or(refused("an x86-64 Sota record whose relocations are not import or relro sites, or a trap source with no row"))
+    };
+
+    // Non-native vector widths, `f16` and `f128` are made scalar before anything else.
+    let (pre_owned, mut called) = if needs_pre_sota_legalize(&func.view()) {
+        crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
+    } else {
+        (None, Called::NONE)
+    };
+    let base = match pre_owned.as_ref() {
+        Some(owned) => verify_in(owned.view(), alloc).map_err(|_| refused("the legalized function failed verify"))?,
+        None => func,
+    };
+
+    const SOTA_MIDEND_MAX_BLOCKS: usize = 4096;
+    const SOTA_MIDEND_MAX_INSTS: usize = 65_536;
+    let is_mega_fn = base.view().blocks() > SOTA_MIDEND_MAX_BLOCKS || base.view().len() > SOTA_MIDEND_MAX_INSTS;
+    let mut last = refused("no form was tried");
+    if opts.emit_profile() == EmitProfile::Sota && !is_mega_fn {
+        let reg_budget = RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 };
+        let scalarized = scalarize_small_memops(base.view(), alloc).ok().flatten();
+        let stage0 = scalarized.as_ref().map_or(base.view(), |f| f.view());
+        let pre_clean = run_sroa_thread_cleanup(stage0, alloc);
+        let mid_in = pre_clean.as_ref().map_or(stage0, |f| f.view());
+        let opt = sota_optimize_fixpoint(mid_in, reg_budget, 3, |_| 1, alloc).ok();
+        if let Some(opt_v) = opt.as_ref().and_then(|o| verify_in(o.func.view(), alloc).ok()) {
+            let late = run_sota_loop_and_late_passes(opt_v.view(), machine, reg_budget, true, Some(SuperoptOpts::apple_silicon()), alloc);
+            if let Ok(late_v) = verify_in(late.view(), alloc) {
+                match attempt(late_v) {
+                    Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
+                    Err(why) => last = why,
+                }
+            }
+            match attempt(opt_v) {
+                Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
+                Err(why) => last = why,
+            }
+        }
+    }
+    match attempt(base) {
+        Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
+        Err(why) => last = why,
+    }
+    // A vector op the emitter does not take: the whole function made scalar.
+    if pre_owned.is_none() && matches!(blaze_lir::legalize::needed(&func.view()), Ok(true)) {
+        let (legal_owned, legal_called) = crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?;
+        if let Some(owned) = legal_owned.as_ref()
+            && let Ok(legal_v) = verify_in(owned.view(), alloc)
+        {
+            called = legal_called;
+            match attempt(legal_v) {
+                Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
+                Err(why) => last = why,
+            }
+        }
+    }
+    Err(last)
+}
+
+/// An x86-64 Sota [`Emitted`] (made in [`CallMode::GotSlot`] by `emit_sota_x64_insts`, whose
+/// first `insts` bytes are instructions) as blaze-code's [`CodeRecord`] of [`Arch::X86_64`]:
+/// each `GotPc32` relocation (addend -4, at a `disp32` field) a site whose kind its
+/// instruction's head names (`call [rip]`, `jmp [rip]`, `mov r64, [rip]`: blaze-code x64.rs),
+/// each `Pc32` to the own relro part a `RipRelro` site; the frame word and pads, the relro
+/// part's words, the source-position slots and each trap source's row (the build's ordinal
+/// matched to the emitter's `site: Some((0, ordinal))`). `None` when a relocation is any other
+/// (a direct `call rel32`, an addend no site holds), the frame word is not a frame, a target is
+/// out of range, or a trap source has no row: the caller refuses the function by name.
+fn x64_emitted_to_code_record<'a>(emitted: Emitted<'a>, insts: u32, traps: &[TrapSource], alloc: Alloc<'a>) -> Option<(CodeRecord<'a>, u32)> {
+    match blaze_code::unwind::Frame::of_word(emitted.frame).ok()? {
+        Some(frame) if frame.arch() != Arch::X86_64 => return None,
+        None if !emitted.pads.is_empty() => return None,
+        _ => {}
+    }
+    let mut rec = CodeRecord::for_arch(Arch::X86_64, alloc);
+    rec.code = emitted.code;
+    rec.relro = emitted.relro;
+    rec.frame = emitted.frame;
+    rec.pads = emitted.pads;
+    rec.code_align = emitted.code_align;
+    rec.relro_align = emitted.relro_align;
+    rec.positions = emitted.position_slots;
+    for source in traps {
+        let row = emitted.traps.iter().find(|t| t.site == Some((0, source.ordinal)))?;
+        rec.traps.push(TrapRow { at: row.at, kind: source.kind, site: source.site, held: row.held, subject: source.subject });
+    }
+    let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
+    for t in emitted.targets.iter() {
+        if t.space.is_outside() {
+            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol)?;
+            let start_idx = usize::try_from(start).ok()?;
+            let end_idx = usize::try_from(start.checked_add(len)?).ok()?;
+            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx)?).ok()?;
+            target_remap.push(if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) });
+        } else {
+            target_remap.push(rec.target(*t));
+        }
+    }
+    for w in emitted.words.iter() {
+        let target = if w.target == OWN_CODE || w.target == OWN_RELRO { w.target } else { *target_remap.get(usize::try_from(w.target).ok()?)? };
+        rec.words.push(Word { at: w.at, target, addend: w.addend });
+    }
+    for r in emitted.relocs.iter() {
+        if r.in_relro || r.at >= insts {
+            return None;
+        }
+        let at = usize::try_from(r.at).ok()?;
+        match r.kind {
+            RelocKind::GotPc32 if r.addend == -4 => {
+                let head = rec.code.get(at.checked_sub(3)?..at)?;
+                let kind = match (head[1], head[2]) {
+                    (0xFF, 0x15) => SiteKind::RipCall,
+                    (0xFF, 0x25) => SiteKind::RipJump,
+                    (blaze_code::x64::MOV, _) => SiteKind::RipLoad,
+                    _ => return None,
+                };
+                let target = *target_remap.get(usize::try_from(r.target).ok()?)?;
+                rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
+            }
+            RelocKind::Pc32 if r.target == OWN_RELRO => {
+                let addend = u32::try_from(r.addend.checked_add(4)?).ok()?;
+                rec.sites.push(Site { at: r.at, kind: SiteKind::RipRelro, target: NO_TARGET, addend });
+            }
+            _ => return None,
+        }
+    }
+    Some((rec, insts))
+}
+
 /// - Under [`EmitProfile::Sota`] (`opts.is_hot` below the mega-function bound): runs the full
 ///   SOTA LIR mid-end + full `misel` / `isel` backend (`mopt`, `msched`, coalescing `mra`).
 ///
@@ -1390,16 +1571,21 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
         blaze_tier::Os::Linux => crate::Os::Linux,
     };
     if machine.arch == Arch::X86_64 {
-        // x86-64's records are the Reference tier's (pass_x64.rs), every function's: the x86-64
-        // Sota emitter describes no frame, no unwind row and no trap row, and has not been
-        // checked against LIR's evaluator on an x86-64 host, so no record is made from it.
-        // The Reference tier makes System V's convention alone: a caller asking for one of
+        // Both x86-64 tiers make System V's convention alone: a caller asking for one of
         // AArch64's own is refused by name, never handed System V code it would misread.
         if opts.internal_fast || !opts.internal_fast_callees.is_empty() {
             return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why: "the InternalFast convention (AArch64's Sota tier alone)" });
         }
         if opts.preserve_all_cold {
             return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why: "the ColdPreserveAll convention (AArch64's Sota tier alone)" });
+        }
+        // The Sota tier makes the record; a function it refuses (by name, `emit_sota_x64_record`)
+        // is made by the Reference tier (pass_x64.rs), as on AArch64, where a function `misel`
+        // and `isel` refuse is made by `emit_record_sourced` (`try_emit_sota_a64_core`'s `None`).
+        if (func.view().head.attrs & FnAttrs::NAKED) == 0
+            && let Ok(made) = emit_sota_x64_record(func, names, routines, opts, traps, alloc)
+        {
+            return Ok(made);
         }
         let isa = Isa { arch: Arch::X86_64, lse: false, os };
         let (rec, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
