@@ -49,7 +49,7 @@ use crate::probe::{Row, Table};
 
 /// The identity of [`decide`]: held in the answers' identity (`probe::answers_id`), so a
 /// change to what blaze decides itself reruns every script that probed.
-pub const DECIDER: &str = "blaze v2 probe decider 2: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings)";
+pub const DECIDER: &str = "blaze v2 probe decider 3: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings); a linked bin of nullary foreign calls left to its link (probe_link 1)";
 
 const KEY_DOMAIN: &str = "blaze v2 build-script probe 3";
 const SHIPS_DOMAIN: &str = "blaze v2 build-script ships 1";
@@ -620,6 +620,8 @@ pub enum Open {
     /// Decided accepted if the toolchain ships this crate for the target, and the table holds
     /// no [`ships_key`] row saying it does (no sysroot of that target was handed).
     Sysroot(Needs),
+    /// A probe whose output is linked that probe_link.rs does not read.
+    Link(crate::probe_link::Open),
 }
 
 /// What [`decide`] makes of a probe.
@@ -630,6 +632,9 @@ pub enum Decided {
     Accepted { needs: Needs, library: bool },
     Rejected(Rejection),
     Open(Open),
+    /// A linked `bin` of nullary foreign calls (probe_link.rs): it compiles if the toolchain
+    /// ships `std` for the target; the verdict is then its link's.
+    Links,
 }
 
 /// Inner attributes blaze knows have no effect on whether a crate of no items compiles: lint
@@ -645,17 +650,37 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
         Some("future") => return Decided::Open(Open::Edition),
         Some(_) => return Decided::Rejected(Rejection::Edition),
     }
-    if compile.test || !compile.check_cfgs.is_empty() || compile.flags.iter().any(|(letter, _)| !matches!(letter, b'A' | b'W')) {
+    // A linked output's `-l` and `-L` move only its link (probe_link.rs).
+    let links = crate::probe_link::links(compile);
+    if compile.test || !compile.check_cfgs.is_empty() || compile.flags.iter().any(|(letter, _)| !matches!(letter, b'A' | b'W') && !(links && matches!(letter, b'l' | b'L'))) {
         return Decided::Open(Open::Flag);
     }
     if !compile.cfgs.iter().all(|cfg| plain_cfg(cfg)) {
         return Decided::Open(Open::Flag);
     }
     let Ok(text) = core::str::from_utf8(snippet) else { return Decided::Open(Open::Text) };
-    let inner = match inner_attributes(text) {
-        Ok(inner) => inner,
+    let (inner, items_at) = match inner_prefix(text) {
+        Ok(read) => read,
         Err(open) => return Decided::Open(open),
     };
+    if items_at < text.len() {
+        // Items: a linked `bin` of foreign calls is read by probe_link.rs; anything else is the
+        // table's. Its inner attributes must change nothing of a `bin` with std.
+        let only_bin = compile.crate_types.iter().all(|kind| *kind == "bin");
+        if !links || !only_bin {
+            return Decided::Open(Open::Items { at: items_at });
+        }
+        if inner.no_std {
+            return Decided::Open(Open::CrateType);
+        }
+        if let Some(&(at, _)) = inner.features().first() {
+            return Decided::Open(Open::Attribute { at });
+        }
+        return match crate::probe_link::foreign_calls(text, items_at, compile.edition) {
+            Ok(_) => Decided::Links,
+            Err(open) => Decided::Open(Open::Link(open)),
+        };
+    }
     let no_std = inner.no_std;
     // The features are read in expansion, before the crate type's E0601: a removed language
     // feature is the first error whatever else holds.
@@ -692,7 +717,7 @@ fn plain_cfg(cfg: &str) -> bool {
 pub const MOST_FEATURES: usize = 32;
 
 /// What a crate of inner attributes says.
-struct Inner<'t> {
+pub(crate) struct Inner<'t> {
     no_std: bool,
     /// Each name `#![feature(..)]` gives, with its byte, in order, each once.
     features: [(usize, &'t str); MOST_FEATURES],
@@ -710,17 +735,26 @@ impl<'t> Inner<'t> {
 /// item, an attribute not `no_std`, `feature` or in [`HARMLESS`], or anything else is
 /// [`Open`], at its byte.
 fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
+    match inner_prefix(text)? {
+        (inner, at) if at == text.len() => Ok(inner),
+        (_, at) => Err(Open::Items { at }),
+    }
+}
+
+/// [`inner_attributes`] of the crate's head, up to its first item: what they say, and the byte
+/// where the first item starts (the text's length when there is none).
+pub(crate) fn inner_prefix(text: &str) -> Result<(Inner<'_>, usize), Open> {
     let bytes = text.as_bytes();
     let mut at = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut inner = Inner { no_std: false, features: [(0, ""); MOST_FEATURES], count: 0 };
     loop {
         at = skip_trivia(bytes, at)?;
         if at == bytes.len() {
-            return Ok(inner);
+            return Ok((inner, at));
         }
         let start = at;
         if !bytes[at..].starts_with(b"#![") {
-            return Err(Open::Items { at });
+            return Ok((inner, at));
         }
         at += 3;
         let name_start = at;
@@ -776,7 +810,7 @@ fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: 
 
 /// Past whitespace and comments from `at`. A doc comment is an item's or the crate's
 /// documentation: an outer one (`///`, `/**`) is [`Open::Items`]; an inner one is trivia.
-fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
+pub(crate) fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
     loop {
         while at < bytes.len() && bytes[at].is_ascii_whitespace() {
             at += 1;
@@ -856,6 +890,9 @@ pub enum Verdict {
     Rejected(Rejection),
     /// Nobody can answer it yet: the runtime's `CannotAnswerYet`, naming the key.
     Unanswered(Open),
+    /// The compile is accepted and its output is linked: the verdict is the link's
+    /// (probe_link.rs `link`), which reads the libraries of a machine the runtime chooses.
+    Links,
 }
 
 /// A try-compile answered: its key, the target it asked about, the verdict.
@@ -883,6 +920,10 @@ pub fn answer<'t>(compile: &Compile<'_, 't>, host: &'t str, snippet: &[u8], tabl
             Some(false) | None => Open::Sysroot(needs),
         },
         Decided::Rejected(rejection) => return Answered { key, target, verdict: Verdict::Rejected(rejection) },
+        Decided::Links => match table.answer(&ships_key(target, Needs::Std.krate())) {
+            Some(true) => return Answered { key, target, verdict: Verdict::Links },
+            Some(false) | None => Open::Sysroot(Needs::Std),
+        },
         Decided::Open(open) => open,
     };
     let verdict = match table.answer(&key) {
