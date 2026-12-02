@@ -14,7 +14,7 @@ use blaze_lir::eval::{Outcome, Val, run_in};
 use blaze_lir::func::{BlockKind, Conv};
 use blaze_lir::{Builder, Full, Op, Ty};
 
-use super::{ALL, Target, build, named};
+use super::{ALL, Target, build, build_pause, named};
 use crate::BuildError;
 
 /// "`<name>` is not a target intrinsic blaze knows" (D1): an `llvm.*` name outside the set is
@@ -73,6 +73,38 @@ fn a_barrier_builds_and_the_evaluator_gives_it_no_effect() {
     let outcome = run_in(view, &[], 100, Global).expect("the evaluator models a target intrinsic");
     assert!(matches!(&outcome, Outcome::Returned(values) if values[..] == [Val::Int(7)]), "{outcome:?}");
     println!("isb #15 built, evaluated: {outcome:?}");
+}
+
+/// `f() = { pause; 7 }`: stdarch `x86/sse2.rs`'s `#[link_name = "llvm.x86.sse2.pause"] fn
+/// pause();` (core's `hint::spin_loop` on x86-64) is named, builds as one operand-less
+/// `target_intrinsic` of `fn()`, and the evaluator gives it no effect. Without the `named` arm
+/// the name is refused as one blaze does not know, as it was ("`pause` is a target intrinsic
+/// (`llvm.x86.sse2.pause`) outside the set the builder builds").
+#[test]
+fn x86_pause_is_named_builds_with_no_operand_and_has_no_effect() {
+    assert_eq!(named("llvm.x86.sse2.pause"), Ok(Target::X86Pause));
+    assert_eq!(Target::X86Pause.link_name(), "llvm.x86.sse2.pause");
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    build_pause(&mut b);
+    // `build` takes an immediate, which `pause` has none of.
+    let imm = b.iconst(Ty::I32, 0);
+    let error = build(&mut b, Target::X86Pause, imm).expect_err("`pause` takes no immediate");
+    assert!(matches!(error, BuildError::Target { target: Target::X86Pause, .. }), "{error}");
+    let seven = b.iconst(Ty::I64, 7);
+    b.ret(&[seven]);
+    let func = b.finish_checked().expect("a hand-built function builds");
+    let view = func.view();
+    let calls: Vec<usize> = (0..view.ops.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic).collect();
+    assert_eq!(calls.len(), 1);
+    let mut o = view.operands(calls[0]);
+    assert_eq!(view.intrinsic_name(o.intrinsic()), b"llvm.x86.sse2.pause");
+    assert_eq!(o.values().len(), 0);
+    let outcome = run_in(view, &[], 100, Global).expect("the evaluator models `pause`");
+    assert!(matches!(&outcome, Outcome::Returned(values) if values[..] == [Val::Int(7)]), "{outcome:?}");
 }
 
 /// An immediate that is not a constant is refused by name at build time: every backend

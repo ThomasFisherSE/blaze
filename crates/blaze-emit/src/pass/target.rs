@@ -75,6 +75,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.st(X9, inst);
             return Ok(());
         }
+        // A name of another architecture (x86-64's operand-less `llvm.x86.sse2.pause`) is
+        // refused by its having no aarch64 encoding, before its operands are counted.
+        if encoding(name).is_none() {
+            return Err(unsupported(inst, op, "a target intrinsic blaze has no aarch64 encoding for"));
+        }
         if args.len() != 1 {
             return Err(unsupported(inst, op, "a target intrinsic of other than one immediate operand"));
         }

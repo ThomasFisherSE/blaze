@@ -122,6 +122,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 self.push_val(out, None);
                 Ok(())
             }
+            // x86-64's spin-loop hint: `fn()`, no operand, no result.
+            Target::X86Pause => {
+                if !list.is_empty() {
+                    return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of `pause` with arguments" });
+                }
+                if self.live {
+                    intrinsics::target::build_pause(&mut self.b);
+                }
+                self.push_val(V::None, None);
+                Ok(())
+            }
             // A barrier or hint (THREADS.md D1, intrinsics/target.rs): `fn(i32 imm)`, the
             // immediate a constant (the library passes `arg::SY` and the like), no result.
             _ => {

@@ -1,7 +1,7 @@
-//! The evaluator's `target_intrinsic` (THREADS.md D1): the four aarch64 barriers and hints run
-//! as no effect; any other name is refused by name.
+//! The evaluator's `target_intrinsic` (THREADS.md D1): the four aarch64 barriers and hints and
+//! x86-64's `pause` run as no effect; any other name is refused by name.
 //!
-//! `every_barrier_and_hint_runs_as_no_effect` prints "4 target intrinsics ran as no effect";
+//! `every_barrier_and_hint_runs_as_no_effect` prints "5 target intrinsics ran as no effect";
 //! `another_target_intrinsic_is_refused` prints "refused: instruction 1 (`target_intrinsic`):
 //! the evaluator does not model a target intrinsic other than ...".
 
@@ -14,17 +14,26 @@ use crate::{Builder, Full, Op, Ty};
 
 use super::NO_EFFECT;
 
-/// `f() = { <name>(imm); 7 }`.
-fn calling(name: &str, imm: u128) -> Func<Global> {
+/// `f() = { <name>(imm); 7 }`, or `f() = { <name>(); 7 }` with no immediate.
+fn calling(name: &str, imm: Option<u128>) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let void = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
-    let id = b.intrinsic(name, void);
-    let imm = b.iconst(Ty::I32, imm);
-    b.target_intrinsic(id, &[imm]);
+    match imm {
+        Some(imm) => {
+            let void = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+            let id = b.intrinsic(name, void);
+            let imm = b.iconst(Ty::I32, imm);
+            b.target_intrinsic(id, &[imm]);
+        }
+        None => {
+            let void = b.sig(Conv::C, Variadic::No, &[], &[]);
+            let id = b.intrinsic(name, void);
+            b.target_intrinsic(id, &[]);
+        }
+    }
     let seven = b.iconst(Ty::I64, 7);
     b.ret(&[seven]);
     b.finish_checked().expect("a hand-built function builds")
@@ -34,7 +43,9 @@ fn calling(name: &str, imm: u128) -> Func<Global> {
 /// operation") and the test fails.
 #[test]
 fn every_barrier_and_hint_runs_as_no_effect() {
-    for (name, imm) in NO_EFFECT.iter().zip([15u128, 11, 15, 1]) {
+    let immediates = [Some(15u128), Some(11), Some(15), Some(1), None];
+    assert_eq!(immediates.len(), NO_EFFECT.len(), "an immediate (or none) for every name");
+    for (name, imm) in NO_EFFECT.iter().zip(immediates) {
         let name = core::str::from_utf8(name).expect("ASCII names");
         let func = calling(name, imm);
         let outcome = run_in(func.view(), &[], 100, Global).expect("a barrier or hint is modeled");
@@ -43,12 +54,12 @@ fn every_barrier_and_hint_runs_as_no_effect() {
     println!("{} target intrinsics ran as no effect", NO_EFFECT.len());
 }
 
-/// Planted control: a name outside the set (an x86 hint, a NEON table lookup) is refused,
+/// Planted control: a name outside the set (an x86 fence, a NEON table lookup) is refused,
 /// never run as no effect. If the arm accepted every name this test would fail.
 #[test]
 fn another_target_intrinsic_is_refused() {
-    for name in ["llvm.x86.sse2.pause", "llvm.aarch64.neon.tbl1"] {
-        let func = calling(name, 0);
+    for name in ["llvm.x86.sse2.lfence", "llvm.aarch64.neon.tbl1"] {
+        let func = calling(name, Some(0));
         let error = run_in(func.view(), &[], 100, Global).expect_err("not a modeled target intrinsic");
         assert!(matches!(error, EvalError::Unsupported { op: Op::TargetIntrinsic, .. }), "{name}: {error}");
         println!("refused: {error}");

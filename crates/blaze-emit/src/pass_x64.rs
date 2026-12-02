@@ -493,6 +493,22 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
         self.bytes(&bytes);
     }
 
+    /// Target intrinsic `inst`: x86-64's one, `llvm.x86.sse2.pause` with no operand and no
+    /// result, is `pause` (`F3 90`; a core without SSE2 runs it as `rep nop`). Any other name,
+    /// an aarch64 barrier among them, is refused by name.
+    fn target_intrinsic(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+        let mut o = self.view.operands(inst);
+        let name = self.view.intrinsic_name(o.intrinsic());
+        if name != b"llvm.x86.sse2.pause" {
+            return Err(unsupported(inst, op, "a target intrinsic blaze has no x86-64 encoding for (it has `llvm.x86.sse2.pause`)"));
+        }
+        if !o.values().is_empty() {
+            return Err(unsupported(inst, op, "`llvm.x86.sse2.pause` with operands"));
+        }
+        self.bytes(&[0xf3, 0x90]);
+        Ok(())
+    }
+
     /// Traps with `DIV_ZERO` when `r` is zero.
     fn trap_if_zero(&mut self, r: XReg) {
         x::test_rr(self.code, true, r, r);
@@ -804,7 +820,7 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
             Op::Suspend | Op::Cancelled => {
                 return Err(unsupported(inst, op, "a suspend reached the emitter: the coroutine pass did not run"));
             }
-            Op::TargetIntrinsic => return Err(unsupported(inst, op, "a target intrinsic on x86-64 (none is lowered)")),
+            Op::TargetIntrinsic => self.target_intrinsic(inst, op)?,
             Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => {
                 return Err(unsupported(inst, op, "a machine register read (frame or return address, stack pointer)"));
             }
