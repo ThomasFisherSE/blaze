@@ -455,6 +455,7 @@ impl Uring {
     pub(super) fn reap(&mut self) {
         self.take_offloaded();
         let (first, tail) = self.ring.completions();
+        super::MOST_COMPLETIONS.fetch_max(u64::from(tail.wrapping_sub(first)), Ordering::Relaxed);
         let mut head = first;
         while head != tail {
             let (user_data, res, flags) = self.ring.cqe(head);

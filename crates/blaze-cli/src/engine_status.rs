@@ -582,6 +582,17 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         Some((now_bytes, most)) => writeln!(into, " · footprint {now_bytes} (most {most})")?,
         None => writeln!(into, " · footprint unknown (the system did not answer)")?,
     }
+    // The command's io_uring rings (blaze-core uring.rs `RingCounts`): each is kernel memory
+    // in blocks of physically contiguous pages, so how many and how large is said.
+    #[cfg(target_os = "linux")]
+    {
+        let r = blaze_core::uring::ring_counts();
+        writeln!(
+            into,
+            "io_uring rings: made {} · live {} (most {}) · kernel blocks {} bytes, largest order {} · most completions per reap {} · submissions that waited for room {} · overflows {}",
+            r.made, r.live, r.most_live, r.kernel_bytes, r.order, r.most_completions, r.submissions_full, r.overflowed
+        )?;
+    }
     // Each tag's share (blaze-mem tag.rs `Counters`), which the totals above do not name
     // (tempo, 2026-11-18, tree 2c98ace5cf: the Bodies stage took 11 GB of regions in 21 s and
     // the line said only "regions"; rule 16). Every tag holding 64 MiB or more, largest first.

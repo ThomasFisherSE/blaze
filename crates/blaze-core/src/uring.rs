@@ -190,11 +190,103 @@ const AT_STATX_DONT_SYNC: u32 = 0x4000;
 /// 64 cores.
 const STAMP_CHUNK: usize = 64;
 
-/// Requests the ring holds at once, enough to keep an NVMe queue full; more wait in the
-/// driver until there is room.
-const ENTRIES: u32 = 4096;
-/// Completions it holds unreaped: a multishot request may post many for one request.
-const COMPLETIONS: u32 = 4 * ENTRIES;
+/// Requests written to the ring and not yet taken by the kernel's thread, which takes them as
+/// they are written: more wait in the driver until there is room ([`Uring::waiting`]). The
+/// kernel's requests in flight are not bounded by it. Sized so the submission entries are one
+/// block the kernel can always allocate ([`COSTLY_ORDER`]).
+const ENTRIES: u32 = 512;
+/// Completions it holds unreaped: a multishot request may post many for one request; past it
+/// the kernel keeps them on its overflow list (`IORING_FEAT_NODROP`) until a reap makes room.
+/// Sized so the rings are one block the kernel can always allocate ([`COSTLY_ORDER`]).
+const COMPLETIONS: u32 = 2 * ENTRIES;
+
+/// The page the kernel counts a ring's regions in: 4 KiB, the smallest of the targets'
+/// (a larger page only lowers a region's order).
+const PAGE: usize = 4 << 10;
+/// The kernel's `struct io_rings` before its completions (`cq_off.cqes`), at most: 64 bytes on
+/// Linux 7.3, with room for the cache lines of older and later layouts.
+const RINGS_HEADER_MOST: usize = 1 << 10;
+/// `PAGE_ALLOC_COSTLY_ORDER` (include/linux/mmzone.h): the kernel allocates each of a ring's
+/// two regions, its rings and its submission entries, as one block of 2^order physically
+/// contiguous pages, then (6.10 to 6.13 only) page by page if that fails. Before 6.10 there is
+/// no second try; from 6.14 the second try is `alloc_pages_bulk_node`, which hands one page to
+/// a memcg-accounted ask (`GFP_KERNEL_ACCOUNT`), so the region is refused with ENOMEM. A block
+/// of more than 2^3 pages is given one compaction and then refused on fragmented memory (an
+/// order-7 block of 4096 requests and 16384 completions failed so on a loaded 32 GiB machine
+/// with gigabytes free, Linux 7.3); one of 2^3 pages or fewer is retried by the page allocator
+/// through reclaim, compaction and, last, the OOM killer (mm/page_alloc.c
+/// `__alloc_pages_slowpath`), so it fails only where memory is gone, not where it is cut up.
+const COSTLY_ORDER: u32 = 3;
+
+/// The order of the block of `bytes`: `get_order` of `PAGE` pages.
+const fn order_of(bytes: usize) -> u32 {
+    bytes.div_ceil(PAGE).next_power_of_two().trailing_zeros()
+}
+
+/// The bytes of the region holding the rings: the header, the completions and the submission
+/// ring's array of indexes (`rings_size` in io_uring/io_uring.c).
+const fn rings_bytes(header: usize, entries: usize, completions: usize) -> usize {
+    header + completions * size_of::<Cqe>() + entries * size_of::<u32>()
+}
+
+const _: () = assert!(
+    order_of(rings_bytes(RINGS_HEADER_MOST, ENTRIES as usize, COMPLETIONS as usize)) <= COSTLY_ORDER,
+    "the rings must be one block the kernel always allocates"
+);
+const _: () = assert!(
+    order_of(ENTRIES as usize * size_of::<Sqe>()) <= COSTLY_ORDER,
+    "the submission entries must be one block the kernel always allocates"
+);
+
+/// Rings made, live and at most live at once, in this process.
+static RINGS_MADE: AtomicU64 = AtomicU64::new(0);
+static RINGS_LIVE: AtomicU64 = AtomicU64::new(0);
+static RINGS_MOST: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the blocks the kernel allocated for the live rings' regions, each rounded up to its
+/// order, as the kernel takes it.
+static RING_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The most completions one reap found posted, the times a request waited for room on the
+/// submission ring, and the times the kernel said it held completions on its overflow list.
+static MOST_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+static SUBMISSIONS_FULL: AtomicU64 = AtomicU64::new(0);
+static OVERFLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// What the process's rings cost the kernel and what they carried: how many were made, how
+/// many at once, the kernel memory of those live, and how full they got (rule 16: the sizes
+/// above are judged by these).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct RingCounts {
+    pub made: u64,
+    pub live: u64,
+    pub most_live: u64,
+    /// Bytes of the kernel's blocks for the live rings' regions.
+    pub kernel_bytes: u64,
+    /// The largest order of those blocks: 3 or less is a block the kernel always allocates.
+    pub order: u32,
+    /// The most completions one reap took.
+    pub most_completions: u64,
+    /// Requests that found the submission ring full and waited in the driver.
+    pub submissions_full: u64,
+    /// Reaps that found completions on the kernel's overflow list.
+    pub overflowed: u64,
+}
+
+/// The largest order of a live ring's regions, as the kernel reported their sizes.
+static RING_ORDER: AtomicU32 = AtomicU32::new(0);
+
+/// The process's ring counts so far.
+pub fn ring_counts() -> RingCounts {
+    RingCounts {
+        made: RINGS_MADE.load(Ordering::Relaxed),
+        live: RINGS_LIVE.load(Ordering::Relaxed),
+        most_live: RINGS_MOST.load(Ordering::Relaxed),
+        kernel_bytes: RING_BYTES.load(Ordering::Relaxed),
+        order: RING_ORDER.load(Ordering::Relaxed),
+        most_completions: MOST_COMPLETIONS.load(Ordering::Relaxed),
+        submissions_full: SUBMISSIONS_FULL.load(Ordering::Relaxed),
+        overflowed: OVERFLOWED.load(Ordering::Relaxed),
+    }
+}
 
 /// What one read of a spawned process's pipe takes at most: a watch's read's size, so the two
 /// share one pool of buffers.
@@ -809,6 +901,22 @@ struct Ring {
     _maps: Vec<Mapping>,
     /// Shared with the [`Table`], whose slots are emptied through it until the last goes.
     fd: Rc<OwnedFd>,
+    /// Bytes of the kernel's blocks for this ring's two regions ([`RingCounts::kernel_bytes`]).
+    kernel_bytes: u64,
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        RINGS_LIVE.fetch_sub(1, Ordering::Relaxed);
+        RING_BYTES.fetch_sub(self.kernel_bytes, Ordering::Relaxed);
+    }
+}
+
+/// The kernel's two regions of a ring made with `params`, in bytes, from the offsets it gave:
+/// the rings (completions, then the submission ring's array) and the submission entries.
+fn regions_of(params: &linux::UringParams) -> (usize, usize) {
+    let rings = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
+    (rings, params.sq_entries as usize * size_of::<Sqe>())
 }
 
 impl Ring {
@@ -880,6 +988,14 @@ impl Ring {
         let sq_mask = unsafe { *rings.at::<u32>(sq.ring_mask) };
         // SAFETY: as above, the completion ring's mask at `cq.ring_mask`.
         let cq_mask = unsafe { *rings.at::<u32>(cq.ring_mask) };
+        let (rings_len, sqes_len) = regions_of(&params);
+        let (rings_order, sqes_order) = (order_of(rings_len), order_of(sqes_len));
+        let kernel_bytes = ((PAGE << rings_order) + (PAGE << sqes_order)) as u64;
+        RINGS_MADE.fetch_add(1, Ordering::Relaxed);
+        let live = RINGS_LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        RINGS_MOST.fetch_max(live, Ordering::Relaxed);
+        RING_BYTES.fetch_add(kernel_bytes, Ordering::Relaxed);
+        RING_ORDER.fetch_max(rings_order.max(sqes_order), Ordering::Relaxed);
         Ok(Ring {
             sq_head: rings.at(sq.head),
             sq_tail: rings.at(sq.tail),
@@ -897,6 +1013,7 @@ impl Ring {
             unsubmitted: 0,
             _maps: vec![rings, sqes], // alloc: setup, once per driver.
             fd,
+            kernel_bytes,
         })
     }
 
@@ -910,6 +1027,7 @@ impl Ring {
             // `self` lives; the kernel moves it, so only atomic loads.
             self.sq_seen = unsafe { (*self.sq_head).load(Ordering::Acquire) };
             if self.sq_local.wrapping_sub(self.sq_seen) + wanted > self.sq_entries {
+                SUBMISSIONS_FULL.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
@@ -962,6 +1080,9 @@ impl Ring {
         let queued = head != self.sq_local;
         let wake = queued && flags & SQ_NEED_WAKEUP != 0;
         self.unsubmitted = 0;
+        if flags & SQ_CQ_OVERFLOW != 0 {
+            OVERFLOWED.fetch_add(1, Ordering::Relaxed);
+        }
         let until = until.or((flags & SQ_CQ_OVERFLOW != 0).then_some(Deadline::PASSED));
         if until.is_none() && !wake {
             return Ok(());
@@ -1072,13 +1193,32 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
              IORING_SETUP_SUBMIT_ALL, which Linux 5.18 and later have. \
              Fix: run on Linux 6.0 or later"
         ),
-        (Some(Errno::NoMem), _) => write!(
+        (Some(Errno::NoMem), _) if release_before(kernel, (5, 12)) == Some(true) => write!(
             out,
             "the locked-memory limit (RLIMIT_MEMLOCK), which kernels before 5.12 charge a ring \
              to, is too small, or the machine is out of memory. \
              Fix: raise the limit (ulimit -l unlimited, or LimitMEMLOCK= for a systemd unit), or run \
              on Linux 6.0 or later"
         ),
+        (Some(Errno::NoMem), _) => {
+            let rings = rings_bytes(RINGS_HEADER_MOST, ENTRIES as usize, COMPLETIONS as usize);
+            let sqes = ENTRIES as usize * size_of::<Sqe>();
+            write!(
+                out,
+                "the kernel (Linux {kernel}) had no memory for the ring. It takes the ring's \
+                 rings (at most {} KiB) and its submission entries ({} KiB) each as one block of \
+                 physically contiguous pages, of order {} and {}: blocks the page allocator \
+                 makes room for by reclaim, compaction and, last, the OOM killer, so they are \
+                 refused only when the machine, or the memory cgroup this process runs in, is \
+                 out of memory, not when free memory is cut into small pieces. Fix: free memory, \
+                 or raise the cgroup's memory.max; its memory.events and /proc/meminfo say \
+                 which ran out",
+                rings.div_ceil(1 << 10),
+                sqes.div_ceil(1 << 10),
+                order_of(rings),
+                order_of(sqes),
+            )
+        }
         (Some(Errno::MFile | Errno::NFile), _) => write!(
             out,
             "no file descriptor is left for the ring, in this process or the system. \
@@ -1093,6 +1233,15 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
     };
     out.push('.');
     out
+}
+
+/// Whether the kernel release `kernel` (`uname -r`, as `6.8.0-1063-azure`) is older than
+/// `major.minor`; `None` where it does not start with two numbers.
+fn release_before(kernel: &str, (major, minor): (u32, u32)) -> Option<bool> {
+    let mut parts = kernel.split(|c: char| !c.is_ascii_digit());
+    let got: u32 = parts.next()?.parse().ok()?;
+    let got_minor: u32 = parts.next()?.parse().ok()?;
+    Some((got, got_minor) < (major, minor))
 }
 
 /// An [`Effect::ReadMany`] in flight: the asker's parts, handed back with each `got` set, and
@@ -5817,6 +5966,46 @@ mod tests {
              Fix: run under a seccomp profile that allows io_uring_setup, io_uring_enter and \
              io_uring_register (Docker: --security-opt seccomp=<that profile>)."
         );
+    }
+
+    /// The ring's two regions, as this kernel sizes them, are each one block of at most
+    /// 2^`COSTLY_ORDER` pages: a block the page allocator makes room for rather than refusing
+    /// on fragmented memory. 4096 requests and 16384 completions were blocks of order 7 and 6,
+    /// refused with ENOMEM on a loaded machine with gigabytes free (Linux 7.3).
+    #[test]
+    fn a_rings_regions_are_blocks_the_kernel_always_allocates() {
+        let mut params = linux::UringParams {
+            flags: SETUP_SQPOLL | SETUP_CQSIZE | SETUP_SUBMIT_ALL,
+            sq_thread_idle: SQ_THREAD_IDLE_MS,
+            cq_entries: COMPLETIONS,
+            ..linux::UringParams::default()
+        };
+        let fd = linux::io_uring_setup(ENTRIES, &mut params).expect("a ring");
+        // SAFETY: into_raw transfers sole ownership of the new ring descriptor, closed here.
+        drop(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) });
+        let page = 4usize << 10;
+        let order = |bytes: usize| bytes.div_ceil(page).next_power_of_two().trailing_zeros();
+        let rings = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
+        let sqes = params.sq_entries as usize * size_of::<Sqe>();
+        let kernel = crate::cgroup::kernel();
+        assert!(order(rings) <= 3, "rings of {rings} bytes, order {} on Linux {kernel}", order(rings));
+        assert!(order(sqes) <= 3, "submission entries of {sqes} bytes, order {} on Linux {kernel}", order(sqes));
+    }
+
+    /// ENOMEM from a kernel that charges no ring to RLIMIT_MEMLOCK (5.12 and later) names the
+    /// memory the ring asked for and what can run out, not the locked-memory limit.
+    #[test]
+    fn a_ring_refused_memory_names_the_blocks_not_memlock() {
+        let errno = i32::from(blaze_sys::Errno::NoMem.raw());
+        let error = io::Error::from_raw_os_error(errno);
+        let text = super::setup_refused(errno, &error, Some(0), "7.3.5-arch1-1");
+        let (_, rest) = text.split_once(" Likely cause: ").expect("a cause");
+        let (because, how) = rest.split_once(" Fix: ").expect("a fix");
+        assert!(!text.contains("RLIMIT_MEMLOCK") && !text.contains("ulimit -l"), "{text}");
+        assert!(because.contains("physically contiguous") && because.contains("order 3"), "{text}");
+        assert!(how.contains("memory.max"), "{text}");
+        let old = super::setup_refused(errno, &error, None, "5.10.0");
+        assert!(old.contains("RLIMIT_MEMLOCK"), "{old}");
     }
 
     #[test]
