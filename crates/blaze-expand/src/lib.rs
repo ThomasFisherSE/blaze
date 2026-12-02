@@ -82,6 +82,7 @@ mod cfg;
 mod cx;
 mod def;
 mod derive;
+mod alloc_error_handler;
 mod error;
 mod expand;
 mod expansion;

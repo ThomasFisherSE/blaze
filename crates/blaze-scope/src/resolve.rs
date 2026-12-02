@@ -5870,12 +5870,16 @@ fn definition_of_in<'m, 'd>(
             }
         }
         MacroBody::BuiltinDerive { .. } => return Err(ExpandNote::BuiltinOtherCalled { shape: CallShape::Derive, macro_name: mac.name }),
-        // `#[global_allocator]` is the one built-in attribute blaze-expand writes (its four
-        // allocator symbols beside the static); the rest stay refused by name.
-        MacroBody::BuiltinOther(CallShape::Attr) if shape == CallShape::Attr && mac.name == BuiltinAttr::GlobalAllocator.name() => {
-            MacroDefinition::builtin_attr(BuiltinAttr::GlobalAllocator, def_at, alloc)
+        // The built-in attributes blaze-expand writes: `#[global_allocator]` (its four allocator
+        // symbols beside the static) and `#[alloc_error_handler]` (the fn, and `__rg_oom` in an
+        // anonymous constant beside it); the rest stay refused by name.
+        MacroBody::BuiltinOther(body) => {
+            let built = [BuiltinAttr::GlobalAllocator, BuiltinAttr::AllocErrorHandler].into_iter().find(|it| it.name() == mac.name);
+            match built {
+                Some(which) if body == CallShape::Attr && shape == CallShape::Attr => MacroDefinition::builtin_attr(which, def_at, alloc),
+                _ => return Err(ExpandNote::BuiltinOtherCalled { shape: body, macro_name: mac.name }),
+            }
         }
-        MacroBody::BuiltinOther(shape) => return Err(ExpandNote::BuiltinOtherCalled { shape, macro_name: mac.name }),
         MacroBody::Proc { kind, helpers } => {
             // No runner holds its crate: the call has no definition here.
             let Some(runner) = runner else { return Err(ExpandNote::NoDefinition { shape, name: mac.name }) };
