@@ -1363,8 +1363,8 @@ mod tests {
             [
                 // `[profile.dev] debug-assertions` is applied (graph.rs `target_of`): not said.
                 // CONTROL: before it was applied, it was said here.
-                args(["Cargo.toml", "profile.dev.package.\"*\".debug-assertions = true", "blaze reads a profile's own `debug-assertions` alone: every unit takes the profile's"]),
-                args(["Cargo.toml", "profile.test.debug-assertions = false", "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone, each `cfg(debug_assertions)` as its own `[profile.<name>]` table sets it"]),
+                args(["Cargo.toml", "profile.dev.package.\"*\".debug-assertions = true", "blaze reads a profile's own table alone: every unit takes the profile's settings"]),
+                args(["Cargo.toml", "profile.test.debug-assertions = false", "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone"]),
                 args(["rust-toolchain.toml", "channel = \"1.100.0\"", &pin]),
                 args([".cargo/config.toml", "env", config]),
                 args([".cargo/config.toml", "target.x86_64-unknown-linux-gnu.linker", config]),
