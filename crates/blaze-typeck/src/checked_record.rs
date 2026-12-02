@@ -23,7 +23,7 @@
 //! Layout, little-endian, nothing of the machine (rule 25):
 //!
 //! ```text
-//! magic "bzchkd06" | u32 column count (28) | u32 rows per column, in [`Col`] order
+//! magic "bzchkd08" | u32 column count (32) | u32 rows per column, in [`Col`] order
 //! | each column's rows, fixed width ([`Col::width`]), unused bytes zero
 //! ```
 //!
@@ -58,7 +58,9 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// 06: a type node may be an extern type (`PNode::Foreign`, node tag 30).
 /// 07: structural record schemas/names, union pattern narrowing (`union_pats`), and union
 /// coercion adjustments (`AdjustKind::UnionInject`, `AdjustKind::UnionWiden`).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd07";
+/// 08: the call arguments that are const generics (`const_generic_args`,
+/// `#[rustc_legacy_const_generics]`).
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd08";
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,10 +96,11 @@ pub enum Col {
     TyRecordSchemas,
     TyRecordNames,
     UnionPats,
+    ConstGenericArgs,
 }
 
 /// Every column, in layout order.
-pub const COLS: [Col; 31] = [
+pub const COLS: [Col; 32] = [
     Col::TyNodes,
     Col::TyLists,
     Col::TyListRows,
@@ -129,6 +132,7 @@ pub const COLS: [Col; 31] = [
     Col::TyRecordSchemas,
     Col::TyRecordNames,
     Col::UnionPats,
+    Col::ConstGenericArgs,
 ];
 
 /// A type node: a tag and at most 36 payload bytes (`ExProj`).
@@ -149,7 +153,7 @@ impl Col {
             Col::TyNodes => NODE,
             Col::TyLists => 4,
             Col::TyListRows => 8,
-            Col::ExprTy | Col::PatTy | Col::LocalTy | Col::Promoted | Col::IndexMut => 4,
+            Col::ExprTy | Col::PatTy | Col::LocalTy | Col::Promoted | Col::IndexMut | Col::ConstGenericArgs => 4,
             Col::Adjusts => 4 + 2 + 4 + 4,
             Col::Callees => 4 + 16 + 8,
             Col::ExprDefs | Col::PatDefs => 4 + DEF,
@@ -206,6 +210,7 @@ impl Col {
             Col::TyRecordSchemas => "types.record_schemas",
             Col::TyRecordNames => "types.record_names",
             Col::UnionPats => "union_pats",
+            Col::ConstGenericArgs => "const_generic_args",
         }
     }
 
@@ -1143,7 +1148,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         Some(q) => core::slice::from_ref(q),
         None => &[],
     };
-    let rows: [usize; 31] = [
+    let rows: [usize; COLS.len()] = [
         view.len(),
         view.lists_len(),
         list_rows.len(),
@@ -1175,6 +1180,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         view.record_schemas_len(),
         view.record_names_len(),
         c.union_pats.len(),
+        c.const_generic_args.len(),
     ];
     let mut size = CHECKED_RECORD_MAGIC.len() + 4 + 4 * COLS.len();
     for col in COLS {
@@ -1349,6 +1355,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
             }
         }
     })?;
+    w.column(Col::ConstGenericArgs, c.const_generic_args.iter(), |p, &e| p.u32(e.0))?;
     Ok(out)
 }
 
@@ -1359,8 +1366,8 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedRecord<'r> {
     bytes: &'r [u8],
-    rows: [u32; 31],
-    at: [usize; 31],
+    rows: [u32; COLS.len()],
+    at: [usize; COLS.len()],
 }
 
 impl<'r> CheckedRecord<'r> {
@@ -1379,8 +1386,8 @@ impl<'r> CheckedRecord<'r> {
         if have as usize != COLS.len() {
             return Err(E::Columns { have });
         }
-        let mut rows = [0u32; 31];
-        let mut at = [0usize; 31];
+        let mut rows = [0u32; COLS.len()];
+        let mut at = [0usize; COLS.len()];
         let mut next = (magic + 4 + 4 * COLS.len()) as u64;
         for col in COLS {
             let n = word(magic + 4 + 4 * col.at())?;
@@ -1740,6 +1747,7 @@ impl<'r> CheckedRecord<'r> {
             Ok(())
         })?;
         let index_mut = exprs(Col::IndexMut)?;
+        let const_generic_args = exprs(Col::ConstGenericArgs)?;
         let needs_questions = questions(Col::NeedQuestions)?;
         let needs_missing = questions(Col::NeedMissing)?;
         let first = questions(Col::NeedFirst)?;
@@ -1777,6 +1785,7 @@ impl<'r> CheckedRecord<'r> {
             fru_fields,
             default_fields,
             index_mut,
+            const_generic_args,
             findings: Vec::new_in(alloc),
             undecided: Vec::new_in(alloc),
             inferred_output: None,

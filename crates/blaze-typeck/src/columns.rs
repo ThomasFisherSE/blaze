@@ -229,6 +229,12 @@ pub struct Checked<'a> {
     /// `*Index::index(&a, b)` (the Reference, "Array and slice indexing expressions"). Read
     /// with [`Checked::index_is_mut`].
     pub index_mut: Vec<ExprId, Alloc<'a>>,
+    /// Each call argument that is its callee's const generic argument, not a value passed
+    /// (`#[rustc_legacy_const_generics]`, rules/legacy_const.rs: `_mm_shuffle_ps(a, b, 0x4e)`
+    /// is `_mm_shuffle_ps::<0x4e>(a, b)`), sorted. The check decides it once, where it lays the
+    /// call's inputs; every later stage that pairs a call's arguments with its callee's
+    /// parameters reads it ([`Checked::value_args`], [`Checked::is_const_generic_arg`]).
+    pub const_generic_args: Vec<ExprId, Alloc<'a>>,
     /// The typed lints' findings (rules/args_inline.rs `args-inline`), sorted: no type error,
     /// so a body with findings and no `diags` still lowers and builds; each has no level
     /// (rule 81) and an item-relative range (rule 71).
@@ -359,6 +365,20 @@ impl<'a> Checked<'a> {
         self.index_mut.binary_search(&e).is_ok()
     }
 
+    /// Whether call argument `a` is its callee's const generic argument
+    /// ([`Checked::const_generic_args`]): no value is passed for it.
+    pub fn is_const_generic_arg(&self, a: ExprId) -> bool {
+        self.const_generic_args.binary_search(&a).is_ok()
+    }
+
+    /// The value arguments of a call whose written arguments are `written` (a call's
+    /// `expr_lists` run): each with its position among the callee's inputs, in order, the
+    /// arguments that are const generics ([`Checked::is_const_generic_arg`]) left out. For every
+    /// other call, each written argument at its own position.
+    pub fn value_args<'w>(&'w self, written: &'w [ExprId]) -> impl Iterator<Item = (u32, ExprId)> + 'w {
+        written.iter().copied().filter(|&a| !self.is_const_generic_arg(a)).zip(0u32..).map(|(a, i)| (i, a))
+    }
+
     /// How pattern `p` matches or narrows a structural union, if applicable.
     pub fn union_pat_of(&self, p: PatId) -> Option<UnionPat> {
         let at = self.union_pats.column::<0>().binary_search(&p).ok()?;
@@ -406,6 +426,7 @@ impl<'a> Checked<'a> {
             && soa3_eq(&self.fru_fields, &other.fru_fields)
             && soa3_eq(&self.default_fields, &other.default_fields)
             && self.index_mut == other.index_mut
+            && self.const_generic_args == other.const_generic_args
             && self.findings == other.findings
             && self.undecided == other.undecided
             && self.inferred_output == other.inferred_output
@@ -447,6 +468,7 @@ impl<'a> core::fmt::Debug for Checked<'a> {
             .field("fru_fields", &self.fru_fields)
             .field("default_fields", &self.default_fields)
             .field("index_mut", &self.index_mut)
+            .field("const_generic_args", &self.const_generic_args)
             .field("findings", &self.findings)
             .field("undecided", &self.undecided)
             .field("inferred_output", &self.inferred_output)

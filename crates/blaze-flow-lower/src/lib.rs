@@ -5967,7 +5967,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             let value_callee = !matches!(def, Some(Def::Fn(_)));
                             let mark = u32::try_from(self.two_phase.len()).unwrap_or(u32::MAX);
                             let temp_mark = u32::try_from(self.temps.len()).unwrap_or(u32::MAX);
-                            let arg_count = u32::try_from(args.len()).unwrap_or(u32::MAX);
+                            let arg_count = self.value_arg_count(args);
                             let n_vals = arg_count + u32::from(value_callee);
                             self.tasks.push(Task::BecomeReturnDone(e, temp_mark));
                             if self.adjust_rows(call_e).0 < self.adjust_rows(call_e).1 {
@@ -5975,12 +5975,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             self.tasks.push(Task::CallDone(call_e, arg_count, value_callee, mark));
                             self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
-                            for (j, &a) in args.iter().enumerate().rev() {
-                                if j + 1 < args.len() {
-                                    self.tasks.push(Task::Settle(a));
-                                }
-                                self.tasks.push(Task::Eval(a, false));
-                            }
+                            self.push_value_args(args);
                             if value_callee {
                                 self.tasks.push(Task::Eval(callee, false));
                             }
@@ -6032,18 +6027,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     _ => None,
                 };
                 let mark = self.two_phase.len() as u32;
+                let n = self.value_arg_count(args);
                 match def {
-                    Some(Def::Ctor { .. }) => self.tasks.push(Task::CtorDone(e, args.len() as u32)),
-                    Some(Def::Fn(_)) => self.tasks.push(Task::CallDone(e, args.len() as u32, false, mark)),
-                    _ => self.tasks.push(Task::CallDone(e, args.len() as u32, true, mark)),
+                    Some(Def::Ctor { .. }) => self.tasks.push(Task::CtorDone(e, n)),
+                    Some(Def::Fn(_)) => self.tasks.push(Task::CallDone(e, n, false, mark)),
+                    _ => self.tasks.push(Task::CallDone(e, n, true, mark)),
                 }
-                // Each operand but the last read where it is evaluated ([`Lower::settle_operand`]).
-                for (j, &a) in args.iter().enumerate().rev() {
-                    if j + 1 < args.len() {
-                        self.tasks.push(Task::Settle(a));
-                    }
-                    self.tasks.push(Task::Eval(a, false));
-                }
+                self.push_value_args(args);
                 if !matches!(def, Some(Def::Ctor { .. } | Def::Fn(_))) {
                     self.tasks.push(Task::Eval(callee, false));
                 }
@@ -8317,6 +8307,32 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(())
     }
 
+    /// How many values a call written with the arguments `written` passes: every argument but
+    /// a `#[rustc_legacy_const_generics]` one, which is its callee's const generic
+    /// (`Checked::value_args`, decided once by the check).
+    fn value_arg_count(&self, written: &[ExprId]) -> u32 {
+        u32::try_from(self.ck.value_args(written).count()).unwrap_or(u32::MAX)
+    }
+
+    /// Pushes the evaluation of a call's value arguments (`written` minus its const generic
+    /// ones, [`Lower::value_arg_count`]): never a const generic argument, which is an anonymous
+    /// constant of the callee's instance, not an operand of the body; each operand but the last
+    /// read where it is evaluated ([`Lower::settle_operand`]).
+    fn push_value_args(&mut self, written: &[ExprId]) {
+        let ck = self.ck;
+        let mut later = false;
+        for &a in written.iter().rev() {
+            if ck.is_const_generic_arg(a) {
+                continue;
+            }
+            if later {
+                self.tasks.push(Task::Settle(a));
+            }
+            self.tasks.push(Task::Eval(a, false));
+            later = true;
+        }
+    }
+
     fn call_done(&mut self, e: ExprId, n: u32, value_callee: bool, mark: u32) -> Result<(), Refusal> {
         let ty = TyD::of(self.expr_ty(e)?);
         let k = n as usize + usize::from(value_callee);
@@ -9738,9 +9754,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 _ => continue,
             };
             let Some(alist) = self.body.expr_lists.get(args.range()) else { continue };
-            for (j, &arg) in alist.iter().enumerate() {
+            // The argument's input is its position among the VALUE arguments
+            // (`Checked::value_args`: a `#[rustc_legacy_const_generics]` one takes no input).
+            for (j32, arg) in self.ck.value_args(alist) {
                 if matches_ce(arg)? {
-                    let Ok(j32) = u32::try_from(j) else { return Ok(None) };
                     let Some(sig_idx) = j32.checked_add(offset) else { return Ok(None) };
                     call_site = Some((ExprId(idx), sig_idx));
                     break;

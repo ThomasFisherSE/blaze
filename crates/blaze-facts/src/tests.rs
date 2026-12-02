@@ -57,7 +57,6 @@ impl Facts for Table<'_> {
             | Fact::Sig(_)
             | Fact::Abi(_)
             | Fact::Nounwind(_)
-            | Fact::LegacyConstGenerics(_)
             | Fact::Intrinsic(_)
             | Fact::Static(_)
             | Fact::FnKind(_)

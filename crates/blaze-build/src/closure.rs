@@ -1246,6 +1246,7 @@ pub(crate) fn empty_record(a: Alloc<'_>) -> Checked<'_> {
         fru_fields: blaze_own::Soa::new_in(a),
         default_fields: blaze_own::Soa::new_in(a),
         index_mut: blaze_own::Vec::new_in(a),
+        const_generic_args: blaze_own::Vec::new_in(a),
         findings: blaze_own::Vec::new_in(a),
         undecided: blaze_own::Vec::new_in(a),
         inferred_output: None,

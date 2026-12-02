@@ -1218,11 +1218,6 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         self.0.c_variadic(item)
     }
 
-    /// From the fn's head (`FnHead::legacy_const_generics`, front2 heads.rs).
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        self.0.legacy_const_generics(item)
-    }
-
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
         self.0.static_item(item)
     }

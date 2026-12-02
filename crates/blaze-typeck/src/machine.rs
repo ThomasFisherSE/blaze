@@ -438,6 +438,7 @@ pub(crate) struct MachineSnapshot<S> {
     projected: usize,
     fru_fields: usize,
     default_fields: usize,
+    const_generic_args: usize,
     union_fields: usize,
     union_pats: usize,
     inferred_err_coercions: usize,
@@ -613,6 +614,10 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// variant, the default's key. Written back as `Checked::default_fields`; rolled back with
     /// a probe.
     pub default_fields: Vec<(ExprId, u32, ItemKey), Alloc<'a>>,
+    /// Each call argument that is its callee's const generic argument under
+    /// `#[rustc_legacy_const_generics]` (rules/legacy_const.rs `legacy_const_inputs`), in walk
+    /// order. Written back, sorted, as `Checked::const_generic_args`; rolled back with a probe.
+    pub const_generic_args: Vec<ExprId, Alloc<'a>>,
     /// Each overloaded index expression that is a mutable place and so calls
     /// `IndexMut::index_mut` (rules/mut_places.rs), in body order. Filled after the walk, so
     /// no probe sees it; written back as `Checked::index_mut`.
@@ -776,6 +781,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             awaited: Vec::new_in(alloc),
             fru_fields: Vec::new_in(alloc),
             default_fields: Vec::new_in(alloc),
+            const_generic_args: Vec::new_in(alloc),
             index_mut: Vec::new_in(alloc),
             typed_findings: Vec::new_in(alloc),
             union_fields: Vec::new_in(alloc),
@@ -2200,6 +2206,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             projected: self.projected.len(),
             fru_fields: self.fru_fields.len(),
             default_fields: self.default_fields.len(),
+            const_generic_args: self.const_generic_args.len(),
             union_fields: self.union_fields.len(),
             union_pats: self.union_pats.len(),
             inferred_err_coercions: self.inferred_err_coercions.len(),
@@ -2232,6 +2239,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.projected.truncate(s.projected);
         self.fru_fields.truncate(s.fru_fields);
         self.default_fields.truncate(s.default_fields);
+        self.const_generic_args.truncate(s.const_generic_args);
         self.union_fields.truncate(s.union_fields);
         self.union_pats.truncate(s.union_pats);
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);

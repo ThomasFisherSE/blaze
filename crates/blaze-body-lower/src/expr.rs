@@ -924,6 +924,15 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(ops)
     }
 
+    /// The value arguments of a fn item's call written with `ids` (`Checked::value_args`): a
+    /// `#[rustc_legacy_const_generics]` argument is the callee's const generic, in its
+    /// instance's arguments, never an operand.
+    fn value_args_of(&self, ids: &[ExprId]) -> Vec<ExprId, A> {
+        let mut values = Vec::with_capacity_in(ids.len(), self.alloc);
+        values.extend(self.ck.value_args(ids).map(|(_, a)| a));
+        values
+    }
+
     /// Resolves the `ClosureKind` of closure `(owner, ordinal)`: from `Checked::closures` when
     /// defined in this body, else from `BodyFacts::closure_kind`.
     fn resolve_closure_kind(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_typeck::ClosureKind> {
@@ -978,7 +987,8 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     let _ = self.operand(callee)?;
                 }
                 let c = self.item_callee(k, l, e)?;
-                let ops = self.operands_of(ids)?;
+                let values = self.value_args_of(ids);
+                let ops = self.operands_of(&values)?;
                 self.emit_call(c, &ops, dest, e, act)
             }
             PNode::FnPtr(..) => {
@@ -1794,8 +1804,9 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                             let _ = self.operand(callee)?;
                         }
                         let c = self.item_callee(k, l, call_e)?;
-                        let mut ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
-                        for &a in ids {
+                        let values = self.value_args_of(ids);
+                        let mut ops: Vec<Operand, A> = Vec::with_capacity_in(values.len(), self.alloc);
+                        for &a in values.iter() {
                             ops.push(self.materialize_tail_operand(a)?);
                         }
                         self.finish_tail_call(c, &ops, arg_mark, act, span)

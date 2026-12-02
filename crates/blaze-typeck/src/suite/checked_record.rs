@@ -71,6 +71,7 @@ fn differs(a: &Checked<'_>, b: &Checked<'_>) -> Option<&'static str> {
                 && a.default_fields.column::<2>() == b.default_fields.column::<2>(),
         ),
         ("index_mut", a.index_mut == b.index_mut),
+        ("const_generic_args", a.const_generic_args == b.const_generic_args),
         ("needs", a.needs == b.needs),
     ];
     same.iter().find(|(_, s)| !s).map(|(n, _)| *n)

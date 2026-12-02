@@ -228,7 +228,6 @@ impl<'a> Digester<'a> {
             | Fact::Abi(k)
             | Fact::Nounwind(k)
             | Fact::CVariadic(k)
-            | Fact::LegacyConstGenerics(k)
             | Fact::Intrinsic(k)
             | Fact::Static(k)
             | Fact::FnKind(k)
@@ -338,7 +337,6 @@ impl<'a> Digester<'a> {
             Answer::Abi(v) => v.digest(self)?,
             Answer::Nounwind(v) => v.digest(self)?,
             Answer::CVariadic(v) => v.digest(self)?,
-            Answer::LegacyConstGenerics(v) => v.digest(self)?,
             Answer::Intrinsic(v) => v.digest(self)?,
             Answer::Static(v) => v.digest(self)?,
             Answer::FnKind(v) => v.digest(self)?,

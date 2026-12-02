@@ -217,7 +217,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let inputs = self.c_variadic_inputs(k, inputs, arg_ids.len())?;
                                 // `#[rustc_legacy_const_generics]`: the const parameters' types at
                                 // the listed positions (rules/legacy_const.rs).
-                                let inputs = self.legacy_const_inputs(callee, k, inputs, arg_ids.len())?;
+                                let inputs = self.legacy_const_inputs(callee, k, inputs, arg_ids)?;
                                 Some((inputs, output))
                             }
                             None => None,
@@ -287,7 +287,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // Every argument is typed: the `...` ones are held to C's promotions (E0617).
                 self.check_c_variadic_args(e, callee, arg_ids)?;
                 // The arguments at legacy const generic positions give the callee's constants.
-                self.bind_legacy_consts(e, callee, arg_ids)?;
+                self.bind_legacy_consts(e, arg_ids)?;
                 Ok(Flow::Done(f.u))
             }
         }

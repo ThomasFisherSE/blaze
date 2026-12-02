@@ -56,10 +56,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             && self.adts.intrinsic(item).is_none()
                             && self.dyn_slot(call_e, Instance { item, args: fn_args })?.is_none() =>
                     {
-                        let listed = self.legacy_listed(callee, item, list.len())?;
                         self.work.push(Task::BecomeCall(call_e));
-                        for (k, &a) in list.iter().enumerate().rev() {
-                            if listed.iter().any(|&x| usize::try_from(x).ok() == Some(k)) {
+                        for &a in list.iter().rev() {
+                            // A const generic argument is not evaluated (`Checked::value_args`).
+                            if self.checked.is_const_generic_arg(a) {
                                 continue;
                             }
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
@@ -109,12 +109,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 let t = self.adjusted_ty(callee)?;
                 match self.node_at(callee, t)? {
                     PNode::FnDef(item, fn_args) => {
-                        let listed = self.legacy_listed(callee, item, written.len())?;
-                        for (k, &a) in written.iter().enumerate() {
-                            if !listed.iter().any(|&x| usize::try_from(x).ok() == Some(k)) {
-                                list.push(a);
-                            }
-                        }
+                        // Only the value arguments (`Checked::value_args`).
+                        let checked = self.checked;
+                        list.extend(checked.value_args(written).map(|(_, a)| a));
                         let instance = Instance { item, args: fn_args };
                         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
                         let declared = self.adts.c_variadic(item).and_then(|d| usize::try_from(d).ok());

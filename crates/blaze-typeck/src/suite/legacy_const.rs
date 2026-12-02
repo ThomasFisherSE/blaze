@@ -62,6 +62,50 @@ fn a_listed_argument_is_the_const_generic() {
     // this names both the value and that it is the `i32` of `IMM`.
     assert_eq!(show(&fx, types, c.expr_ty[callee.0 as usize]), "fn vget<3i32>");
     assert_eq!(show(&fx, types, c.expr_ty[three.0 as usize]), "i32");
+    // The decision is recorded for every later stage: `3` is no value argument; `5u64` is the
+    // first (`Checked::value_args`), the one the builders and the flow lowering pass.
+    assert_eq!(c.const_generic_args.as_slice(), &[three], "`3` is the const generic argument");
+    let values: Vec<_> = c.value_args(&[v, three]).collect();
+    assert_eq!(values, std::vec![(0, v)], "one value argument, at input 0");
+}
+
+/// `#[rustc_legacy_const_generics(1, 3)] fn vpair<const A: i32, const B: i32>(x: u64, y: u64)`
+/// called `vpair(x, 1, y, 2)`: both listed arguments are const generics in argument order
+/// (`vpair::<1, 2>`), and the value arguments are `x` at input 0 and `y` at input 1 (the borrow
+/// check relates each to that input, blaze-borrow call.rs). Without the record a later stage
+/// that pairs written arguments with inputs counts four for two (`Bad::ValueArgs`).
+///
+/// Prints: `test suite::legacy_const::two_listed_arguments_leave_the_values_in_order ... ok`
+#[test]
+fn two_listed_arguments_leave_the_values_in_order() {
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let u64_ = fx.ty(PNode::Uint(UintTy::U64));
+    let i32_ = fx.ty(PNode::Int(IntTy::I32));
+    let vpair = fx.func("vpair", 2, &[u64_, u64_], u64_, Vec::new());
+    fx.const_param(vpair, 0, i32_);
+    fx.const_param(vpair, 1, i32_);
+    fx.legacy_const_generics(vpair, &[1, 3]);
+    let g = fx.func("g", 0, &[], unit, Vec::new());
+    fx.finish();
+    let mut b = Bb::new();
+    let callee = b.path(&["vpair"]);
+    let x = b.int(Some(IntSuffix::Uint(UintTy::U64)));
+    let one = b.int_valued(None, 1);
+    let y = b.int(Some(IntSuffix::Uint(UintTy::U64)));
+    let two = b.int_valued(None, 2);
+    let call = b.call(callee, &[x, one, y, two]);
+    let s = b.semi(call);
+    let root = b.block(&[s], None);
+    let c = check_body(&fx, &b, g, root, Plant::None, InferPlant::None);
+    let codes: Vec<DiagCode> = c.diags.iter().map(|d| d.code).collect();
+    assert!(codes.is_empty(), "unexpected diagnostics {codes:?}");
+    assert_eq!(show(&fx, c.types.view(), c.expr_ty[callee.0 as usize]), "fn vpair<1i32, 2i32>");
+    let mut want = std::vec![one, two];
+    want.sort();
+    assert_eq!(c.const_generic_args.as_slice(), want.as_slice());
+    let values: Vec<_> = c.value_args(&[x, one, y, two]).collect();
+    assert_eq!(values, std::vec![(0, x), (1, y)]);
 }
 
 /// `vget::<_>(5u64, 3)`: the callee writes its generic arguments, so the call is checked as
@@ -82,4 +126,5 @@ fn written_generic_arguments_turn_the_rule_off() {
     let c = check_body(&fx, &b, g, root, Plant::None, InferPlant::None);
     let codes: Vec<DiagCode> = c.diags.iter().map(|d| d.code).collect();
     assert!(codes.contains(&DiagCode::ArgCount), "want E0061, got {codes:?}");
+    assert!(c.const_generic_args.is_empty(), "checked as written: every argument a value");
 }

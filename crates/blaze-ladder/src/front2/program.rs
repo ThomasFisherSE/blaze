@@ -1844,10 +1844,6 @@ impl FrontEnd for Front2Program<'_> {
         head.c_variadic.then_some(head.inputs.len() as u32)
     }
 
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        self.store.fns.get(&key).map(|head| &head.legacy_const_generics[..]).unwrap_or(&[])
-    }
-
     /// A tabled fn's row holds its ABI; any other fn's is read from its head (head_abi.rs):
     /// a fn left out for its body keeps its signature's ABI. `None` where it has no head or an
     /// ABI the builder spreads no arguments of: the builder's `NoAbi` names the fn, and a

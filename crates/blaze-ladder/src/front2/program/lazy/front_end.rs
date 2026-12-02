@@ -193,10 +193,6 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         head.c_variadic.then_some(head.inputs.len() as u32)
     }
 
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        self.store.fns.get(&key).map(|head| &head.legacy_const_generics[..]).unwrap_or(&[])
-    }
-
     /// The entry's row once `check_one` made it.
     fn entry(&self) -> Option<usize> {
         self.entry_key.and_then(|k| self.rows.by_key.get(&k)).map(|&i| i as usize)
