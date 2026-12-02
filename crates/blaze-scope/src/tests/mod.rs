@@ -29,6 +29,7 @@ mod attr_path_from_expansion;
 mod attr_value;
 mod attrs;
 mod call_scratch;
+mod dep_proc_macro_exports;
 mod derive_where_shape;
 mod blocks;
 mod block_cfg;

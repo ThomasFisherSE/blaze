@@ -527,6 +527,28 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         self.runner().ok().flatten()?.key_of(krate)
     }
 
+    /// The macros the names job's proc-macro crate exports, from its module (proc_runner.rs
+    /// `exports`), declared at its root in place of its text's `#[proc_macro*]` attributes.
+    /// A dependency's proc macro is in the names world without its own dependencies
+    /// (blaze-scope units.rs), so a `#[proc_macro_derive]` that a root call of a dependency's
+    /// macro writes (encase_derive's `encase_derive_impl::implement!`, `synstructure`'s
+    /// `decl_derive!`) is never in its text the job can expand: the module's list, made once
+    /// the crate's calls were expanded with its dependencies, is. Its key covers the list:
+    /// the job reads the crate's `MacroModule` (engine_names.rs `macro_module`). `None` (the
+    /// text is read): not this job's crate, no runner, or no module in the store.
+    fn proc_exports(&self, krate: usize) -> Option<&'n [blaze_scope::resolve::ProcExport<'n>]> {
+        if self.own != Some(krate) {
+            return None;
+        }
+        let exports = self.runner().ok().flatten()?.exports(krate)?;
+        let mut held = blaze_own::Vec::with_capacity_in(exports.len(), self.frame);
+        for export in exports {
+            let helpers = held_str(&export.helpers.join(", "), self.frame);
+            held.push(blaze_scope::resolve::ProcExport { kind: export.kind, name: export.name.as_str(), helpers });
+        }
+        Some(held.into_bump_slice())
+    }
+
     /// A proc-macro call written in the crate `krate`: through the runner's one path
     /// (`ProcMacros::run`), shown the crate's own package at its edition. No runner, or a crate
     /// this job was not given as a caller, is refused with the expander's typed `HostError`.
