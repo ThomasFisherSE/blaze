@@ -273,6 +273,24 @@ fn pclmulqdq_agrees_with_the_model() {
         });
     }
     println!("x86_intrinsic::pclmulqdq: 4 selectors x {CASES} cases equal the model");
+    // VPCLMULQDQ (`llvm.x86.pclmulqdq.256`): the same selection in each 128-bit lane.
+    assert!(std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2"));
+    for imm in [0x00u8, 0x01, 0x10, 0x11] {
+        with("llvm.x86.pclmulqdq.256", &[imm], |f| {
+            for _ in 0..CASES {
+                let a: [u64; 4] = [g.next(), g.next(), g.next(), g.next()];
+                let b: [u64; 4] = [g.next(), g.next(), g.next(), g.next()];
+                let mut out = [0u64; 4];
+                f(a.as_ptr() as u64, b.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0, 0);
+                for lane in 0..2 {
+                    let want = clmul(a[2 * lane + usize::from(imm & 1)], b[2 * lane + usize::from(imm >> 4 & 1)]);
+                    let got = u128::from(out[2 * lane]) | u128::from(out[2 * lane + 1]) << 64;
+                    assert_eq!(got, want, "imm {imm:#x} lane {lane}");
+                }
+            }
+        });
+    }
+    println!("x86_intrinsic::pclmulqdq.256: 4 selectors x 2 lanes x {CASES} cases equal the model");
 }
 
 // --- System rows. ---

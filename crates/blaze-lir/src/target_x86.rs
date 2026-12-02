@@ -168,6 +168,13 @@ pub const ALL: &[X86Intrinsic] = &[
         Ret::Vec(16),
         "movdqu xmm0, xmmword ptr [rdi]\nmovdqu xmm1, xmmword ptr [rsi]\npclmulqdq xmm0, xmm1, {imm}\nmovdqu xmmword ptr [rdx], xmm0",
     ),
+    // VPCLMULQDQ on two 128-bit lanes (`_mm256_clmulepi64_epi128`, crc32fast's AVX2 fold).
+    row(
+        "llvm.x86.pclmulqdq.256",
+        &[V32, V32, IMM],
+        Ret::Vec(32),
+        "vmovdqu ymm0, ymmword ptr [rdi]\nvmovdqu ymm1, ymmword ptr [rsi]\nvpclmulqdq ymm0, ymm0, ymm1, {imm}\nvmovdqu ymmword ptr [rdx], ymm0\nvzeroupper",
+    ),
     sse2!("llvm.x86.aesni.aesenc", "aesenc"),
     sse2!("llvm.x86.aesni.aesenclast", "aesenclast"),
     sse2!("llvm.x86.aesni.aesdec", "aesdec"),
