@@ -17,7 +17,7 @@ use crate::scripts::{PooledScript, RanAs, admit_reads, outputs_record};
 const SUBJECT: &str = "pkg-config\n--libs\n--cflags\nlibusb-1.0";
 
 fn pins() -> FactPins {
-    FactPins { clang_version_text: "clang version 23\n".into(), macos_product_version: "27.0".into(), macos_build_version: "26A434".into() }
+    FactPins { clang_version_text: "clang version 23\n".into(), macos_product_version: "27.0".into(), macos_build_version: "26A434".into(), host_pkg_config: None }
 }
 
 fn libusb_probe(pins: &FactPins, alloc: blaze_own::Alloc<'_>) -> Read {

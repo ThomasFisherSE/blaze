@@ -66,7 +66,7 @@ fn main() {
         c_probes: None,
         spawner: None,
         step: blaze_ids::ContentId::default(),
-        spawn_setting: Arc::new(blaze_proc_macro::fact_pins::command_spawn_setting(TARGET, alloc).unwrap_or_else(|e| panic!("{e}"))),
+        spawn_setting: Arc::new(blaze_proc_macro::fact_pins::command_spawn_setting(TARGET, None, alloc).unwrap_or_else(|e| panic!("{e}"))),
         deps: Arc::new(blaze_proc_macro::script_sandbox::dep_mount::DepViews::none()),
     });
     let runtime = script_runtime(Path::new(store));

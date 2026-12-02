@@ -819,6 +819,7 @@ fn edge_at<'l, R>(
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")),
+        host_pkg_config: crate::scripts::host_pkg_config_at_edge(var(blaze_build_script::sandbox_off::VAR), var("PATH"), frame),
     };
     let terminal = out.is_terminal();
     let caps = blaze_report::frame::detect(&var, terminal, out.size().map(|size| size.cols), flags.color);
@@ -2277,6 +2278,7 @@ pub(crate) fn open_pinned_standing<R>(
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")),
+        host_pkg_config: crate::scripts::host_pkg_config_at_edge(var(blaze_build_script::sandbox_off::VAR), var("PATH"), frame),
     };
     let opened = crate::store::open_for_command(
         cx,
@@ -2925,6 +2927,8 @@ pub(crate) struct Place<'f> {
     pub(crate) sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
+    /// `BLAZE_SANDBOX=off:pkg-config` (fetch.rs `FetchEnv::host_pkg_config`).
+    pub(crate) host_pkg_config: Result<Option<&'f str>, &'f str>,
 }
 
 impl<'f> Place<'f> {
@@ -2946,6 +2950,7 @@ impl<'f> Place<'f> {
             sdk: self.sdk,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
+            host_pkg_config: self.host_pkg_config,
             // PHASE-MEM-DEBT(Units): the fetches' and every stage's `handles.env.heap` (fetch.rs
             // `FetchEnv::heap`, `&'static Heap`): the stages put what they make on the process
             // heap through it; each becomes the phase's handle when its stage takes one (`kept
@@ -3770,7 +3775,7 @@ fn checking<'f, 's: 'f>(
         };
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
-        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &pointer.leaves, marked.as_deref(), script_sweep.as_mut(), Some(&sdk_digest_fn), frame)?;
+        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &pointer.leaves, marked.as_deref(), script_sweep.as_mut(), Some(&sdk_digest_fn), place.host_pkg_config.ok().flatten(), frame)?;
         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
         sweep_counts = journal.counts(statted, u32::try_from(pointer.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&pointer.leaves, frame)).with_looks(followed.looks, follow_ns);
         // Set, then borrowed SHARED: `Option::insert` hands back a `&mut`, and `today_slots` below
@@ -3907,7 +3912,7 @@ fn checking<'f, 's: 'f>(
         };
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
-        let (whole_followed, whole_statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), frame)?;
+        let (whole_followed, whole_statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), place.host_pkg_config.ok().flatten(), frame)?;
         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
         let whole_moved = whole_followed.layout_moved
             || whole_followed.now.rows.iter().zip(whole_followed.was.iter()).any(|(now, was)| now.state() != *was);
@@ -4032,7 +4037,7 @@ fn checking<'f, 's: 'f>(
                         };
                         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
                         let follow_began = phases.clock().now();
-                        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &new_ptr.leaves, None, script_sweep.as_mut(), Some(&sdk_digest_fn), frame)?;
+                        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &new_ptr.leaves, None, script_sweep.as_mut(), Some(&sdk_digest_fn), place.host_pkg_config.ok().flatten(), frame)?;
                         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
                         sweep_counts = journal.counts(statted, u32::try_from(new_ptr.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&new_ptr.leaves, frame)).with_looks(followed.looks, follow_ns);
                         followed_kept = Some(followed);

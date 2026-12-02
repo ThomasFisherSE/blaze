@@ -44,6 +44,9 @@ pub(crate) const EXECUTOR_FILE: &str = "/blaze/facts/executor";
 #[derive(Default)]
 struct FactFiles<'a> {
     setting: Option<blaze_proc_macro::spawn_route::SpawnSetting>,
+    /// `BLAZE_SANDBOX=off:pkg-config`'s program, as the command's edge found it (the same the
+    /// scripts' setting holds), so a host-answered reply is answered again the same way.
+    host_pkg_config: Option<&'a str>,
     exe_dir: Option<&'a str>,
     home: Option<(&'a Cx, &'a Dir<ReadWrite>)>,
     /// Host `$HOME` path string (for computing the Nix runtime closure identity on NixOS when a
@@ -243,7 +246,8 @@ impl<'a> FactFiles<'a> {
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
         if self.setting.is_none() {
-            let from_host = || command_spawn_setting(crate::graph::TRIPLE, alloc)
+            let host_pkg_config = self.host_pkg_config;
+            let from_host = || command_spawn_setting(crate::graph::TRIPLE, host_pkg_config, alloc)
                 .map_err(|_| CliError::Text { what: "cannot obtain the command's pinned userland and clang setting to replay a build-script fact" });
             #[cfg(test)]
             let read = TEST_FACT_INPUTS.with_borrow(|inputs| inputs.as_ref().map(|(pins, _)| blaze_proc_macro::spawn_route::SpawnSetting::facts_only(pins.clone())))
@@ -275,6 +279,7 @@ pub(crate) fn verify_fact_leaves(leaves: &Leaves<'_>, exe_dir: Option<&str>, fra
     let erased = blaze_own::Erased::new(frame);
     let mut fact_files = FactFiles {
         setting: None,
+        host_pkg_config: None,
         exe_dir,
         home: None,
         home_path: None,
@@ -1256,7 +1261,7 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_with_sdk(cx, root, home, None, last, marked, served, None, frame)
+        self.follow_served_with_sdk(cx, root, home, None, last, marked, served, None, None, frame)
     }
 
     /// [`Follow::follow_served`] carrying a lazy active SDK identity resolver for `cc-probe`
@@ -1272,9 +1277,10 @@ impl<S: Stamps> Follow<S> {
         marked: Option<&[bool]>,
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
+        host_pkg_config: Option<&str>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, frame)
+        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, host_pkg_config, frame)
     }
 
     /// A served script observation can depend on paths beyond its recorded name, including
@@ -1293,7 +1299,7 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, frame)
+        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, frame)
     }
 
     #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
@@ -1307,6 +1313,7 @@ impl<S: Stamps> Follow<S> {
         marked: Option<&[bool]>,
         mut served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
+        host_pkg_config: Option<&str>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
@@ -1318,6 +1325,7 @@ impl<S: Stamps> Follow<S> {
         let erased = blaze_own::Erased::new(frame);
         let mut fact_files = FactFiles {
             setting: None,
+            host_pkg_config,
             exe_dir: None,
             home: home.map(|dir| (&cx, dir)),
             home_path,
@@ -2138,7 +2146,7 @@ mod tests {
             // empty SDK digest and falsely accepting stale no-SDK probe records.
             let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
             let err = Follow { stamps: &model, plant: Plant::None }
-                .follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), frame)
+                .follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, frame)
                 .err()
                 .expect("SDK resolution failure must propagate during c-probe sweep");
             assert!(

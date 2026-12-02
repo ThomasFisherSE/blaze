@@ -18,6 +18,7 @@ use blaze_build_script::c_tasks_probe;
 use blaze_build_script::facts::{self, Fact};
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe;
+use blaze_build_script::sandbox_off;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
@@ -299,6 +300,10 @@ pub struct FactPins {
     pub clang_version_text: String,
     pub macos_product_version: String,
     pub macos_build_version: String,
+    /// `BLAZE_SANDBOX=off:pkg-config` (blaze-build-script `sandbox_off`): the real path of this
+    /// machine's pkg-config, which answers a script's `pkg-config` unsandboxed in place of the
+    /// pinned database; `None` (the default) keeps the sandbox whole.
+    pub host_pkg_config: Option<String>,
 }
 
 /// What the command's setting says about spawns, chosen once per command beside its executor
@@ -342,6 +347,7 @@ impl SpawnSetting {
         hash.update(&[u8::from(self.pins.is_some())]);
         if let Some(pins) = &self.pins {
             hash.part(pins.clang_version_text.as_bytes()).part(pins.macos_product_version.as_bytes()).part(pins.macos_build_version.as_bytes());
+            hash.update(&[u8::from(pins.host_pkg_config.is_some())]);
         }
         for tool in tools {
             let path = tool.guest_path.strip_prefix('/')?;
@@ -652,6 +658,20 @@ impl ScriptSandbox {
         let Some(pins) = &script.spawn_setting.pins else {
             return Err(self.refuse(Refusal::Spawn(refused("the command gave no pins for derived facts".to_owned()))));
         };
+        // `BLAZE_SANDBOX=off:pkg-config`: this machine's pkg-config answers, unsandboxed, given
+        // only the `PKG_CONFIG_*` variables the script set; the read is the whole question and
+        // the reply's digest (blaze-build-script sandbox_off.rs).
+        if let (Fact::PkgConfig { args: asked }, Some(host)) = (fact, &pins.host_pkg_config) {
+            let owned_env = child_env(&script.env, spawned);
+            let env: Vec<(&str, &str)> = owned_env.iter().filter(|(name, _)| sandbox_off::pkg_config_env(name)).map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let (code, stdout, stderr) = match crate::host_pkg_config::ask(host, &env, asked) {
+                Ok(reply) => reply,
+                Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why)))),
+            };
+            let subject = sandbox_off::host_subject(&env, asked, alloc);
+            self.record(subject.as_str().to_owned(), Some(reply_digest(code, &stdout, &stderr)));
+            return self.deliver(program, spawned.modes, code, &stdout, &stderr);
+        }
         let pins = facts::Pins {
             clang_version_text: &pins.clang_version_text,
             macos_product_version: &pins.macos_product_version,
@@ -659,11 +679,19 @@ impl ScriptSandbox {
         };
         let answer = match facts::answer(fact, &pins, alloc) {
             Ok(answer) => answer,
+            Err(why) if matches!(fact, Fact::PkgConfig { .. }) => {
+                return Err(self.refuse(Refusal::Spawn(refused(format!("{why}; {}", sandbox_off::PKG_CONFIG_OPT_OUT)))));
+            }
             Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
         };
         let subject = facts::subject(fact, alloc);
         let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
         self.record(subject.as_str().to_owned(), Some(digest));
+        // The pinned database found nothing: the script's own stderr (what a failure of it
+        // shows) names the opt-out, whatever the script does with the reply.
+        if matches!(fact, Fact::PkgConfig { .. }) && answer.code != 0 {
+            self.stderr_push(sandbox_off::PINNED_PKG_CONFIG_HINT.as_bytes());
+        }
         self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
     }
 
