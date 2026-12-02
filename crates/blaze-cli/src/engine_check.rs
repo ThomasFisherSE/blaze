@@ -490,24 +490,24 @@ fn serve(
     heap: &'static blaze_own::Heap,
     why: Option<&str>,
 ) -> Result<Status, CliError> {
-    // Every `-p`, in order (`check`'s; `why` takes none).
+    // Every `-p`, in order (`check`'s, and `why`'s: it reads the answer of the same selection).
     let mut packages: std::vec::Vec<&str> = std::vec::Vec::new();
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     let request = request_frame()?;
     let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, .. } = edge;
+        let select = crate::run_package::Select {
+            test_packages: packages.as_slice(),
+            member,
+            workspace: flags.select.workspace,
+            exclude: flags.exclude.as_slice(),
+            ..crate::run_package::Select::NONE
+        };
+        let scope = check_scope(cx, root, select, frame)?;
+        crate::run_package::selection_features(cx, root, scope.selected(), opts().features, frame)?;
+        phases.mark_cx(cx, "check selection", frame);
+        let opts = || Opts { scope, ..opts() };
         let Some(target) = why else {
-            let select = crate::run_package::Select {
-                test_packages: packages.as_slice(),
-                member,
-                workspace: flags.select.workspace,
-                exclude: flags.exclude.as_slice(),
-                ..crate::run_package::Select::NONE
-            };
-            let scope = check_scope(cx, root, select, frame)?;
-            crate::run_package::selection_features(cx, root, scope.selected(), opts().features, frame)?;
-            phases.mark_cx(cx, "check selection", frame);
-            let opts = || Opts { scope, ..opts() };
             let checked = match flags.fix {
                 None => {
                     let line = crate::run_line::LineOpts::from_env(

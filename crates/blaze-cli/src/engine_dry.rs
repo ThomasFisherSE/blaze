@@ -165,7 +165,9 @@ pub(crate) fn run(
         Mode::Dry => args.get(2).filter(|word| !word.starts_with("--")).ok_or(CliError::Usage("blaze engine-dry <file>: a source file's path in the checkout, as its crate names it"))?,
         Mode::Keys => "",
     };
-    let flags = crate::flags(args)?;
+    // Every `-p`, in order: the selection whose stored answer is read, as `check` names it.
+    let mut packages: std::vec::Vec<&str> = std::vec::Vec::new();
+    let flags = crate::parse_flags(args, |name| packages.push(name))?;
     let frame = cx.frame();
     let target = work::held_str(target, frame);
     // The command's edge, as engine_check.rs `edge` reads it, only what the store needs.
@@ -187,7 +189,17 @@ pub(crate) fn run(
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
     let request_mem = crate::engine_phase_mem::RequestMem::new()?;
     let alloc = request_mem.shared();
-    let answer_root = crate::engine_answer::root_name(located.at, frame);
+    let select = crate::run_package::Select {
+        test_packages: packages.as_slice(),
+        member: located.member,
+        workspace: flags.select.workspace,
+        exclude: flags.exclude.as_slice(),
+        ..crate::run_package::Select::NONE
+    };
+    let scope = crate::engine_check::check_scope(cx, &root, select, frame)?;
+    let features = crate::graph::GraphAsk::of(&flags, frame);
+    crate::run_package::selection_features(cx, &root, scope.selected(), features, frame)?;
+    let answer_root = crate::engine_answer::scoped_root_name(located.at, scope, features, frame);
     let mut text = blaze_own::String::new_in(frame);
     let status = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
         None => refuse(&mut text, DryRefused::NoAnswer),
