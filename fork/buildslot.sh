@@ -16,7 +16,8 @@ locks=$src/.fork/locks
 tickets=$locks/tickets
 slots=${BUILD_SLOTS:-2}
 mkdir -p "$tickets"
-ticket=$tickets/$(date +%s%N).$$
+# BUILDSLOT_FIRST=1 puts this waiter at the head of the line (the coordinator's builds of `main`).
+ticket=$tickets/${BUILDSLOT_FIRST:+0}$(date +%s%N).$$
 : >"$ticket"
 trap 'rm -f "$ticket"' EXIT
 waited=0
