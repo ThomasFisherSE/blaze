@@ -1897,10 +1897,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let to = self.ety_c(cc, e)?;
                 let src = self.pop_r(cc)?;
                 match (self.node(from)?, self.node(to)?) {
-                    // A fn item cast to a fn pointer (`id::<T> as fn(T) -> T`) where the checker
-                    // left the operand a fn item: reified as the adjustment is. Its value is
-                    // zero-sized, so `src` holds nothing to read.
-                    (PNode::FnDef(..), PNode::FnPtr(..)) => {
+                    // A fn item cast to a fn pointer (`id::<T> as fn(T) -> T`) or to a raw pointer
+                    // (`detect as *mut ()`, memchr's dispatch: the Reference, "Type cast
+                    // expressions", "Function item to pointer") where the checker left the
+                    // operand a fn item: reified as the adjustment is, and a raw pointer to a
+                    // sized type is that same word. Its value is zero-sized, so `src` holds
+                    // nothing to read. A fn item to an integer stays a numeric cast, which
+                    // `Machine::cast` refuses as `PointerAsInt` (rustc: "pointers cannot be cast
+                    // to integers during const eval").
+                    (PNode::FnDef(..), PNode::FnPtr(..) | PNode::Ptr(..)) => {
                         let dst = self.reify(code, cc, from)?;
                         cc.rs.push(dst);
                         return Ok(());
