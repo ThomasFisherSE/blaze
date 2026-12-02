@@ -182,7 +182,7 @@ fn run(bind: bool) -> Seen {
         registered: Vec::new_in(alloc),
         alloc,
     };
-    let mut mode = RunMode::new(alloc);
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
 
     let entry = mode.start(F, &mut acts).expect("the entry is numbered");
@@ -292,7 +292,7 @@ fn a_landing_record_is_refused_before_the_personality_and_names_its_thunk_after(
     // A second `Personality`, and one for a slot never declared, each in a fresh run.
     let alloc = Alloc::global();
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
-    let mut mode = RunMode::new(alloc);
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
     mode.start(F, &mut acts).expect("the entry is numbered");
     let mut down = std::vec::Vec::new();
     let pairs = [Declared { symbol: WireSymbol(P.0), slot: P_WIRE }];
@@ -303,7 +303,7 @@ fn a_landing_record_is_refused_before_the_personality_and_names_its_thunk_after(
     Down::Personality { slot: P_WIRE }.encode(3, &mut down).expect("Personality encodes");
     assert_eq!(mode.on(Event::Frame(&down), &mut acts), Err(RunModeError::PersonalityTwice { slot: P_WIRE }));
 
-    let mut fresh = RunMode::new(alloc);
+    let mut fresh = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
     fresh.start(F, &mut acts).expect("the entry is numbered");
     down.clear();
     Down::Personality { slot: Slot(40) }.encode(1, &mut down).expect("Personality encodes");

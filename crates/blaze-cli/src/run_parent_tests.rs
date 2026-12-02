@@ -103,6 +103,19 @@ impl Resolve for Fixed {
     }
 }
 
+/// The records a run asks for are made for this machine's instruction set: `isa` names the
+/// host's, and with it the code key's triple. Before, it refused every host but AArch64 ("code
+/// records are AArch64 and this machine is not"), so no run or test started on x86-64.
+#[test]
+fn the_records_are_made_for_this_machines_instruction_set() {
+    let isa = isa().unwrap_or_else(|why| panic!("a host blaze makes records for: {why}"));
+    let host = if cfg!(target_arch = "x86_64") { blaze_emit::Arch::X86_64 } else { blaze_emit::Arch::Arm64 };
+    assert_eq!(isa.arch, host, "the records' instruction set");
+    assert_eq!(isa.lse, host == blaze_emit::Arch::Arm64, "LSE is an AArch64 feature");
+    let triple = blaze_ladder::code_records::triple(isa);
+    assert!(triple.starts_with(std::env::consts::ARCH), "the code key's triple {triple} names this machine's core");
+}
+
 /// Prints "run_parent: declared once, slot 0 published twice, unknown symbol Unresolved".
 /// A parent that declared on every need, numbered a second slot for one symbol, or answered
 /// an unknown symbol with a record fails it.

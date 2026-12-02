@@ -205,8 +205,9 @@ pub enum ParentError {
     NotStored { symbol: [u8; 32] },
     /// The entry of `symbol` does not read.
     Entry { symbol: [u8; 32], why: EntryError },
-    /// Code records are AArch64 (blaze-emit): the run mode does not start on another machine.
-    NotAarch64,
+    /// Code records are AArch64 or x86-64 (blaze-code record.rs `Arch`): the run mode does not
+    /// start on a machine of another instruction set.
+    NoCodeArch,
     /// A record's file name or the records folder.
     Path(PathError),
     /// Writing or looking at a record's file.
@@ -366,7 +367,7 @@ impl ParentError {
             | ParentError::Store { .. }
             | ParentError::NotStored { .. }
             | ParentError::Entry { .. }
-            | ParentError::NotAarch64
+            | ParentError::NoCodeArch
             | ParentError::Path(_)
             | ParentError::Fs(_)
             | ParentError::Home(_)
@@ -440,7 +441,7 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::NotAarch64 => write!(f, "{rule}: code records are AArch64 and this machine is not"),
+            ParentError::NoCodeArch => write!(f, "{rule}: code records are AArch64 or x86-64 and this machine is neither"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
@@ -468,14 +469,19 @@ impl From<WireError> for ParentError {
     }
 }
 
-/// The machine the records are made for: this one (the program runs on it).
+/// The machine the records are made for: this one (the program runs on it). `lse` is AArch64's
+/// large-system atomics, which every core blaze runs on has (ARMv8.1); x86-64 has no such bit.
 pub(crate) fn isa() -> Result<Isa, ParentError> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err(ParentError::NotAarch64);
-    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        blaze_emit::Arch::Arm64
+    } else if cfg!(target_arch = "x86_64") {
+        blaze_emit::Arch::X86_64
+    } else {
+        return Err(ParentError::NoCodeArch);
+    };
     Ok(Isa {
-        arch: blaze_emit::Arch::Arm64,
-        lse: true,
+        arch,
+        lse: arch == blaze_emit::Arch::Arm64,
         os: match cfg!(target_os = "macos") {
             true => Os::MacOs,
             false => Os::Linux,

@@ -42,8 +42,9 @@
 //! before the parent's `Down::Personality` named the program's personality routine
 //! ([`EhError::NoPersonality`]; run_mode/personality.rs); an outside name the run's binder
 //! does not bind, naming the record, the symbol and the name ([`RunModeError::Outside`]); an
-//! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); run
-//! mode on x86-64 (code records are AArch64). A parent's `Failed` stops the program with
+//! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); a record
+//! of another instruction set than the launcher's ([`RunModeError::Arch`]: a record names its
+//! own, blaze-code record.rs `Arch`). A parent's `Failed` stops the program with
 //! [`STOPPED`] (D86) naming the function.
 //!
 //! **C names** (THE BINDER SEAM, run_mode/bind.rs): a record's `Space::Outside` target, from a
@@ -427,6 +428,8 @@ pub enum RunModeError {
     /// root (blaze-code tls.rs `own_root`: 63 signed bits; AArch64's access sequence reads them
     /// unsigned, so a negative one there too).
     TlsRoot { offset: u64 },
+    /// Record `record` is code of `arch`, and the run's code runs on `runs`.
+    Arch { record: RecordId, arch: blaze_code::record::Arch, runs: blaze_code::record::Arch },
     /// The parent's inline bytes for `record` (`Down::Bytes`) are refused, for `why`
     /// (run_mode/received.rs).
     Sent { record: RecordId, why: SentRefused },
@@ -556,6 +559,9 @@ impl fmt::Display for RunModeError {
             RunModeError::ThreadKey { errno } => write!(f, "the run's thread-local key: pthread_key_create failed with errno {errno}"),
             RunModeError::TlsRoot { offset } => {
                 write!(f, "the run's thread-local root is at offset {offset:#x} from the thread pointer, which the descriptor's root cannot say (63 signed bits; unsigned on AArch64)")
+            }
+            RunModeError::Arch { record, arch, runs } => {
+                write!(f, "record {} is {arch:?} code, and this run's code is {runs:?}", Short(&record.0))
             }
             RunModeError::Sent { record, why } => {
                 write!(f, "the parent's bytes for record {} (run wire `Bytes`): {why}", Short(&record.0))
@@ -756,6 +762,9 @@ pub struct RunMode<'a> {
     /// The records the parent sent inline, assembled, checked and held for the run
     /// (run_mode/received.rs, which says where they live and when they are freed).
     received: received::Received<'a>,
+    /// The instruction set the run's code runs on, given by the driver (the launcher's own,
+    /// `crate::arch::HOST`): a record of another is refused before it is placed.
+    arch: blaze_code::record::Arch,
     alloc: Alloc<'a>,
 }
 
@@ -770,7 +779,9 @@ struct StaticAt {
 }
 
 impl<'a> RunMode<'a> {
-    pub fn new(alloc: Alloc<'a>) -> RunMode<'a> {
+    /// A run whose code is `arch`'s: the driver's own instruction set (`crate::arch::HOST`), or
+    /// in a simulation the one its records are made for.
+    pub fn new(arch: blaze_code::record::Arch, alloc: Alloc<'a>) -> RunMode<'a> {
         let config = first_call::Config { most_slots: MOST_SLOTS, most_waiters: MOST_WAITERS, ask_bound: ASK_BOUND };
         RunMode {
             slots: Numbering {
@@ -797,6 +808,7 @@ impl<'a> RunMode<'a> {
             told: Vec::new_in(alloc),
             thread_locals: thread_locals::ThreadLocals::new(),
             received: received::Received::new(alloc),
+            arch,
             alloc,
         }
     }
@@ -1227,6 +1239,12 @@ impl<'a> RunMode<'a> {
         let mut scratch = std::vec::Vec::new();
         let bytes = self.received.bytes_of(record, source, &mut scratch)?;
         let view = CodeView::read(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        // The record's machine code is the launcher's instruction set, or it never runs: the
+        // placer completes each site by its own kind, so an AArch64 record would be placed
+        // whole on x86-64 and run as other instructions.
+        if view.arch() != self.arch {
+            return Err(RunModeError::Arch { record, arch: view.arch(), runs: self.arch });
+        }
         let unwind = blaze_code::unwind::read(view).map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
             // The record states its own alignments (blaze-code record.rs, form `bzcode06`: a
@@ -2377,9 +2395,6 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
 ) -> Result<i32, RunModeError> {
     use std::os::fd::AsRawFd;
 
-    if cfg!(not(target_arch = "aarch64")) {
-        return Err(RunModeError::NotBuilt { what: "run mode on x86-64: code records are AArch64 (blaze-code a64)" });
-    }
     let raw = fd.as_raw_fd();
     // Capture process `argc`/`argv` once before guest execution starts so eager initializers,
     // lazy initializers (allocation-free in `table::resolve`), and `Handed::CMain` all share the
@@ -2701,7 +2716,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     if reader.is_err() {
         return ready.put(Err(RunModeError::Thread { what: "socket reader" }));
     }
-    let mut mode = RunMode::new(alloc);
+    let mut mode = RunMode::new(crate::arch::HOST, alloc);
     let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
     let entry = match mode.start(entry, &mut acts) {
         Ok(entry) => entry,
@@ -3012,7 +3027,7 @@ mod position_tests {
         let record = RecordId(blaze_blake3::hash(&encoded));
         let source = Source { record, bytes: &encoded };
 
-        let mut mode = RunMode::new(alloc);
+        let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
         let mut acts = Vec::new_in(alloc);
         let mut memory = MemorySeen::default();
         let pairs = [
@@ -3355,7 +3370,7 @@ mod weak_outside_tests {
         let Ok(sealed) = rec.seal() else { panic!("record seals") };
         sealed.encode(&mut bytes);
         let Ok(view) = CodeView::read(&bytes) else { panic!("view reads") };
-        let mut mode = RunMode::new(alloc);
+        let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc);
         let mut binder = Binder {
             record,
             names: Names::Code(view),
