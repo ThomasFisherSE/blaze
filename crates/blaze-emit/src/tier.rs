@@ -74,6 +74,8 @@ fn refused(error: RecordEmitError) -> TierError {
         }
         // The Sota record path's x86-64 refusals; the seam keeps the reason.
         RecordEmitError::NoTier { arch: _, why } => TierError::Refused { tier: TIER, inst: None, what: why },
+        // Another tier's refusal, kept whole (it names its tier).
+        RecordEmitError::Refused { arch: _, refusal } => refusal,
     }
 }
 

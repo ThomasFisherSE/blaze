@@ -65,7 +65,7 @@ pub const DATA_ALIGN: i64 = -8;
 pub fn return_column(frame: Frame) -> u16 {
     match frame {
         Frame::Arm64 { .. } => reg::LR,
-        Frame::X64 => reg_x64::RA,
+        Frame::X64 { .. } => reg_x64::RA,
     }
 }
 
@@ -79,7 +79,7 @@ pub fn cie_program(frame: Frame, out: &mut AVec<'_, u8>) {
             uleb(out, u64::from(reg::SP));
             uleb(out, 0);
         }
-        Frame::X64 => {
+        Frame::X64 { .. } => {
             out.push(CFA_DEF_CFA);
             uleb(out, u64::from(reg_x64::RSP));
             uleb(out, 8);
@@ -194,9 +194,10 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19. x86-64:
 /// after byte 1 (`push rbp`) the frame address is `rsp + 16` with `rbp` at `CFA - 16`; after
-/// byte 4 (`mov rbp, rsp`) it is `rbp + 16`.
+/// byte 4 (`mov rbp, rsp`) it is `rbp + 16`; after the `k`th saved register's `push`, that
+/// register is at `CFA - 24 - 8k`.
 pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
-    if frame == Frame::X64 {
+    if let Frame::X64 { .. } = frame {
         out.push(CFA_ADVANCE_LOC | 1);
         out.push(CFA_DEF_CFA_OFFSET);
         uleb(out, 16);
@@ -204,6 +205,13 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
         out.push(CFA_ADVANCE_LOC | 3);
         out.push(CFA_DEF_CFA_REGISTER);
         uleb(out, u64::from(reg_x64::RBP));
+        // Each push is 1 or 2 bytes (unwind.rs `X64_SAVED_ORDER`), within one advance's 6 bits.
+        let mut at = crate::unwind::X64_PROLOGUE;
+        for (k, (reg, end)) in frame.pushed().enumerate() {
+            out.push(CFA_ADVANCE_LOC | (end - at) as u8);
+            offset(out, reg, 3 + k as u64);
+            at = end;
+        }
         return;
     }
     out.push(CFA_ADVANCE_LOC | 1);

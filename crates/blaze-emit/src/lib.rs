@@ -220,7 +220,7 @@ pub use sota::{
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     can_use_internal_fast_a64, compile_module_a64, emit_sota_record_for_machine,
     emit_sota_record_for_machine_with_abi, emit_sota_record_measured,
-    emit_sota_record_with_profile,
+    emit_sota_record_with_profile, emit_sota_x64_record,
 };
 pub use tier::Reference;
 pub use asm::AsmToken;
@@ -235,6 +235,11 @@ mod tests;
 
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod pass_x64_run_tests;
+
+/// The x86-64 Sota tier run on this host against LIR's evaluator (the refinement of the
+/// Reference tier's by the same oracle), with its planted-bug controls.
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod sota_x64_run_tests;
 
 #[cfg(test)]
 mod record_tests;

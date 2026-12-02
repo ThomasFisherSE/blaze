@@ -165,7 +165,7 @@ impl Outside<'_, '_> {
 pub fn compact(frame: Frame) -> Option<u32> {
     match frame {
         Frame::Arm64 { x_pairs, d_pairs } => Some(COMPACT_FRAME | u32::from(x_pairs) | (u32::from(d_pairs) << 8)),
-        Frame::X64 => None,
+        Frame::X64 { .. } => None,
     }
 }
 
@@ -232,7 +232,7 @@ fn finish(f: &mut AVec<'_, u8>, start: usize) -> Result<(), ExportError> {
 /// initial instructions): every placed record's code is the platform's (layout.rs checks).
 fn cie_frame(platform: Platform) -> Frame {
     match platform {
-        Platform::LinuxX86_64 => Frame::X64,
+        Platform::LinuxX86_64 => Frame::X64_PLAIN,
         Platform::MacosArm64 | Platform::LinuxArm64 | Platform::Wasm64 => Frame::PLAIN,
     }
 }

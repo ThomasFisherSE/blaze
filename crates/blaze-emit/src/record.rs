@@ -53,6 +53,9 @@ pub enum RecordEmitError {
     /// No tier emits this function for `arch` as asked: `why` names what was asked that the
     /// tier there does not make (on x86-64, a convention of AArch64's Sota tier alone).
     NoTier { arch: Arch, why: &'static str },
+    /// The tier asked for by name (`emit_sota_x64_record`: the x86-64 Sota tier alone) refused
+    /// the function for `arch`, as its `refusal` says.
+    Refused { arch: Arch, refusal: TierError },
 }
 
 impl fmt::Display for RecordEmitError {
@@ -64,7 +67,9 @@ impl fmt::Display for RecordEmitError {
             RecordEmitError::CAddend { of, addend } => write!(f, "data holds the address of {of}, a C name, plus {addend}: a C name is bound by `dlsym` alone, with no addend"),
             RecordEmitError::Legalize(why) => why.fmt(f),
             RecordEmitError::TrapOrdinal { ordinal, unreachables } => write!(f, "the build's trap source names `unreachable` {ordinal}, and the function has {unreachables}: the build's trap table and its function are out of step"),
-            RecordEmitError::NoTier { arch, why } => write!(f, "no tier emits this function for {}: {why}", arch.name()),        }
+            RecordEmitError::NoTier { arch, why } => write!(f, "no tier emits this function for {}: {why}", arch.name()),
+            RecordEmitError::Refused { arch, refusal } => write!(f, "for {}, {refusal}", arch.name()),
+        }
     }
 }
 
@@ -175,7 +180,7 @@ fn emit_x64<'a>(
     crate::pass_x64::run(func, isa, &mut code, &mut form, &mut rows, alloc).map_err(RecordEmitError::Emit)?;
     let mut record = CodeRecord::for_arch(Arch::X86_64, alloc);
     record.code.extend_from_slice(&code);
-    blaze_code::unwind::fill(&mut record, blaze_code::unwind::Frame::X64, &rows)
+    blaze_code::unwind::fill(&mut record, blaze_code::unwind::Frame::X64_PLAIN, &rows)
         .map_err(|_| RecordEmitError::Emit(EmitError::Record { why: "the unwind rows of an x86-64 frame" }))?;
     let insts = form_into(form, &mut record, names, traps)?;
     Ok((record, insts))
