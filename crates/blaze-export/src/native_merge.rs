@@ -313,7 +313,7 @@ fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
 pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, MergeError> {
     let base = match image.platform {
         NativePlatform::MacosArm64 => macho::LIB_SYSTEM,
-        NativePlatform::LinuxArm64 => elf::LIBC,
+        NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => elf::LIBC,
     };
     let mut paths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for (k, library) in image.libraries.iter().enumerate() {
@@ -533,8 +533,18 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
-    if image.platform != NativePlatform::LinuxArm64 {
-        return Err(MergeError::Platform);
+    match image.platform {
+        NativePlatform::LinuxArm64 => {}
+        // blaze-native's x86-64 image is libraries alone: its `PT_TLS` placement (variant I) and
+        // its direct calls below are AArch64's, so an x86-64 image holding anything laid out is
+        // refused here, never merged as AArch64's.
+        NativePlatform::LinuxX86_64 => {
+            let text = image.region(Region::Text).is_some_and(|r| r.len > 0);
+            if text || !image.fixups.is_empty() || !image.words.is_empty() || !image.tls.is_empty() || !image.imports.is_empty() || image.inits != 0 {
+                return Err(MergeError::Shape { what: "an x86-64 native image holding laid-out code or data (blaze-native's x86-64 image is libraries alone)", at: image.file_start });
+            }
+        }
+        NativePlatform::MacosArm64 => return Err(MergeError::Platform),
     }
     check_exports(exports)?;
     let region = |r: Region| image.region(r).ok_or(MergeError::NoRegion { region: r });
@@ -815,6 +825,7 @@ mod tests {
         imports.push(crate::layout::Import { symbol: Symbol::of_name("exit"), name: "exit", weak: false });
         Laid {
             page: PAGE,
+            arch: blaze_code::record::Arch::Arm64,
             text_at: START,
             text: Vec::new_in(a),
             const_at: 0x8000,

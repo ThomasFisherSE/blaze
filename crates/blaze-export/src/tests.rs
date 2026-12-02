@@ -226,7 +226,7 @@ fn the_profile_orders_and_is_in_the_identity() {
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(blaze_code::record::Arch::Arm64), 0, Alloc::global()).unwrap();
     assert_eq!(laid.placed[0].symbol, sym("second"));
     let mut out = Vec::new_in(Alloc::global());
     let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
@@ -1455,7 +1455,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
             Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
         ],
     ] {
-        let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+        let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
             panic!("lay_out must succeed");
         };
         assert_eq!(laid.imports.len(), 3);
@@ -1485,7 +1485,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         Data { target: Target { space: Space::Static, symbol: sym("S_WEAK") }, bytes: &zero_word, align: 8, words: &words_weak, outside: &outside_weak, place: DataPlace::ReadOnly },
     ];
     let members_c = [Member { symbol: sym("main"), record: view_c, tier: Some(Tier::Fast) }];
-    let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(), 0, alloc) else {
+    let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
         panic!("lay_out with data must succeed");
     };
     let find_weak = |name: &str| laid_data.imports.iter().find(|i| i.name == name).map(|i| i.weak);
@@ -1517,7 +1517,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
             crate::optimized::Member02 { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
             crate::optimized::Member02 { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
         ];
-        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
             panic!("lay_out_records must succeed");
         };
         let is_weak02 = |name: &str| laid02.imports.iter().find(|i| i.name == name).map(|i| i.weak);
@@ -1715,7 +1715,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         &[],
         sym("main"),
         None,
-        elf::plan(),
+        elf::plan(blaze_code::record::Arch::Arm64),
         0,
         alloc,
     )
@@ -1734,7 +1734,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         &[],
         sym("main"),
         None,
-        elf::plan(),
+        elf::plan(blaze_code::record::Arch::Arm64),
         0,
         alloc,
     )
@@ -1982,7 +1982,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::LinuxArm64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
-            Platform::Wasm64 => unreachable!(),
+            Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("the loop covers the arm64 platforms"),
         }
         for workers in [2usize, 4, 8] {
             let runner = ThreadExportRunner::new(workers);

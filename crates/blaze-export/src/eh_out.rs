@@ -52,9 +52,9 @@
 //! (`Laid::tables_room`); [`eh_sections`] refuses, in every build, tables that end past it
 //! (`ROOM_SLACK` says why the measure is an upper bound).
 
-use blaze_code::eh::{self, CFA_DEF_CFA, CFA_NOP, CODE_ALIGN, DATA_ALIGN};
+use blaze_code::eh::{self, CFA_NOP, DATA_ALIGN};
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Frame, Unwind, reg};
+use blaze_code::unwind::{self, Frame, Unwind};
 use blaze_own::{AVec, Alloc, Vec};
 
 use blaze_native::image::{Image, Region as NativeRegion};
@@ -228,10 +228,20 @@ fn finish(f: &mut AVec<'_, u8>, start: usize) -> Result<(), ExportError> {
     Ok(())
 }
 
+/// The frame whose architecture a platform's CIE describes (its code factor, return column and
+/// initial instructions): every placed record's code is the platform's (layout.rs checks).
+fn cie_frame(platform: Platform) -> Frame {
+    match platform {
+        Platform::LinuxX86_64 => Frame::X64,
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::Wasm64 => Frame::PLAIN,
+    }
+}
+
 /// Appends a CIE: id 0, version 1, the augmentation (`zPLR` with a personality, else `zR`),
-/// code factor 4, data factor -8, return address `x30`, the augmentation data, and the frame
-/// address `sp + 0` at a function's entry.
-fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
+/// the code factor (arm64 4, x86-64 1), data factor -8, the return address column (arm64
+/// `x30`, x86-64 16), the augmentation data, and the state at a function's entry (blaze-code
+/// eh.rs `cie_program`: arm64 `sp + 0`; x86-64 `rsp + 8`, the return address at `CFA - 8`).
+fn cie(f: &mut AVec<'_, u8>, frame: Frame, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
     let start = f.len();
     f.extend_from_slice(&[0; 8]);
     f.push(1);
@@ -239,9 +249,9 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         Some(_) => f.extend_from_slice(b"zPLR\0"),
         None => f.extend_from_slice(b"zR\0"),
     }
-    eh::uleb(f, CODE_ALIGN);
+    eh::uleb(f, u64::from(frame.granule()));
     eh::sleb(f, DATA_ALIGN);
-    eh::uleb(f, u64::from(reg::LR));
+    eh::uleb(f, u64::from(eh::return_column(frame)));
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
@@ -257,9 +267,7 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
             f.push(PCREL_SDATA4);
         }
     }
-    f.push(CFA_DEF_CFA);
-    eh::uleb(f, u64::from(reg::SP));
-    eh::uleb(f, 0);
+    eh::cie_program(frame, f);
     finish(f, start)
 }
 
@@ -302,10 +310,10 @@ fn measure_tables(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, cie_frame(platform), None, &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -316,7 +324,7 @@ fn measure_tables(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, cie_frame(platform), Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -396,7 +404,7 @@ fn measure_tables(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
 
@@ -446,9 +454,9 @@ fn tables<'a>(
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => {
             let offset = f.len();
-            cie(&mut f, None, &mut patches)?;
+            cie(&mut f, cie_frame(platform), None, &mut patches)?;
             Some(offset)
         }
     };
@@ -456,7 +464,7 @@ fn tables<'a>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = f.len();
-            cie(&mut f, Some(routine), &mut patches)?;
+            cie(&mut f, cie_frame(platform), Some(routine), &mut patches)?;
             Some(offset)
         }
     };
@@ -539,7 +547,9 @@ fn tables<'a>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, alloc, &mut unwind_info)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+            write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?
+        }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     }
     Ok(EhSections {
@@ -708,7 +718,7 @@ pub fn eh_room_with<'a>(functions: &[Member<'_>], personality: Option<Symbol>, p
     let personality_at = personality.map(|_| 0);
     let page = match platform {
         Platform::MacosArm64 | Platform::Wasm64 => NATIVE_PAGE,
-        Platform::LinuxArm64 => crate::elf::PAGE,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => crate::elf::PAGE,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let measured_end = measure_tables(&covered, personality_at, base, platform, standin.as_ref(), alloc)?;

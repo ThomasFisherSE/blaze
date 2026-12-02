@@ -174,17 +174,9 @@ pub fn unit_key<'a>(parts: &UnitKeyParts<'a>) -> Result<UnitKey, KeyError<'a>> {
     for flag in parts.flags {
         h.part(flag.as_bytes());
     }
-    h.update(&[platform_byte(parts.target)]);
+    h.update(&[parts.target.key_byte()]);
     h.update(&parts.toolchain);
     Ok(UnitKey(h.finish().0))
-}
-
-/// The target's byte in a key.
-fn platform_byte(platform: Platform) -> u8 {
-    match platform {
-        Platform::MacosArm64 => 0,
-        Platform::LinuxArm64 => 1,
-    }
 }
 
 /// An atom name's bytes in a key: a tag, then the name's own parts.

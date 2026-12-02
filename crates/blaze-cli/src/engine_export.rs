@@ -488,6 +488,8 @@ fn host_platform() -> Option<Platform> {
         Some(Platform::MacosArm64)
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some(Platform::LinuxArm64)
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(Platform::LinuxX86_64)
     } else {
         None
     }
@@ -858,9 +860,11 @@ enum RowOutcome<'a> {
 /// Maximum message length embedded in an unbuilt-function trap stub (fits in AArch64 `movz w2`).
 const MAX_STUB_MSG: usize = 512;
 
-/// Builds a canonical position-free `CodeRecord` for an unbuilt cold callee that writes `message`
-/// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`).
+/// Builds a canonical position-free `CodeRecord` of `arch`'s code (the export's, the code the
+/// rest of the file is) for an unbuilt cold callee that writes `message` to stderr (fd 2) and
+/// terminates with exit status 125 (`program::NOT_RUN`).
 fn make_unbuilt_stub_record<'a>(
+    arch: blaze_code::record::Arch,
     symbol: CodeSymbol,
     message: &str,
     frame: &Frame,
@@ -872,12 +876,22 @@ fn make_unbuilt_stub_record<'a>(
         msg_len -= 1;
     }
     let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::for_arch(arch, alloc);
     rec.relro.extend_from_slice(slice.as_bytes());
     if !slice.ends_with('\n') {
         rec.relro.push(b'\n');
     }
     let len_u32 = u32::try_from(rec.relro.len()).unwrap_or(0);
+    if arch == blaze_code::record::Arch::X86_64 {
+        unbuilt_stub_x64(&mut rec, len_u32);
+        let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), frame, heap.alloc()),
+        })?;
+        let mut out = Vec::new_in(alloc);
+        sealed.encode(&mut out);
+        return Ok(out);
+    }
     let mov_w2_len = 0x5280_0002u32 | ((len_u32 & 0xffff) << 5);
     let exit_imm = u32::from(program::NOT_RUN);
     let mov_w0_exit = 0x5280_0000u32 | ((exit_imm & 0xffff) << 5);
@@ -912,6 +926,37 @@ fn make_unbuilt_stub_record<'a>(
     let mut out = Vec::new_in(alloc);
     sealed.encode(&mut out);
     Ok(out)
+}
+
+/// The x86-64 form of the unbuilt callee's stub (System V; blaze-code x64.rs's sites), its
+/// message of `len` bytes the record's relro part:
+///
+/// ```text
+///  0: push rbp; mov rbp, rsp          ; the frame Frame::X64 describes, rsp 16-aligned
+///  4: mov edi, 2                      ; stderr
+///  9: lea rsi, [rip + relro]          ; RipRelro, field at 12
+/// 16: mov edx, len
+/// 21: call qword [rip + write]        ; RipCall, field at 23
+/// 27: mov edi, 125                    ; NOT_RUN
+/// 32: call qword [rip + _exit]        ; RipCall, field at 34
+/// 38: ud1 (trap 0)                    ; never reached: _exit does not return
+/// ```
+fn unbuilt_stub_x64(rec: &mut CodeRecord<'_>, len: u32) {
+    rec.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
+    rec.code.extend_from_slice(&[0xBF, 0x02, 0, 0, 0]);
+    rec.code.extend_from_slice(&[0x48, 0x8D, 0x35, 0, 0, 0, 0]);
+    rec.code.push(0xBA);
+    rec.code.extend_from_slice(&len.to_le_bytes());
+    rec.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    rec.code.push(0xBF);
+    rec.code.extend_from_slice(&u32::from(program::NOT_RUN).to_le_bytes());
+    rec.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    rec.code.extend_from_slice(&blaze_code::x64::trap(0));
+    let write_idx = rec.outside("write");
+    let exit_idx = rec.outside("_exit");
+    rec.sites.push(Site { at: 12, kind: SiteKind::RipRelro, target: NO_TARGET, addend: 0 });
+    rec.sites.push(Site { at: 23, kind: SiteKind::RipCall, target: write_idx, addend: 0 });
+    rec.sites.push(Site { at: 34, kind: SiteKind::RipCall, target: exit_idx, addend: 0 });
 }
 
 /// Maps `blaze_ladder::run::special::Roots` to `blaze_export::Entry`.
@@ -989,7 +1034,7 @@ fn materialize_positionless<'a>(
         return Ok(view);
     }
     let alloc = bump.alloc();
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::for_arch(view.arch(), alloc);
     rec.code.extend_from_slice(view.code());
     rec.relro.extend_from_slice(view.relro());
     rec.frame = view.frame();
@@ -2852,7 +2897,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                     },
                     Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                         let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {why}");
-                        let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
+                        let stub_bytes = make_unbuilt_stub_record(builder.isa.arch, symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
                         *stubs += 1;
                         outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
                     }
@@ -2976,7 +3021,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                 Err(ExportWorkerErr::ScopeOne(why_str)) if row >= root_count && kind == RowKind::Instance => {
                     let _ = walk.abandon::<RunError>(pend);
                     let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {}", why_str.as_str());
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
+                    let stub_bytes = make_unbuilt_stub_record(builder.isa.arch, symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
                     *stubs += 1;
                     par_outcomes[rel] = Some(RowOutcome::UnbuiltStub(stub_bytes));
                 }
@@ -3085,7 +3130,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                     }
                     Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                         let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {why}");
-                        let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
+                        let stub_bytes = make_unbuilt_stub_record(builder.isa.arch, symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
                         *stubs += 1;
                         par_outcomes[rel] = Some(RowOutcome::UnbuiltStub(stub_bytes));
                     }
@@ -3747,7 +3792,7 @@ fn export_program<'f>(
                 },
                 Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                     let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {why}");
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
+                    let stub_bytes = make_unbuilt_stub_record(builder.isa.arch, symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
                     stubs += 1;
                     outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
                 }
@@ -4051,7 +4096,7 @@ fn export_program<'f>(
             },
             Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                 let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {why}");
-                let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
+                let stub_bytes = make_unbuilt_stub_record(builder.isa.arch, symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
                 stubs += 1;
                 outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
             }
@@ -4999,6 +5044,61 @@ mod tests {
         assert_eq!(materialized.positions(), 0);
         assert_eq!(&materialized.relro()[0..4], &42u32.to_le_bytes());
         assert_eq!(&materialized.relro()[4..8], &7u32.to_le_bytes());
+    }
+
+    /// A record materialized without its positions keeps its architecture: an x86-64 record with
+    /// an x86-64 site is still x86-64's after the copy (a copy into an AArch64 record refuses its
+    /// own sites at the seal: "an x86_64 RipLoad site in a record of aarch64 code").
+    #[test]
+    fn materialize_positionless_keeps_the_records_architecture() {
+        use blaze_code::record::Arch;
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let heap = blaze_own::testing::heap();
+
+        let mut rec = CodeRecord::for_arch(Arch::X86_64, alloc);
+        rec.code.extend_from_slice(&[0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3]); // mov rax, [rip + word]; ret
+        rec.code.extend_from_slice(&[0u8; 8]); // a position slot
+        let callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol::of_name("callee") });
+        rec.sites.push(Site { at: 3, kind: SiteKind::RipLoad, target: callee, addend: 0 });
+        rec.positions.push(PositionRow { part: PositionPart::Code, at: 8, field: PositionField::Line, item: 0x1234, site: 10 });
+        let sealed = rec.seal().expect("seal");
+        let mut encoded = Vec::new_in(alloc);
+        sealed.encode(&mut encoded);
+        let raw_view = CodeView::read(encoded.as_slice()).expect("read");
+
+        let materialized = materialize_positionless(CodeSymbol::of_name("x86"), raw_view, |_, _| Ok((42, 7)), &frame, bump, heap).expect("materialize");
+        assert_eq!(materialized.arch(), Arch::X86_64);
+        assert_eq!(materialized.positions(), 0);
+        assert_eq!(&materialized.code()[8..12], &42u32.to_le_bytes());
+    }
+
+    /// The unbuilt callee's stub is the export's architecture's code: on x86-64 an x86-64
+    /// record whose sites are a `lea` of its message and two calls, holding no address
+    /// (blaze-emit `no_address_word`); on AArch64 the A64 form, as before.
+    #[test]
+    fn an_unbuilt_stub_is_the_exports_architectures_code() {
+        use blaze_code::record::Arch;
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let heap = blaze_own::testing::heap();
+        for (arch, kinds) in [
+            (Arch::X86_64, [SiteKind::RipRelro, SiteKind::RipCall, SiteKind::RipCall]),
+            (Arch::Arm64, [SiteKind::Relro, SiteKind::Call, SiteKind::Call]),
+        ] {
+            let bytes = make_unbuilt_stub_record(arch, CodeSymbol::of_name("cold"), "unbuilt", &frame, alloc, heap).expect("the stub seals");
+            let view = CodeView::read(bytes.as_slice()).expect("the stub reads");
+            assert_eq!(view.arch(), arch);
+            let got: std::vec::Vec<SiteKind> = (0..view.sites()).map(|i| view.site(i).kind).collect();
+            assert_eq!(got, kinds, "{arch:?}");
+            let insts = u32::try_from(view.code().len()).expect("small");
+            assert_eq!(blaze_emit::no_address_word(&view, insts), Ok(3), "{arch:?}");
+            assert_eq!(view.relro(), b"unbuilt\n");
+        }
     }
 
     #[test]

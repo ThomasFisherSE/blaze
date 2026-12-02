@@ -125,7 +125,7 @@ pub fn plan() -> Plan {
 /// the layout from the native image's libraries alone (`native_merge::libraries`), so the code's
 /// place depends on them, never on which optional segments the program has.
 pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
-    Plan { page: PAGE, text_at: up(command_room(native_libraries), 16), const_head: 0 }
+    Plan { page: PAGE, text_at: up(command_room(native_libraries), 16), const_head: 0, arch: blaze_code::record::Arch::Arm64 }
 }
 
 /// The executable's header and load commands at their largest, in bytes: the list

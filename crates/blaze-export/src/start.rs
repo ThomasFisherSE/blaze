@@ -9,13 +9,16 @@
 //!   `__libc_start_main(main, argc, argv, init, fini, rtld_fini, stack_end)` the C-style main:
 //!   `main` itself for `CMain`, else the same wrapper as macOS's. Its order of arguments is
 //!   glibc's sysdeps/aarch64/start.S's (to verify by the Linux run test).
+//! - Linux on x86-64: the same, with `rsp` at `argc` and the finalizer in `rdx` (System V
+//!   AMD64 psABI 3.4.1), the start glibc's sysdeps/x86_64/start.S's instruction for
+//!   instruction ([`x64::START`]).
 //!
 //! The wrapper for `RustMain` calls `main` and returns 0; for `LangStart` it calls
 //! `lang_start(main, argc, argv, sigpipe)` and returns its value. `sigpipe` is 0, the library's
 //! `sigpipe::DEFAULT` (to verify against the pinned library's library/std/src/rt.rs and
 //! sys/pal/unix: the value the compiler passes when no `#[unix_sigpipe]` is written).
 
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{Arch, CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
 
@@ -96,24 +99,90 @@ fn func(symbol: Symbol) -> Target {
     Target { space: Space::Func, symbol }
 }
 
-/// Code of `insts` with sites `(at, kind, target)`, sealed and encoded.
+/// AArch64 code of `insts` with sites `(at, kind, target)` and a call of the C name `outside`,
+/// sealed and encoded.
 fn made<'a>(insts: &[u32], sites: &[(u32, SiteKind, Target)], outside: Option<(u32, &str)>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut code: AVec<'_, u8> = Vec::with_capacity_in(4 * insts.len(), alloc);
     for &inst in insts {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+        code.extend_from_slice(&inst.to_le_bytes());
     }
+    made_of(Arch::Arm64, &code, sites, outside.map(|(at, name)| (at, SiteKind::Call, name)), alloc)
+}
+
+/// `arch`'s code `code` with sites `(at, kind, target)` and one of the C name `outside`,
+/// sealed and encoded.
+fn made_of<'a>(
+    arch: Arch,
+    code: &[u8],
+    sites: &[(u32, SiteKind, Target)],
+    outside: Option<(u32, SiteKind, &str)>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, ExportError> {
+    let mut r = CodeRecord::for_arch(arch, alloc);
+    r.code.extend_from_slice(code);
     for &(at, kind, target) in sites {
         let index = r.target(target);
         r.sites.push(Site { at, kind, target: index, addend: 0 });
     }
-    if let Some((at, name)) = outside {
+    if let Some((at, kind, name)) = outside {
         let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        r.sites.push(Site { at, kind, target: index, addend: 0 });
     }
     let sealed = r.seal().map_err(ExportError::StartRecord)?;
     let mut out = Vec::new_in(alloc);
     sealed.encode(&mut out);
     Ok(out)
+}
+
+/// The x86-64 start records' instructions (System V AMD64 psABI 3.4.1, "Initial Stack and
+/// Register State"; glibc sysdeps/x86_64/start.S), each with the offsets of its sites' `disp32`
+/// fields. `push rbp; mov rbp, rsp` heads every record that calls, so `rsp` is 16-aligned at
+/// its calls; none describes a frame (as the AArch64 records do not).
+mod x64 {
+    /// `push rbp; mov rbp, rsp`.
+    pub(super) const ENTER: [u8; 4] = [0x55, 0x48, 0x89, 0xE5];
+    /// `pop rbp; ret`.
+    pub(super) const LEAVE: [u8; 2] = [0x5D, 0xC3];
+    /// `call qword [rip + disp32]` with its field zero: a `RipCall` site's instruction.
+    pub(super) const CALL: [u8; 6] = [0xFF, 0x15, 0, 0, 0, 0];
+    /// `mov rdi, [rip + disp32]`, `mov rsi, [rip + disp32]`: `RipLoad` sites' instructions.
+    pub(super) const LOAD_RDI: [u8; 7] = [0x48, 0x8B, 0x3D, 0, 0, 0, 0];
+    pub(super) const LOAD_RSI: [u8; 7] = [0x48, 0x8B, 0x35, 0, 0, 0, 0];
+    /// `mov rdx, rsi; movsxd rsi, edi`: `argv` to the third argument, C's `int argc` extended to
+    /// `isize` in the second.
+    pub(super) const ARGV_ARGC: [u8; 6] = [0x48, 0x89, 0xF2, 0x48, 0x63, 0xF7];
+    /// `xor ecx, ecx`: `sigpipe` 0; `xor eax, eax`: `main`'s 0.
+    pub(super) const ZERO_ECX: [u8; 2] = [0x31, 0xC9];
+    pub(super) const ZERO_EAX: [u8; 2] = [0x31, 0xC0];
+    /// `test eax, eax; je +7` (over a 7-byte trap).
+    pub(super) const UNLESS_ZERO: [u8; 4] = [0x85, 0xC0, 0x74, 0x07];
+    /// The process start, before `main`'s load: `xor ebp, ebp` (the outermost frame); `mov r9,
+    /// rdx` (the loader's finalizer: `rtld_fini`); `pop rsi` (`argc`); `mov rdx, rsp` (`argv`);
+    /// `and rsp, -16; push rax; push rsp` (`stack_end`, the seventh argument, with `rsp`
+    /// 16-aligned at the call); `xor r8d, r8d` (`fini`); `xor ecx, ecx` (`init`).
+    pub(super) const START: [u8; 20] =
+        [0x31, 0xED, 0x49, 0x89, 0xD1, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x50, 0x54, 0x45, 0x31, 0xC0, 0x31, 0xC9];
+}
+
+/// x86-64 code assembled from pieces, each site's field offset taken where its piece goes.
+struct X64Code<'a> {
+    code: AVec<'a, u8>,
+}
+
+impl<'a> X64Code<'a> {
+    fn new_in(alloc: Alloc<'a>) -> X64Code<'a> {
+        X64Code { code: Vec::with_capacity_in(64, alloc) }
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    /// Puts a site's instruction (its field last, four bytes): the field's offset.
+    fn site(&mut self, bytes: &[u8]) -> u32 {
+        self.put(bytes);
+        (self.code.len() - 4) as u32
+    }
 }
 
 fn static_target(symbol: Symbol) -> Target {
@@ -170,8 +239,62 @@ fn tls_init_record<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) ->
             let sites = [(8, SiteKind::Load, desc), (16, SiteKind::Load, ender)];
             made(&code, &sites, Some((24, "pthread_key_create")), alloc)
         }
+        Platform::LinuxX86_64 => {
+            // pthread_key_create(&DESC.key, ender); a nonzero answer traps.
+            let mut c = X64Code::new_in(alloc);
+            c.put(&x64::ENTER);
+            let desc_at = c.site(&x64::LOAD_RDI);
+            let ender_at = c.site(&x64::LOAD_RSI);
+            let create_at = c.site(&x64::CALL);
+            c.put(&x64::UNLESS_ZERO);
+            c.put(&blaze_code::x64::trap(blaze_code::trap::KEY_CREATE_FAILED));
+            c.put(&x64::LEAVE);
+            let sites = [(desc_at, SiteKind::RipLoad, desc), (ender_at, SiteKind::RipLoad, ender)];
+            made_of(Arch::X86_64, &c.code, &sites, Some((create_at, SiteKind::RipCall, "pthread_key_create")), alloc)
+        }
         Platform::Wasm64 => Err(ExportError::Wasm64RequiresWasmProgram),
     }
+}
+
+/// [`wrapper`] in x86-64's instructions: the same forms, System V's registers (`argc` in `edi`,
+/// `argv` in `rsi`; `lang_start(main, argc, argv, sigpipe)` in `rdi`, `rsi`, `rdx`, `ecx`). The
+/// `init` call keeps the C arguments on the stack across it, an even count of pushes.
+fn x64_wrapper<'a>(entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+    let mut c = X64Code::new_in(alloc);
+    let mut sites: AVec<'_, (u32, SiteKind, Target)> = Vec::with_capacity_in(3, alloc);
+    c.put(&x64::ENTER);
+    match (entry, init) {
+        (Entry::CMain { .. }, None) => return Ok(None),
+        (Entry::Hosted { start }, _) => return Err(ExportError::Hosted { start }),
+        (Entry::CMain { main }, Some(init)) => {
+            // push rdi; push rsi; push rdx; push rcx; the call; and back.
+            c.put(&[0x57, 0x56, 0x52, 0x51]);
+            sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(init)));
+            c.put(&[0x59, 0x5A, 0x5E, 0x5F]);
+            sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(main)));
+        }
+        (Entry::RustMain { main }, init) => {
+            if let Some(init) = init {
+                sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(init)));
+            }
+            sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(main)));
+            c.put(&x64::ZERO_EAX);
+        }
+        (Entry::LangStart { lang_start, main }, init) => {
+            if let Some(init) = init {
+                // push rdi; push rsi; the call; pop rsi; pop rdi.
+                c.put(&[0x57, 0x56]);
+                sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(init)));
+                c.put(&[0x5E, 0x5F]);
+            }
+            c.put(&x64::ARGV_ARGC);
+            sites.push((c.site(&x64::LOAD_RDI), SiteKind::RipLoad, func(main)));
+            c.put(&x64::ZERO_ECX);
+            sites.push((c.site(&x64::CALL), SiteKind::RipCall, func(lang_start)));
+        }
+    }
+    c.put(&x64::LEAVE);
+    made_of(Arch::X86_64, &c.code, &sites, None, alloc).map(Some)
 }
 
 /// The wrapper with dyld's (and `__libc_start_main`'s) C main signature, for the forms that need
@@ -271,12 +394,16 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         records.push((init_sym, tls_init_record(tls, platform, alloc)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
-            Platform::LinuxArm64 => wrapper_init = Some(init_sym),
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => wrapper_init = Some(init_sym),
             Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
-    let c_main = match wrapper(entry, wrapper_init, alloc)? {
+    let wrapped = match platform {
+        Platform::LinuxX86_64 => x64_wrapper(entry, wrapper_init, alloc)?,
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::Wasm64 => wrapper(entry, wrapper_init, alloc)?,
+    };
+    let c_main = match wrapped {
         Some(bytes) => {
             records.push((wrapper_symbol, bytes));
             wrapper_symbol
@@ -291,6 +418,20 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
                 LDR_X16, BLR_X16, BRK_0,
             ];
             let bytes = made(&code, &[(24, SiteKind::Load, func(c_main))], Some((40, "__libc_start_main")), alloc)?;
+            let symbol = start_symbol("_start");
+            records.push((symbol, bytes));
+            symbol
+        }
+        Platform::LinuxX86_64 => {
+            // __libc_start_main(main, argc, argv, init, fini, rtld_fini, stack_end), which
+            // never returns: a trap after it.
+            let mut c = X64Code::new_in(alloc);
+            c.put(&x64::START);
+            let main_at = c.site(&x64::LOAD_RDI);
+            let call_at = c.site(&x64::CALL);
+            c.put(&blaze_code::x64::trap(0));
+            let sites = [(main_at, SiteKind::RipLoad, func(c_main))];
+            let bytes = made_of(Arch::X86_64, &c.code, &sites, Some((call_at, SiteKind::RipCall, "__libc_start_main")), alloc)?;
             let symbol = start_symbol("_start");
             records.push((symbol, bytes));
             symbol

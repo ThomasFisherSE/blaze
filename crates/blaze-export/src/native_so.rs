@@ -1,7 +1,10 @@
-//! The program's native library record as an ELF shared object (`ET_DYN`) for arm64 Linux
-//! (NATIVE.md 3.1, 3.4, 3.5, 3.6, 3.10; piece W5): headers, the dynamic section and its tables
-//! placed around a [`blaze_native::image::Image`] that `blaze_native::layout::lay` already laid
-//! out at image-relative addresses with [`Layout::LINUX_ARM64`]. Nothing here moves a byte of the
+//! The program's native library record as an ELF shared object (`ET_DYN`) for Linux (NATIVE.md
+//! 3.1, 3.4, 3.5, 3.6, 3.10; piece W5): headers, the dynamic section and its tables placed
+//! around a [`blaze_native::image::Image`] that `blaze_native::layout::lay` already laid out at
+//! image-relative addresses with Linux's [`Layout`] (both architectures' is the same page and
+//! header room). The image's platform picks the machine (blaze-export elf.rs `ElfMachine`:
+//! `e_machine` and the relocation kinds); an x86-64 image holds libraries alone (blaze-native's
+//! `Platform::LinuxX86_64`). Nothing here moves a byte of the
 //! image: every region keeps its address, and file offset equals address up to the end of
 //! initialized data (`Image::file_start + Image::bytes.len()`).
 //!
@@ -9,7 +12,7 @@
 //!
 //! ```text
 //! pub enum SoError<'a> {
-//!     NotLinux,                                           // image.platform is not LinuxArm64
+//!     NotLinux,                                           // image.platform is not Linux's
 //!     Library { name: &'a str },                          // a library resolved for another platform
 //!     Alloc,                                              // the output could not be reserved
 //!     Soname { len: usize },                              // empty, or holds a NUL byte
@@ -22,8 +25,8 @@
 //! ```
 //!
 //! Structures: the System V gABI (`Elf64_Ehdr`, `Elf64_Phdr`, `Elf64_Shdr`, `Elf64_Sym`,
-//! `Elf64_Rela`, `Elf64_Dyn`), its AArch64 supplement (`R_AARCH64_ABS64` 257, `GLOB_DAT` 1025,
-//! `RELATIVE` 1027, `TLS_TPREL64` 1030, `TLSDESC` 1031) and glibc's `<elf.h>` (`PT_TLS` 7,
+//! `Elf64_Rela`, `Elf64_Dyn`), each machine's supplement (elf.rs `AARCH64`, `X86_64`) and
+//! glibc's `<elf.h>` (`PT_TLS` 7,
 //! `PT_GNU_*`, `DT_GNU_HASH`, `DT_FLAGS_1`, `DF_STATIC_TLS`, `SHT_GNU_HASH`). The file, in order:
 //!
 //! | load | holds | protection |
@@ -77,13 +80,13 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 use crate::bytes;
 use crate::elf::{
     self, DF_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
-    PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_RELATIVE,
+    ElfMachine, PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD,
 };
 
 /// Why the image could not be written as a shared object; each names the thing and the rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SoError<'a> {
-    /// The image is not for arm64 Linux (NATIVE.md 3.1: ELF on Linux; macOS is W4's).
+    /// The image is not for Linux (NATIVE.md 3.1: ELF on Linux; macOS is W4's).
     NotLinux,
     /// A library of the image resolved for another platform than Linux: its install name is no
     /// `DT_NEEDED` soname (NATIVE.md 3.5).
@@ -108,7 +111,6 @@ const RELA: u64 = 24;
 const DYN: u64 = 16;
 
 const ET_DYN: u16 = 3;
-const EM_AARCH64: u16 = 183;
 const EV_CURRENT: u32 = 1;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
@@ -121,9 +123,6 @@ const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
 /// naming the library (NATIVE.md 3.6).
 const DF_STATIC_TLS: u64 = 0x10;
 const DF_1_NOW: u64 = 0x1;
-
-const R_AARCH64_TLS_TPREL64: u64 = 1030;
-const R_AARCH64_TLSDESC: u64 = 1031;
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
@@ -243,19 +242,22 @@ fn shdr(out: &mut AVec<'_, u8>, s: &Shdr) {
     bytes::u64(out, s.entsize);
 }
 
-/// Writes `image` as an ELF shared object for arm64 Linux whose `DT_SONAME` is `soname` (the
-/// record's hex id), into `out` (its contents replaced). The libraries are `image.libraries`,
-/// after `libc.so.6`.
+/// Writes `image` as an ELF shared object for Linux (its platform's machine: `e_machine` and
+/// the relocation kinds) whose `DT_SONAME` is `soname` (the record's hex id), into `out` (its
+/// contents replaced). The libraries are `image.libraries`, after `libc.so.6`.
 pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, alloc: Alloc<'b>) -> Result<(), SoError<'a>> {
-    if image.platform != Platform::LinuxArm64 {
-        return Err(SoError::NotLinux);
-    }
+    let machine: ElfMachine = match image.platform {
+        Platform::LinuxArm64 => elf::AARCH64,
+        Platform::LinuxX86_64 => elf::X86_64,
+        Platform::MacosArm64 => return Err(SoError::NotLinux),
+    };
     if soname.is_empty() || soname.bytes().any(|b| b == 0) {
         return Err(SoError::Soname { len: soname.len() });
     }
-    let page = Layout::LINUX_ARM64.page;
-    if image.file_start != Layout::LINUX_ARM64.header_reserve {
-        return Err(shape("the image's header room is not Linux's 0x10000 (Layout::LINUX_ARM64)", image.file_start));
+    let layout = Layout::of(image.platform);
+    let page = layout.page;
+    if image.file_start != layout.header_reserve {
+        return Err(shape("the image's header room is not Linux's 0x10000 (blaze-native `Layout::of`)", image.file_start));
     }
     let region = |r: Region| image.region(r).ok_or(SoError::Shape { what: "a region the image does not list", at: 0 });
     let text = region(Region::Text)?;
@@ -315,13 +317,13 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 // RELATIVE's addend is the whole pointer, its tag included.
                 let target = address.tagged(high8);
                 let addend = i64::try_from(target).map_err(|_| SoError::TooLarge { what: "a rebase target in a 64-bit signed addend", len: target })?;
-                relative.push(Rela { at: f.at, info: R_AARCH64_RELATIVE, addend });
+                relative.push(Rela { at: f.at, info: machine.relative, addend });
             }
             FixTo::Import { index, addend } => {
                 if index as usize >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
-                let kind = if addend == 0 && f.at < got_end { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+                let kind = if addend == 0 && f.at < got_end { machine.glob_dat } else { machine.abs64 };
                 other.push(Rela { at: f.at, info: ((u64::from(index) + 1) << 32) | kind, addend });
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic relocation.
@@ -331,10 +333,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     let mut static_tls = false;
     for t in image.tls.iter() {
         let (at, offset, kind, len) = match *t {
-            TlsReloc::Desc { got_at, offset } => (got_at, offset, R_AARCH64_TLSDESC, 16),
+            TlsReloc::Desc { got_at, offset } => (got_at, offset, machine.tls_desc, 16),
             TlsReloc::TpRel { got_at, offset } => {
                 static_tls = true;
-                (got_at, offset, R_AARCH64_TLS_TPREL64, 8)
+                (got_at, offset, machine.tp_off64, 8)
             }
         };
         if !at.is_multiple_of(8) || at < got.at || at + len > got_end {
@@ -358,7 +360,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     libc.push_str(elf::LIBC);
     needed.push(libc);
     for library in image.libraries.iter() {
-        if library.platform() != Platform::LinuxArm64 {
+        if library.platform() != image.platform {
             return Err(SoError::Library { name: library.library().name });
         }
         let soname = library.install();
@@ -568,7 +570,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     out.try_reserve(total as usize).map_err(|_| SoError::Alloc)?;
     out.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     bytes::u16(out, ET_DYN);
-    bytes::u16(out, EM_AARCH64);
+    bytes::u16(out, machine.em);
     bytes::u32(out, EV_CURRENT);
     bytes::u64(out, 0); // e_entry: none, a library
     bytes::u64(out, EHDR); // e_phoff
@@ -587,7 +589,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     // cells stay 0 until it writes them.
     for r in relative.iter().chain(other.iter()) {
         bytes::set64(out, r.at as usize, 0);
-        if r.info == R_AARCH64_TLSDESC {
+        if r.info == machine.tls_desc {
             bytes::set64(out, r.at as usize + 8, 0);
         }
     }
