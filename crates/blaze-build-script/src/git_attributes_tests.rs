@@ -150,6 +150,10 @@ impl GitFiles for Served<'_> {
     fn within<'p>(&self, _path: &'p str) -> Option<&'p str> {
         None
     }
+
+    fn mount(&self) -> &str {
+        "/workspace"
+    }
 }
 
 fn porcelain(nodes: [Node; 3], alloc: Alloc<'_>) -> Result<std::string::String, Refused> {

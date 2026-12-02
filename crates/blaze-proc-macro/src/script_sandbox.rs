@@ -805,12 +805,20 @@ pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, Unkno
             None => Some(scope_answer(status_scope(tree, folder, scratch.handle()))),
         });
     }
+    let (linked, kind) = match kind.strip_prefix(LINKED_KIND) {
+        Some(kind) => (true, kind),
+        None => (false, kind),
+    };
     let op = match kind {
         "file" => TreeRead::File,
         "dir" => TreeRead::Listing,
         "stat" => TreeRead::Stat,
         _ => return Err(unknown()),
     };
+    if linked {
+        let node = linked_node(tree, rel).map_err(|why| UnknownSubject(why.to_string()))?;
+        return Ok(op.observed(node.as_ref()));
+    }
     op.answer(tree, rel)
 }
 
@@ -827,6 +835,51 @@ enum Place {
     Dep { mount: usize, rel: String },
     /// An ancestor of a dependency's mount (and maybe of `OUT_DIR`): its entries, sorted.
     Ancestor(Vec<(Vec<u8>, Filetype)>),
+    /// Under [`git::LINKED_COMMON`]: the checkout's linked worktree's common git folder outside
+    /// the tree, as the `git` answers name it ([`linked_node`]): the path from it.
+    Linked(String),
+}
+
+/// The read subjects' kind prefix for a file under [`git::LINKED_COMMON`]: `git-common-file:`,
+/// `git-common-dir:`, `git-common-stat:` (as `file:`, `dir:`, `stat:` are for the tree).
+const LINKED_KIND: &str = "git-common-";
+
+/// What is at `rest` under the linked worktree's common git folder the tree's `.git` file names
+/// ([`git::linked_common`]), read through the one reader the `git` answers use ([`GitView`],
+/// whose grant proves the folder is this checkout's): read-only, served to the script under
+/// [`git::LINKED_COMMON`]. `None` when there is no such folder or nothing at `rest`.
+fn linked_node(tree: &Tree, rest: &str) -> Result<Option<Node<'static>>, git::Refused> {
+    let alloc = Alloc::global();
+    let mut view = GitView::for_fact(tree, alloc);
+    let Some(common) = git::linked_common(&mut view, alloc)? else { return Ok(None) };
+    let path = if rest.is_empty() { common.as_str().to_owned() } else { format!("{}/{rest}", common.as_str()) };
+    let node = match view.stat(&path).map(|stat| stat.kind) {
+        None => None,
+        Some(git::FileKind::File) => {
+            let mut bytes = blaze_own::Vec::new_in(alloc);
+            view.read(&path, &mut bytes).then(|| Node::File(Cow::Owned(bytes.to_vec())))
+        }
+        Some(git::FileKind::Dir) => {
+            let mut names = blaze_own::Vec::new_in(alloc);
+            view.list(&path, alloc, &mut names);
+            let mut entries = Vec::with_capacity(names.len());
+            for name in names.iter() {
+                let kind = match view.stat(&format!("{path}/{}", name.as_str())).map(|stat| stat.kind) {
+                    Some(git::FileKind::Dir) => Filetype::Directory,
+                    Some(git::FileKind::File) => Filetype::RegularFile,
+                    _ => Filetype::Unknown,
+                };
+                entries.push((name.as_bytes().to_vec(), kind));
+            }
+            Some(Node::Folder(entries))
+        }
+        // A link or a special file in a git folder is not served (as `GitView` serves none).
+        Some(_) => return Err(git::Refused::CannotAnswerYet),
+    };
+    match view.fault {
+        Some(why) => Err(why),
+        None => Ok(node),
+    }
 }
 
 /// `a/./b/../c` from `/`, as parts; `None` when it climbs above `/`.
@@ -965,6 +1018,22 @@ impl ScriptSandbox {
         self.record(rel, answer);
     }
 
+    /// What is at `rel` under [`git::LINKED_COMMON`], read and recorded as `op` reads it (its
+    /// subject `git-common-<kind>:<rel>`, answered again by [`answer_now`]).
+    fn linked_read(&mut self, rel: String, op: NodeRead) -> Result<Option<Node<'static>>, Stop> {
+        let found = match linked_node(&self.script.tree, &rel) {
+            Ok(found) => found,
+            Err(why) => return Err(self.refuse(Refusal::Path(format!("{}/{rel}: {why}", git::LINKED_COMMON)))),
+        };
+        let (prefix, answer) = op.observation(found.as_ref());
+        self.record(format!("{LINKED_KIND}{prefix}{rel}"), answer);
+        Ok(found)
+    }
+
+    fn linked_write(&mut self, rel: &str) -> Stop {
+        self.refuse(Refusal::Path(format!("wrote {}/{rel}, the checkout's git folder, outside OUT_DIR, the only folder a build script may write", git::LINKED_COMMON)))
+    }
+
     pub(crate) fn refuse(&mut self, refusal: Refusal) -> Stop {
         let why = match &refusal {
             Refusal::Path(why) | Refusal::OutDir(why) | Refusal::Output(why) => why.clone(),
@@ -997,6 +1066,9 @@ impl ScriptSandbox {
         }
         if parts.len() < out.len() && out[..parts.len()] == parts[..] {
             return Ok(Place::Above(out[parts.len()].as_bytes().to_vec()));
+        }
+        if parts.first().is_some_and(|first| git::LINKED_COMMON.strip_prefix('/') == Some(*first)) {
+            return Ok(Place::Linked(parts[1..].join("/")));
         }
         Err(self.refuse(Refusal::Path(format!("named /{}, outside {mount} and OUT_DIR ({out_dir})", parts.join("/")))))
     }
@@ -1080,6 +1152,7 @@ impl ScriptSandbox {
             Place::Above(_) | Place::Ancestor(_) => Ok(Err(Errno::EXIST)),
             Place::Work(rel) => Err(self.work_write(&rel)),
             Place::Dep { mount, rel } => Err(self.dep_write(mount, &rel)),
+            Place::Linked(rel) => Err(self.linked_write(&rel)),
         }
     }
 
@@ -1204,6 +1277,10 @@ impl ScriptSandbox {
                 }
             }
             Place::Dep { mount, rel } => self.dep_file(mount, rel)?,
+            Place::Linked(rel) => match self.linked_read(rel, NodeRead::Bytes)? {
+                Some(Node::File(bytes)) => Some(bytes.into_owned()),
+                _ => None,
+            },
             Place::Above(_) | Place::Ancestor(_) => None,
         })
     }
@@ -1325,10 +1402,7 @@ impl ScriptSandbox {
                 };
                 let words: Vec<&str> = owned_words.iter().map(String::as_str).collect();
                 let command = words.join(" ");
-                let folder = match &spawned.cwd {
-                    None => Some(self.script.root.seen().folder().to_owned()),
-                    Some(cwd) => self.script.root.seen().in_tree(cwd).map(str::to_owned),
-                };
+                let folder = git_folder(self.script.root.seen(), spawned.cwd.as_deref());
                 let script = Arc::clone(&self.script);
                 let scratch = blaze_own::Erased::new(words.allocator());
                 let alloc = scratch.handle();
@@ -1395,6 +1469,18 @@ impl ScriptSandbox {
     }
 }
 
+/// The folder a `git` spawn asks in, from the served tree's root: the package's folder when the
+/// spawn names none, else its `current_dir` (a relative one from the package's folder) with `.`
+/// and `..` taken out as the script's own opens take them ([`parts`]), so a member asking from
+/// `CARGO_MANIFEST_DIR/../..` asks at the workspace's root. `None` outside the served tree,
+/// where no `.git` is looked for ([`git::Refused::NoRepository`]).
+pub(crate) fn git_folder(seen: SeenRoot<'_>, cwd: Option<&str>) -> Option<String> {
+    let Some(cwd) = cwd else { return Some(seen.folder().to_owned()) };
+    let full = if cwd.starts_with('/') { cwd.to_owned() } else { format!("{seen}/{cwd}") };
+    let parts = parts(&full)?;
+    seen.in_tree(&format!("/{}", parts.join("/"))).map(str::to_owned)
+}
+
 /// `git`'s arguments when the spawn is `git ...` or a shell's `-c "git ..."` (how smolgen and
 /// vergen call it) with one plain git command; `None` for anything else.
 pub(crate) fn git_words(name: &str, args: &[&str]) -> Option<Vec<String>> {
@@ -1419,7 +1505,7 @@ fn git_fact<'a>(tree: &Tree, folder: &str, words: &[&str], alloc: Alloc<'a>) -> 
 
 /// `question` asked in `folder` on the tree granted to the script, through the one reader a
 /// run's spawn reads it by ([`GitView`]), with what it listed and read of the ignore files.
-pub fn git_question<'a>(tree: &Tree, folder: &str, question: git::Question, alloc: Alloc<'a>) -> Result<(git::Answer<'a>, GitCounts), git::Refused> {
+pub fn git_question<'a>(tree: &Tree, folder: &str, question: git::Question<'_>, alloc: Alloc<'a>) -> Result<(git::Answer<'a>, GitCounts), git::Refused> {
     let mut view = GitView::for_fact(tree, alloc);
     let answer = git::answer(question, folder, tree.vcs(), &mut view, alloc);
     match view.fault {
@@ -1518,6 +1604,9 @@ pub(crate) struct GitView<'s> {
     reads: Option<&'s mut Vec<Read>>,
     /// Folders (relative to the root) proven real by `lstat`; sorted by bytes.
     real_folders: blaze_own::AVec<'s, blaze_own::AString<'s>>,
+    /// A linked worktree's git folders outside the tree, absolute, that [`GitFiles::grant`]
+    /// granted: read by their absolute paths, never shown to the script (git.rs `guest`).
+    granted: blaze_own::AVec<'s, blaze_own::AString<'s>>,
     fault: Option<git::Refused>,
     counts: GitCounts,
 }
@@ -1545,7 +1634,41 @@ impl<'s> GitView<'s> {
     }
 
     fn for_fact(tree: &'s Tree, alloc: Alloc<'s>) -> Self {
-        GitView { tree, reads: None, real_folders: blaze_own::Vec::new_in(alloc), fault: None, counts: GitCounts::default() }
+        GitView { tree, reads: None, real_folders: blaze_own::Vec::new_in(alloc), granted: blaze_own::Vec::new_in(alloc), fault: None, counts: GitCounts::default() }
+    }
+
+    /// `path`, absolute, when it is a granted outside folder or under one (plain: no empty,
+    /// `.` or `..` part).
+    fn outside(&self, path: &str) -> Option<PathBuf> {
+        let rest = path.strip_prefix('/')?;
+        if rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let under = |root: &blaze_own::AString<'_>| path.strip_prefix(root.as_str()).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
+        self.granted.iter().any(under).then(|| PathBuf::from(path))
+    }
+
+    /// A granted outside file's bytes, appended to `into` (a link is not followed: as in the tree).
+    fn read_outside(&mut self, path: &Path, into: &mut blaze_own::AVec<'_, u8>) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return false,
+            Err(error) if missing(&error) => return false,
+            Err(_) => {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return false;
+            }
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                into.extend_from_slice(&bytes);
+                true
+            }
+            Err(_) => {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                false
+            }
+        }
     }
 
     /// A read of `rel` counted when it is an ignore file.
@@ -1620,6 +1743,12 @@ impl GitFiles for GitView<'_> {
     /// out of the tree was refused before as well.
     fn read(&mut self, rel: &str, into: &mut blaze_own::AVec<'_, u8>) -> bool {
         self.count_read(rel);
+        // A granted folder outside the tree: its files are the answer's inputs (D54: the
+        // record holds the answer, never these paths).
+        if rel.starts_with('/') {
+            let Some(path) = self.outside(rel) else { return false };
+            return self.read_outside(&path, into);
+        }
         let tree: &Tree = self.tree;
         if let Tree::Dir(root) = tree {
             let path = match self.reach(root, rel) {
@@ -1684,7 +1813,11 @@ impl GitFiles for GitView<'_> {
         match tree {
             Tree::Dir(root) => {
                 use std::os::unix::fs::FileExt;
-                let Some(path) = self.inside(root, rel) else { return false };
+                let path = match rel.starts_with('/') {
+                    true => self.outside(rel),
+                    false => self.inside(root, rel),
+                };
+                let Some(path) = path else { return false };
                 // The last part is not followed either: a link here is not a file.
                 if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
                     return false;
@@ -1715,7 +1848,11 @@ impl GitFiles for GitView<'_> {
         match tree {
             Tree::Dir(root) => {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let meta = match std::fs::symlink_metadata(self.inside(root, rel)?) {
+                let path = match rel.starts_with('/') {
+                    true => self.outside(rel),
+                    false => self.inside(root, rel),
+                };
+                let meta = match std::fs::symlink_metadata(path?) {
                     Ok(meta) => meta,
                     Err(error) if missing(&error) => return None,
                     Err(_) => {
@@ -1757,7 +1894,11 @@ impl GitFiles for GitView<'_> {
             let path = if rel.is_empty() {
                 root.path()
             } else {
-                let Some(path) = self.inside(root, rel) else { return };
+                let path = match rel.starts_with('/') {
+                    true => self.outside(rel),
+                    false => self.inside(root, rel),
+                };
+                let Some(path) = path else { return };
                 child = path;
                 &child
             };
@@ -1806,6 +1947,46 @@ impl GitFiles for GitView<'_> {
             return Some(rest);
         }
         rest.strip_prefix('/')
+    }
+
+    /// A workspace member's checkout ([`Tree::Dir`]) is served at [`WORKSPACE_ROOT`], a
+    /// package's record at [`PACKAGE_ROOT`] (D96).
+    fn mount(&self) -> &str {
+        match self.tree {
+            Tree::Dir(_) => blaze_expand::seen::WORKSPACE_ROOT,
+            Tree::Mem { .. } => blaze_expand::seen::PACKAGE_ROOT,
+        }
+    }
+
+    /// A linked worktree's git folder outside the checkout (`git worktree add` from a
+    /// repository elsewhere), granted only to a checkout on disk: named by one of its `.git`
+    /// files when the folder's `gitdir` file names that same `.git` file (git's own link back,
+    /// worktree.c; compared as real paths), or named by a file under a folder already granted
+    /// (its `commondir`, an `objects/info/alternates`). The grant is blaze's read for the answer
+    /// alone: the script's sandbox serves none of it, and the answer shows none of its paths.
+    fn grant(&mut self, named_by: &str, path: &str) -> bool {
+        let Tree::Dir(root) = self.tree else { return false };
+        if !path.starts_with('/') || path[1..].split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return false;
+        }
+        let linked = match named_by.starts_with('/') {
+            true => self.outside(named_by).is_some(),
+            false => {
+                let Some(dot_git) = self.inside(root, named_by) else { return false };
+                // Before the folder is granted, only its one `gitdir` file is read.
+                let mut back = blaze_own::Vec::new_in(*self.granted.allocator());
+                let read = self.read_outside(&PathBuf::from(path).join("gitdir"), &mut back);
+                let named = core::str::from_utf8(&back).ok().map(str::trim_end);
+                read && named.is_some_and(|named| match (std::fs::canonicalize(named), std::fs::canonicalize(&dot_git)) {
+                    (Ok(named), Ok(dot_git)) => named == dot_git,
+                    _ => false,
+                })
+            }
+        };
+        if linked && self.outside(path).is_none() {
+            self.granted.push(blaze_own::String::from_str_in(path, *self.granted.allocator()));
+        }
+        linked
     }
 
     /// A link contributes its own bytes even when its target is outside the tree.
@@ -1999,6 +2180,18 @@ impl System for ScriptSandbox {
                 Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(vec![(entry, Filetype::Directory)]), folder: path.to_vec() })))
             }
             Place::Dep { mount, rel } => self.dep_open(mount, rel, path, how),
+            Place::Linked(rel) => {
+                if writes {
+                    return Err(self.linked_write(&rel));
+                }
+                let opened = match self.linked_read(rel, NodeRead::open(&how))? {
+                    None => return Ok(Err(Errno::NOENT)),
+                    Some(Node::Folder(entries)) => Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() },
+                    Some(Node::File(_)) if how.directory() => return Ok(Err(Errno::NOTDIR)),
+                    Some(Node::File(bytes)) => Opened::Ro { bytes: bytes.into_owned(), pos: 0, entries: None, folder: Vec::new() },
+                };
+                Ok(Ok(self.slot(opened)))
+            }
             Place::Ancestor(entries) => self.ancestor_open(entries, path, writes),
             Place::Out(rel) => {
                 match self.out.get(&rel) {
@@ -2055,6 +2248,14 @@ impl System for ScriptSandbox {
             }
             Place::Above(_) | Place::Ancestor(_) => Ok(Ok(filestat(Filetype::Directory, 0))),
             Place::Dep { mount, rel } => self.dep_stat(mount, rel),
+            Place::Linked(rel) => {
+                let found = match self.linked_read(rel, NodeRead::Stat)? {
+                    Some(Node::File(bytes)) => Some((Filetype::RegularFile, bytes.len() as u64)),
+                    Some(Node::Folder(_)) => Some((Filetype::Directory, 0)),
+                    None => None,
+                };
+                Ok(found.map(|(filetype, size)| filestat(filetype, size)).ok_or(Errno::NOENT))
+            }
             Place::Out(rel) => Ok(match self.out.get(&rel) {
                 Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
                 Some(None) => Ok(filestat(Filetype::Directory, 0)),

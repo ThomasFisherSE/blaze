@@ -1558,6 +1558,11 @@ impl GitFiles for DirGit<'_> {
     fn within<'p>(&self, _path: &'p str) -> Option<&'p str> {
         None
     }
+
+    /// The served checkout, as `GitView` serves a member's run over it.
+    fn mount(&self) -> &str {
+        blaze_expand::seen::WORKSPACE_ROOT
+    }
 }
 
 /// The answer a test's fake script computes from what it read: one digest of every read's answer

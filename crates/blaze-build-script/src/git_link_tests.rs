@@ -131,6 +131,10 @@ impl GitFiles for Served<'_> {
         None
     }
 
+    fn mount(&self) -> &str {
+        "/workspace"
+    }
+
     fn read_link(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> Result<(), LinkUnread> {
         let Some((_, Node::Link(target))) = self.node(rel) else { return Err(LinkUnread::NotALink) };
         into.extend_from_slice(target);
@@ -156,6 +160,10 @@ impl GitFiles for NoLinks<'_, '_> {
     }
     fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
         self.0.within(path)
+    }
+
+    fn mount(&self) -> &str {
+        self.0.mount()
     }
 }
 

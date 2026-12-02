@@ -16,6 +16,8 @@ use crate::git_objects::{MOST_DEPTH, PLANT, Plant, Store, parse_index, status};
 #[derive(Clone, Default)]
 struct Mem {
     files: BTreeMap<std::string::String, (std::vec::Vec<u8>, i64)>,
+    /// Outside folders [`GitFiles::grant`] granted.
+    granted: std::vec::Vec<std::string::String>,
 }
 
 impl Mem {
@@ -72,6 +74,26 @@ impl GitFiles for Mem {
     }
     fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
         path.strip_prefix("/served/")
+    }
+
+    fn mount(&self) -> &str {
+        "/workspace"
+    }
+
+    /// The test's outside folders: under `/outside/`, granted when the `.git` file named in the
+    /// tree is linked back by the folder's `gitdir` file (`/served/<.git file>`), or named by a
+    /// file under a granted folder; a test reads them from the same map by their absolute path.
+    fn grant(&mut self, named_by: &str, path: &str) -> bool {
+        let ok = if named_by.starts_with('/') {
+            self.granted.iter().any(|root| named_by.starts_with(root.as_str()) && named_by[root.len()..].starts_with('/'))
+        } else {
+            let back = format!("{path}/gitdir");
+            self.files.get(&back).is_some_and(|(text, _)| text.trim_ascii_end() == format!("/served/{named_by}").as_bytes())
+        };
+        if ok {
+            self.granted.push(path.to_owned());
+        }
+        ok
     }
 }
 
@@ -393,6 +415,61 @@ fn a_linked_worktree_reads_its_main_repository_and_not_outside() {
     assert_eq!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]).unwrap(), "2023-11-14T18:43:20-03:30");
     mem.put("wt/.git", b"gitdir: /elsewhere/.git/worktrees/wt\n");
     assert!(matches!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]), Err(Refused::Outside(GitFile::Gitdir))));
+}
+
+/// A checkout made by `git worktree add` from a repository outside the served tree: its `.git`
+/// file names a folder outside, which is read only because that folder's `gitdir` file names
+/// the `.git` file back (git's own link), and is shown under `LINKED_COMMON`, never at the
+/// machine's path. A script asking from a folder of the tree gets git's answers: the commit,
+/// `symbolic-ref -q` on a detached head (silent exit 1), and `--git-path` placed in the
+/// worktree's own folder or the common one as git places it. Without the link back the folder is
+/// outside, refused by name.
+#[test]
+fn a_linked_worktree_outside_the_tree_is_read_through_its_link_back() {
+    let body = commit("1700000000", "-0330", "wt");
+    let id = Oid::of(Kind::Commit, &body);
+    let hex = hex(&id);
+    let mut mem = Mem::default();
+    mem.put(&format!("/outside/.git/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
+    mem.put("/outside/.git/HEAD", b"ref: refs/heads/main\n");
+    mem.put("/outside/.git/worktrees/wt/HEAD", format!("{hex}\n").as_bytes());
+    mem.put("/outside/.git/worktrees/wt/commondir", b"../..\n");
+    mem.put("/outside/.git/worktrees/wt/gitdir", b"/served/.git\n");
+    mem.put(".git", b"gitdir: /outside/.git/worktrees/wt\n");
+    mem.put("crates/app/Cargo.toml", b"");
+
+    assert_eq!(ask(&mut mem, "crates/app", &["rev-parse", "--verify", "HEAD"]).unwrap(), format!("{hex}\n"));
+    let quiet = answer(question(&["symbolic-ref", "-q", "HEAD"]), "", Vcs::Served, &mut mem, Alloc::global()).unwrap();
+    assert_eq!((quiet.code, quiet.stdout.as_str(), quiet.stderr), (1, "", ""));
+    let loud = answer(question(&["symbolic-ref", "HEAD"]), "", Vcs::Served, &mut mem, Alloc::global()).unwrap();
+    assert_eq!(loud.code, 128);
+    let git_path = |mem: &mut Mem, args: &[&str]| ask(mem, "crates/app", args).unwrap();
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]), "/git-common/worktrees/wt/HEAD\n");
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--path-format=absolute", "--git-path", "packed-refs"]), "/git-common/packed-refs\n");
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--git-path", "refs/heads/main"]), "/git-common/refs/heads/main\n");
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--git-path", "logs/HEAD"]), "/git-common/worktrees/wt/logs/HEAD\n");
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--git-dir"]), "/git-common/worktrees/wt\n");
+    assert_eq!(git_path(&mut mem, &["rev-parse", "--git-common-dir"]), "/git-common\n");
+
+    mem.put("/outside/.git/worktrees/wt/gitdir", b"/somewhere/else/.git\n");
+    let mut fresh = Mem { granted: std::vec::Vec::new(), ..mem.clone() };
+    assert!(matches!(ask(&mut fresh, "crates/app", &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Gitdir))));
+}
+
+/// `--git-path` in a plain checkout: from the folder asked in, or absolute under the mount; a
+/// branch's ref and the worktree's own files are both in `.git`.
+#[test]
+fn git_path_in_a_plain_checkout() {
+    let mut mem = Mem::default();
+    mem.put(".git/HEAD", b"ref: refs/heads/main\n");
+    mem.put("crates/app/Cargo.toml", b"");
+    assert_eq!(ask(&mut mem, "crates/app", &["rev-parse", "--git-path", "HEAD"]).unwrap(), "../../.git/HEAD\n");
+    assert_eq!(ask(&mut mem, "crates/app", &["rev-parse", "--path-format=absolute", "--git-path", "refs/heads/main"]).unwrap(), "/workspace/.git/refs/heads/main\n");
+    assert_eq!(ask(&mut mem, "crates/app", &["symbolic-ref", "-q", "HEAD"]).unwrap(), "refs/heads/main\n");
+    assert_eq!(question(&["rev-parse", "--git-path", "../x"]), crate::git::Question::Other);
+    for (name, common) in [("HEAD", false), ("index", false), ("logs/HEAD", false), ("refs/bisect/x", false), ("packed-refs", true), ("refs/heads/main", true), ("config", true), ("logs/refs/heads/main", true), ("objects/pack", true)] {
+        assert_eq!(crate::git::is_common(name), common, "{name}");
+    }
 }
 
 // ---- (d) dates ----
@@ -842,6 +919,10 @@ mod after {
         }
         fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
             self.mem.within(path)
+        }
+
+        fn mount(&self) -> &str {
+            self.mem.mount()
         }
     }
 
