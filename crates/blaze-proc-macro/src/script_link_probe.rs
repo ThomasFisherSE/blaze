@@ -4,17 +4,20 @@
 //! the snippet; the link from the libraries of the machine the link would read, which the
 //! build-script sandbox serves none of ([`NoLibraries`]). So a link that needs no library (a
 //! program calling nothing and naming none) is answered, and any other is refused by name
-//! ([`SpawnRefusal::LinkProbe`]), never answered as a failed link the script would read as "not
-//! there" (rule 3).
+//! ([`SpawnRefusal::LinkProbe`], naming `BLAZE_SANDBOX=off:ld`), never answered as a failed link
+//! the script would read as "not there" (rule 3). With `BLAZE_SANDBOX=off:ld` the link is decided
+//! from this machine's libraries (host_link.rs), and the read is recorded.
 
 use blaze_build_script::probe_ask::Compile;
-use blaze_build_script::probe_link::{self, LinkFiles, Linked};
+use blaze_build_script::probe_link::{self, LinkFiles};
+use blaze_build_script::sandbox_off;
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc};
 use blaze_wasi::Stop;
 
+use crate::host_link::{self, HostLibraries};
 use crate::script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal};
-use crate::spawn_route::{Decoded, child_env};
+use crate::spawn_route::{Decoded, child_env, reply_digest};
 
 /// The words of a link that needs a library the sandbox does not serve.
 pub const NO_LIBRARIES: &str = "the build-script sandbox serves no system library, so whether it links is not known";
@@ -48,14 +51,29 @@ impl ScriptSandbox {
         };
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-        let probe = match probe_link::calls_of(compile, snippet).and_then(|calls| probe_link::question(compile, &calls, alloc)) {
+        let probe = match probe_link::calls_of(compile, snippet).and_then(|calls| probe_link::question(compile, &calls, alloc.clone())) {
             Ok(probe) => probe,
             Err(open) => return Err(self.refuse(refuse(open.to_string()))),
         };
-        match probe_link::link(&probe, target, &mut NoLibraries, alloc) {
-            Ok(Linked::Yes) => Ok((0, Vec::new(), Vec::new())),
-            Ok(Linked::No(failure)) => Ok((1, Vec::new(), failure.stderr(alloc).as_bytes().to_vec())),
-            Err(unknown) => Err(self.refuse(refuse(unknown.to_string()))),
+        let host_ld = self.script.spawn_setting.pins.as_ref().is_some_and(|pins| pins.host_ld);
+        if !host_ld {
+            return match host_link::reply(&probe, target, &mut NoLibraries, alloc) {
+                Ok(reply) => Ok(reply),
+                Err(why) => Err(self.refuse(refuse(format!("{why}; {}", sandbox_off::LD_OPT_OUT)))),
+            };
+        }
+        // `BLAZE_SANDBOX=off:ld`: this machine's folders, never the sandbox's own trees, which a
+        // `-L` into OUT_DIR or a mount names (they are not this machine's paths).
+        if let Some(folder) = probe.folders.iter().find(|folder| self.guest_folder(folder)) {
+            return Err(self.refuse(refuse(format!("its `-L {folder}` names the sandbox's tree, which this machine's libraries do not hold (BLAZE_SANDBOX=off:ld)"))));
+        }
+        match host_link::reply(&probe, target, &mut HostLibraries, alloc.clone()) {
+            Ok((code, stdout, stderr)) => {
+                let subject = probe_link::subject(sandbox_off::HOST_LD_HEAD, target, &probe, alloc);
+                self.record(subject.as_str().to_owned(), Some(reply_digest(code, &stdout, &stderr)));
+                Ok((code, stdout, stderr))
+            }
+            Err(why) => Err(self.refuse(refuse(why))),
         }
     }
 }

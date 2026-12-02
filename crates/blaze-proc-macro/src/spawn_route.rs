@@ -303,6 +303,10 @@ pub struct FactPins {
     /// machine's pkg-config, which answers a script's `pkg-config` unsandboxed in place of the
     /// pinned database; `None` (the default) keeps the sandbox whole.
     pub host_pkg_config: Option<String>,
+    /// `BLAZE_SANDBOX=off:ld`: a link probe's link is decided from this machine's library
+    /// folders (host_link.rs), in place of the sandbox's, which serve none; `false` (the
+    /// default) keeps the sandbox whole.
+    pub host_ld: bool,
 }
 
 /// What the command's setting says about spawns, chosen once per command beside its executor
@@ -346,7 +350,7 @@ impl SpawnSetting {
         hash.update(&[u8::from(self.pins.is_some())]);
         if let Some(pins) = &self.pins {
             hash.part(pins.clang_version_text.as_bytes()).part(pins.macos_product_version.as_bytes()).part(pins.macos_build_version.as_bytes());
-            hash.update(&[u8::from(pins.host_pkg_config.is_some())]);
+            hash.update(&[u8::from(pins.host_pkg_config.is_some()), u8::from(pins.host_ld)]);
         }
         for tool in tools {
             let path = tool.guest_path.strip_prefix('/')?;

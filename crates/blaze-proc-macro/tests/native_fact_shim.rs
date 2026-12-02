@@ -147,6 +147,7 @@ fn the_native_script_gets_the_pinned_version() {
         macos_product_version: "27.0.1".to_owned(),
         macos_build_version: "26A434".to_owned(),
         host_pkg_config: None,
+        host_ld: false,
     };
     let pinned = run_once("pinned", Some(&pins));
     assert!(pinned.answer.starts_with("code=Some(0)\nstdout=27.0.1\n"), "{}", pinned.answer);

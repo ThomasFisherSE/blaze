@@ -17,7 +17,8 @@ use core::fmt::Display;
 
 use blaze_build_script::{
     fact_pins::{self, CLANG_GUEST_DIR, FactPinsError, OwnedPins, SYSTEM_VERSION_PLIST, UserlandError},
-    facts, sandbox_off,
+    facts,
+    sandbox_off::{self, HostTools},
 };
 use blaze_pins::CLANG_JSON;
 use blaze_ids::ContentId;
@@ -37,6 +38,7 @@ impl FactPins {
             macos_product_version: pins.macos_product_version.as_str().to_owned(),
             macos_build_version: pins.macos_build_version.as_str().to_owned(),
             host_pkg_config: None,
+            host_ld: false,
         }
     }
 
@@ -158,10 +160,11 @@ pub fn linux_pinned_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSet
 /// the derived facts' pins from the host's userland, read here; for a pinned Linux host, the
 /// derived facts' pins from `pins/clang.json` (no Apple userland); a read or a pin that fails stops
 /// the command naming it. Any other host gets [`SpawnSetting::off`] and each fact is refused by
-/// name at its spawn. `host_pkg_config`: `BLAZE_SANDBOX=off:pkg-config`'s program, found at the
-/// command's edge ([`crate::host_pkg_config::resolve`]), which then answers `pkg-config` in
-/// place of the pinned database; `None` keeps the sandbox whole.
-pub fn command_spawn_setting<'a>(host: &str, host_pkg_config: Option<&str>, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
+/// name at its spawn. `host_tools`: `BLAZE_SANDBOX=off:..` as the command's edge read it
+/// (`off:pkg-config`'s program, [`crate::host_pkg_config::resolve`], then answers `pkg-config`
+/// in place of the pinned database; `off:ld` decides a link probe from this machine's
+/// libraries, [`crate::host_link`]); the default keeps the sandbox whole.
+pub fn command_spawn_setting<'a>(host: &str, host_tools: HostTools<'_>, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
     let mut setting = if host.ends_with("-apple-darwin") {
         let text = read_apple_userland(alloc)?;
         pinned_setting(host, &text, alloc)?
@@ -171,7 +174,8 @@ pub fn command_spawn_setting<'a>(host: &str, host_pkg_config: Option<&str>, allo
         return Ok(SpawnSetting::off());
     };
     if let Some(pins) = &mut setting.pins {
-        pins.host_pkg_config = host_pkg_config.map(str::to_owned);
+        pins.host_pkg_config = host_tools.pkg_config.map(str::to_owned);
+        pins.host_ld = host_tools.ld;
     }
     Ok(setting)
 }
@@ -242,6 +246,14 @@ fn fact_now_pinned(subject: &str, pins: Option<&FactPins>, alloc: Alloc<'_>) -> 
         return match crate::host_pkg_config::ask(program, &env, &args) {
             Ok((code, stdout, stderr)) => FactNow::Answer(Some(reply_digest(code, &stdout, &stderr))),
             Err(_) => FactNow::Answer(None),
+        };
+    }
+    // `BLAZE_SANDBOX=off:ld`: the link probe decided again now from this machine's libraries;
+    // with the opt-out off there is no answer now, so the script runs again (host_link.rs).
+    if head == sandbox_off::HOST_LD_HEAD {
+        return match pins.is_some_and(|pins| pins.host_ld) {
+            true => FactNow::Answer(crate::host_link::reply_now(subject, alloc).map(|(code, stdout, stderr)| reply_digest(code, &stdout, &stderr))),
+            false => FactNow::Answer(None),
         };
     }
     if !matches!(head, "pkg-config" | "sw_vers" | "cc-version") {
