@@ -48,6 +48,13 @@ impl FactPins {
             macos_build_version: &self.macos_build_version,
         }
     }
+
+    /// Borrowed, as the native runner's fact shim reads them from its pins file: the pins and
+    /// the host pkg-config (`BLAZE_SANDBOX=off:pkg-config`), so both runners answer `pkg-config`
+    /// from the same setting (host_pkg_config.rs `pkg_config`).
+    pub fn as_shim_pins(&self) -> blaze_build_script::fact_shim::ShimPins<'_> {
+        blaze_build_script::fact_shim::ShimPins { pins: self.as_pins(), host_pkg_config: self.host_pkg_config.as_deref() }
+    }
 }
 
 /// The Apple userland's text as the command read it: the plist and the kernel's release.

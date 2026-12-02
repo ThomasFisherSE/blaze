@@ -17,6 +17,12 @@
 //! (its subject [`crate::facts::subject`]'s form, its digest worked out again by blaze from
 //! the pins), so the record's validity covers exactly the facts the script asked.
 //!
+//! A `pkg-config` question with pins is answered as the wasm path answers it, by the one
+//! decision both runners take (blaze-proc-macro `host_pkg_config::pkg_config`), not by [`ask`]:
+//! the pinned database, whose refusal names the opt-out, or, with `BLAZE_SANDBOX=off:pkg-config`
+//! ([`crate::sandbox_off`]), this machine's pkg-config, which the pins file then names
+//! ([`ShimPins::host_pkg_config`]).
+//!
 //! The list of programs is the facts table's own: the programs [`crate::facts::question`]
 //! answers a form of, but the C compilers (a native script runs the pinned clang by its
 //! absolute path; a compiler name on `PATH` would shadow nothing the runner sets). `uname` and
@@ -53,9 +59,21 @@ pub const LOG_FILE: &str = "asked";
 /// checks the code sees no answer).
 pub const REFUSED_CODE: i32 = 127;
 
-const PINS_HEAD: &str = "blaze fact pins 1\n";
+/// Form 2 added `host_pkg_config` (`BLAZE_SANDBOX=off:pkg-config`, [`crate::sandbox_off`]);
+/// a form-1 file is refused by its head, as the runner writes the file each run.
+const PINS_HEAD: &str = "blaze fact pins 2\n";
 const NO_PINS: &str = "blaze fact pins none\n";
-const FIELDS: [&str; 3] = ["clang_version_text", "macos_product_version", "macos_build_version"];
+const FIELDS: [&str; 4] = ["clang_version_text", "macos_product_version", "macos_build_version", "host_pkg_config"];
+
+/// What the runner gives its shim: the command's pins, and the host pkg-config that answers
+/// `pkg-config` in place of the pinned database when `BLAZE_SANDBOX=off:pkg-config` is on (the
+/// same setting the wasm path takes, blaze-proc-macro `spawn_route::FactPins`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShimPins<'t> {
+    pub pins: Pins<'t>,
+    /// The real path of this machine's pkg-config; `None` keeps the sandbox whole.
+    pub host_pkg_config: Option<&'t str>,
+}
 
 /// Why the pins file or the log cannot be read: each names the file's part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,14 +100,15 @@ impl core::fmt::Display for ShimError {
 }
 
 /// The pins file's text: [`NO_PINS`] when the command has none (each question is then refused
-/// by name), else the head and each field as `<name> <byte length>\n<value>\n`.
-pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut AString<'_>) {
-    let Some(pins) = pins else {
+/// by name), else the head and each field as `<name> <byte length>\n<value>\n`; an empty
+/// `host_pkg_config` is none (no program's path is empty).
+pub fn encode_pins(pins: Option<&ShimPins<'_>>, out: &mut AString<'_>) {
+    let Some(ShimPins { pins, host_pkg_config }) = pins else {
         out.push_str(NO_PINS);
         return;
     };
     out.push_str(PINS_HEAD);
-    let values = [pins.clang_version_text, pins.macos_product_version, pins.macos_build_version];
+    let values = [pins.clang_version_text, pins.macos_product_version, pins.macos_build_version, host_pkg_config.unwrap_or("")];
     for (name, value) in FIELDS.iter().zip(values) {
         out.push_str(name);
         out.push(' ');
@@ -117,12 +136,12 @@ fn push_decimal(mut n: usize, out: &mut AString<'_>) {
 }
 
 /// The pins a pins file holds; `None` for the no-pins file.
-pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
+pub fn decode_pins(text: &str) -> Result<Option<ShimPins<'_>>, ShimError> {
     if text == NO_PINS {
         return Ok(None);
     }
     let mut rest = text.strip_prefix(PINS_HEAD).ok_or(ShimError::PinsHead)?;
-    let mut values: [&str; 3] = [""; 3];
+    let mut values: [&str; 4] = [""; 4];
     for (slot, field) in values.iter_mut().zip(FIELDS) {
         let bad = ShimError::PinsField { field };
         let (line, after) = rest.split_once('\n').ok_or(bad)?;
@@ -137,7 +156,8 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
     if !rest.is_empty() {
         return Err(ShimError::PinsTrailing);
     }
-    Ok(Some(Pins { clang_version_text: values[0], macos_product_version: values[1], macos_build_version: values[2] }))
+    let pins = Pins { clang_version_text: values[0], macos_product_version: values[1], macos_build_version: values[2] };
+    Ok(Some(ShimPins { pins, host_pkg_config: Some(values[3]).filter(|path| !path.is_empty()) }))
 }
 
 /// What the shim prints and exits with for one question, and the log's subject.
@@ -173,17 +193,7 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
             s
         }
     };
-    let refuse = |why: core::fmt::Arguments<'_>, subject: AString<'a>| -> Reply<'a> {
-        use core::fmt::Write;
-        let mut stderr = String::new_in(alloc);
-        let _ = write!(stderr, "{SHIM_NAME}: `{name}");
-        for arg in args {
-            stderr.push(' ');
-            stderr.push_str(arg);
-        }
-        let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
-        Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
-    };
+    let refuse = |why: core::fmt::Arguments<'_>, subject: AString<'a>| refusal(argv0, args, why, subject, alloc);
     let Some(fact) = question else {
         if !PROGRAMS.contains(&name) {
             return refuse(format_args!("`{name}` is not a program the fact shim answers (fact_shim::PROGRAMS)"), subject);
@@ -197,6 +207,20 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
         Ok(answer) => Reply { code: answer.code, stdout: answer.stdout, stderr: answer.stderr, answered: true, subject },
         Err(refused) => refuse(format_args!("{refused}"), subject),
     }
+}
+
+/// The shim's refusal of `argv0 args..` (`subject` its read): [`REFUSED_CODE`], nothing on
+/// standard output, and standard error naming the program, its arguments and `why`.
+pub fn refusal<'a>(argv0: &str, args: &[&str], why: core::fmt::Arguments<'_>, subject: AString<'a>, alloc: Alloc<'a>) -> Reply<'a> {
+    use core::fmt::Write;
+    let mut stderr = String::new_in(alloc);
+    let _ = write!(stderr, "{SHIM_NAME}: `{}", program_name(argv0));
+    for arg in args {
+        stderr.push(' ');
+        stderr.push_str(arg);
+    }
+    let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
+    Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
 }
 
 /// One log entry: `a` (answered) or `r` (refused), the subject, a NUL (an argument holds none).
@@ -229,24 +253,29 @@ pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<AVec<'a, (
 mod tests {
     use blaze_own::{String, Vec};
 
-    use super::{PROGRAMS, REFUSED_CODE, ShimError, ask, decode_pins, encode_pins, log_entries, log_entry};
+    use super::{PROGRAMS, REFUSED_CODE, ShimError, ShimPins, ask, decode_pins, encode_pins, log_entries, log_entry};
     use crate::facts::{Pins, question};
 
     const PINS: Pins<'static> = Pins { clang_version_text: "clang version 23.1.4\nTarget: arm64-apple-darwin\n", macos_product_version: "27.0.1", macos_build_version: "26A434" };
 
-    /// The pins file round-trips (the clang text holds newlines), the no-pins file reads as
-    /// none, and a damaged file is refused naming its field. Prints "pins file: round trip".
+    /// The pins file round-trips (the clang text holds newlines), with the host pkg-config or
+    /// without, the no-pins file reads as none, and a damaged or form-1 file is refused naming
+    /// its field or head. Prints "pins file: round trip".
     #[test]
     fn the_pins_file_round_trips() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut text = String::new_in(alloc);
-        encode_pins(Some(&PINS), &mut text);
-        assert_eq!(decode_pins(text.as_str()), Ok(Some(PINS)));
+        for host_pkg_config in [None, Some("/usr/bin/pkgconf")] {
+            let pins = ShimPins { pins: PINS, host_pkg_config };
+            let mut text = String::new_in(alloc);
+            encode_pins(Some(&pins), &mut text);
+            assert_eq!(decode_pins(text.as_str()), Ok(Some(pins)));
+            let cut = &text.as_str()[..text.len() - 3];
+            assert_eq!(decode_pins(cut), Err(ShimError::PinsField { field: "host_pkg_config" }));
+        }
         let mut none = String::new_in(alloc);
         encode_pins(None, &mut none);
         assert_eq!(decode_pins(none.as_str()), Ok(None));
-        let cut = &text.as_str()[..text.len() - 3];
-        assert_eq!(decode_pins(cut), Err(ShimError::PinsField { field: "macos_build_version" }));
+        assert_eq!(decode_pins("blaze fact pins 1\nclang_version_text 0\n\n"), Err(ShimError::PinsHead));
         println!("pins file: round trip");
     }
 
