@@ -43,8 +43,11 @@ These override upstream's AGENTS.md and skills where they conflict.
     `~/dev/blaze/fork/buildslot.sh <command>`, which waits its turn, oldest first.
   - Only the coordinator merges into `main`, rebuilds stage-0 and pushes.
   - Upstream's "lane" workflow (one shared directory, `land.py`, PRs) still does not apply.
-- **Goal (owner, 2026-12-01):** `check`, `build`, `run` and `test` all work on a real Bevy
-  workspace, so blaze replaces cargo for local development there.
+- **Goal (owner, 2026-12-02):** agents working in several worktrees of a real Bevy workspace
+  use blaze instead of cargo to build and test it: quicker builds, and less disk than one cargo
+  `target/` per worktree. In order: `check`, `build` and `test` correct and reliable there;
+  several worktrees sharing one blaze home at once; disk and build time against cargo; test run
+  time. Playing the game under `blaze run` at speed is not the goal.
 - **Native build scripts** (`cc`, `cmake`): the fork may run them unsandboxed on the host behind
   an explicit, named opt-out, on its own `patch/*` branch. Upstream's design is the micro-VM
   sandbox, so that patch is not proposable as is.
