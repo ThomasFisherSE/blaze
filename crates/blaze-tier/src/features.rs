@@ -423,6 +423,44 @@ pub fn base(arch: Arch, os: Os) -> Features {
     Features { arch, bits: BASE[a][o] }
 }
 
+/// Each x86-64 [`Machine`](crate::Machine) bit and the Rust names of the features the x86-64
+/// Sota emitter's code under it may use, as blaze-emit sota/x86_64_base_tests.rs
+/// `each_machine_bit_stays_within_its_features` measures. [`Machine::BMI2`](crate::Machine::BMI2)
+/// stands for x86-64-v3's scalar set (under it the emitter makes `lzcnt`, `tzcnt` and `popcnt`
+/// too), so it needs all four.
+pub const MACHINE_BITS_X86_64: &[(u64, &[&str])] = &[
+    (crate::Machine::BMI2, &["bmi1", "bmi2", "lzcnt", "popcnt"]),
+    (crate::Machine::FMA, &["fma"]),
+    (crate::Machine::AVX2, &["avx2"]),
+    (crate::Machine::AVX512, &["avx512f", "avx512bw", "avx512dq", "avx512vl"]),
+];
+
+/// The [`Machine`](crate::Machine) bits a function's own `features` (LIR's LLVM form,
+/// `+avx2,+avx,..`, closed under implication by the front end) turn on for `arch`, to be
+/// or-ed with the machine's: a bit when the function names, `+`-marked, every LLVM name of
+/// every feature its row of [`MACHINE_BITS_X86_64`] lists. A `-` entry turns nothing on.
+/// AArch64's bits are not mapped yet: an AArch64 function keeps the machine's bits, so its
+/// code stays within the machine's set (correct, and slower where the function's set is wider).
+pub fn machine_bits(arch: Arch, llvm: &[u8]) -> u64 {
+    let rows: &[(u64, &[&str])] = match arch {
+        Arch::X86_64 => MACHINE_BITS_X86_64,
+        Arch::Arm64 => &[],
+    };
+    let named = |want: &str| llvm.split(|&b| b == b',').any(|entry| entry.split_first() == Some((&b'+', want.as_bytes())));
+    let table = table(arch);
+    let mut bits = 0u64;
+    for &(bit, rust) in rows {
+        let all = rust.iter().all(|name| match row_of(table, name.as_bytes()) {
+            Some(i) => table[i].llvm_names().all(named),
+            None => false,
+        });
+        if all {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
 /// Enables `list`, the form of `#[target_feature(enable = "..")]`: Rust names separated by
 /// `,` with nothing else around them; each brings what it implies, transitively. A name the
 /// table lacks, a name rustc keeps internal and an empty name are refused, each by name.
