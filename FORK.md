@@ -23,8 +23,8 @@ These override upstream's AGENTS.md and skills where they conflict.
   - Never touch `~/.blaze`, `~/.cargo/bin/blaze` or rustup's default toolchain.
   - Leave no build running when you finish.
 - **Building blaze:** with cargo. Rebuild stage-0 with `fork/bootstrap.sh`. Run a crate's tests
-  with `cargo test --locked -p <crate>`. `blaze test` cannot run on x86-64 yet (status table
-  below). Upstream's no-cargo rule is the goal, not today's reality here.
+  with `cargo test --locked -p <crate>`. `blaze test` runs a small fixture on x86-64, but blaze cannot
+  build blaze here yet. Upstream's no-cargo rule is the goal, not today's reality here.
 - **Getting a real project to build:**
   - Run blaze against it from outside, like `fork/smoke.sh` does over the fixture. Never vendor the project into this repo.
   - Every fix is generic, on a `patch/*` branch, with the smallest regression test that fails
@@ -115,74 +115,76 @@ What upstream has:
 - `site/install.sh` maps x86_64 Linux to an `x86_64-unknown-linux-gnu` archive. The 11-27
   releases publish none: they ship arm64 only (`b0f2631d8`).
 
-Linux-generic upstream commits after the base that are worth taking when those paths are
-reached:
+Linux-generic upstream commits after the base:
 
-- `d44ca426e`: `DT_NEEDED libm.so.6` in the launcher and ELF exports.
-- `bccf3c4aa`: `.init_array` statics.
+- `d44ca426e`: `DT_NEEDED libm.so.6` in the launcher and ELF exports. **Taken**, as
+  `patch/linux-libm`.
+- `bccf3c4aa`: `.init_array` statics. Worth taking when reached.
 - `8cd860408`: NixOS glibc sysroot.
 - `b0d5c65ae`: `--build-id=sha1`.
 
 No upstream commit claims, or tests, x86-64 Linux end to end.
 
-The status of each command on x86-64 Linux, at this branch's head (from `fork/smoke.sh`):
+The status of each command on x86-64 Linux, from `fork/smoke.sh` over the hello-world fixture
+with a stage-0 built from `main` at `ea86b2901` (2026-12-02):
 
-| Command | Result | Where it stops |
-|---|---|---|
-| `check` | **works**: 0 errors, and a planted type error is reported (E0308) | |
-| `build` (JIT default) | refused | `engine_native.rs image_for`: blaze-native `Platform` is `{MacosArm64, LinuxArm64}` |
-| `build --release` | refused | `engine_export.rs host_platform()` is arm64 only |
-| `run` | refused | same as `build` |
-| `test` | refused | `run_parent::isa()`: "code records are AArch64 and this machine is not" |
+| Command | Result |
+|---|---|
+| `check` | **works**: 0 errors |
+| `build` (JIT default) | **works**: built in 415 ms |
+| `build --release` | **works**: an x86-64 PIE ELF, 9835 functions, **1 unbuilt stub** (below) |
+| `run` | **works**: prints the expected output |
+| `test` | **works**: 3 passed |
 
-### Before the backend: what stops `check` on a large Bevy workspace (measured 2026-12-01)
+That is pure Rust only. A large Bevy workspace does not check, build or run yet.
+
+### What stopped `check` on a large Bevy workspace (measured 2026-12-01, before any patch)
 
 A cold `check --workers 3` over an 819-package Bevy workspace exited 1 after 755 s, peaking at
 7.3 GiB, and left 3136 items unchecked. blaze fetched the registry crates itself and self-compiled
-51 build scripts and 31 of 33 proc-macro crates to wasm64. What stopped it, earliest first:
+51 build scripts and 31 of 33 proc-macro crates to wasm64. What stopped it, earliest first, and
+the patch that answers each:
 
-1. **`pkg-config` build scripts** (`libudev-sys`, `alsa-sys`, `wayland-sys`, `x11-dl`): "the
-   command gave no pins for derived facts". Fact pins exist only for `aarch64-unknown-linux-gnu`
-   (`fact_pins.rs`, `linux_triple`). Behind that, the pinned pkg-config database is always empty.
-2. **`cc` build scripts** (`blake3`; `ring`, `aws-lc-sys` not reached): the pinned x64 clang in
-   `pins/clang.json` was never put on the shelf, and the x86-64 sysroot entry is `null`.
-3. **A build script that calls git** from a linked worktree: `NoRepository`.
-4. **Two proc-macro crates fail to self-compile** (`variadics_please`, `bevy_scene_macros`):
-   front-end gaps. A failed macro module does not visibly block its dependents.
-5. **Two borrow errors that look false** (a `thread::spawn` closure capturing an `impl Trait`
-   whose trait is `Send + 'static`), and two bodies refused with `CalleeValueUnknown`.
+1. **`pkg-config` build scripts** (`libudev-sys`, `alsa-sys`, `wayland-sys`, `x11-dl`): no fact
+   pins for x86-64, and behind that an always-empty pkg-config database. Fixed by
+   `patch/x86-fact-pins` and `BLAZE_SANDBOX=off:pkg-config`, except `libudev-sys`, which links a
+   probe program (**open**).
+2. **`cc` build scripts** (`blake3`, `ring`, `aws-lc-sys`): no clang on the shelf, no x86-64
+   sysroot. Fixed by `fork/clang-shelf.sh` and `patch/x86-linux-sysroot`.
+3. **A build script that calls git** from a linked worktree. Fixed by `patch/script-git-worktree`.
+4. **Two proc-macro crates failed to self-compile** (`variadics_please`, `bevy_scene_macros`).
+   Fixed by the two `patch/front-*` branches.
+5. **Two false borrow errors**, and two bodies refused with `CalleeValueUnknown`. Fixed by the
+   two `patch/borrowck-*` branches.
+6. **`no ShaderType in this scope`** (seen once 1–3 were fixed). Fixed by
+   `patch/dep-proc-macro-module-exports`.
 
-Also: `check` has no `-p`; `rust-toolchain.toml` is ignored without a message.
+### The remaining work
 
-### The remaining work (MULTI-DAY)
+Each is a known stop between today and a large Bevy workspace building and running.
 
-These are ordered by dependency. Each item was read in code at the base.
+1. **`libudev-sys`'s link probe.** Its build script links a snippet with `-l udev` to see whether
+   a symbol exists; blaze answers compile probes but not link probes.
+2. **Proc-macro span positions.** `bsn!` asks `Span::call_site()` for its file, line and column,
+   and blaze refuses. Since `patch/macro-module-failure-blocks-callers`, one refused macro call
+   in a dependency blocks everything downstream of it.
+3. **Native objects in an x86-64 program.** An x86-64 native image holds shared libraries only;
+   an object with text, fixups or TLS is refused by name. `blake3`, `ring` and `aws-lc-sys` need
+   it.
+4. **The optimizing tier.** Every x86-64 record comes from the Reference tier; the x86-64 Sota
+   emitter is not used, and there is no inline bulk memory. Too slow for a game.
+5. **A function's address in a static.** Constant evaluation refuses memchr's
+   `static FN: AtomicPtr<()>` ("a pointer used as an integer"), which leaves one unbuilt stub in
+   every release build. It traps only if called.
+6. **Feature selection.** `--features`, `--all-features` and `--no-default-features` are refused
+   on every command, and `cfg(debug_assertions)` is always on.
+7. **Smaller:** the build script of a member that calls git reruns on every command; the native
+   build-script runner ignores `BLAZE_SANDBOX`; reverting an edit recompiled the function once;
+   cargo's `[lints]` levels are not applied; `check` cannot start inside a member folder.
 
-1. **A record format for x86-64.** `blaze-code` `SiteKind` (Load, Call, Relro) encodes
-   only AArch64 `adrp`/`ldr`/`blr` sequences. x86-64 needs RIP-relative GOT load, call and
-   `lea` site kinds, and the record must carry its architecture.
-2. **Emit records for `Machine { arch: X86_64 }`.**
-   - `emit_sota_record_for_machine_with_abi` (sota/mod.rs) always runs the AArch64 core and
-     falls back to the AArch64 Reference emitter. It ignores `machine.arch`.
-   - `x86_64::emit_sota_x64` emits `Pc32`/`GotPc32`, which the bzcode08 placer refuses
-     (blaze-tier `record/place.rs`).
-   - What's needed: an x86-64 record adapter, then thread an arch through
-     `blaze_emit::Isa`, `run_parent::isa()`, `code_records::{triple, export_machine}`
-     (which hard-code Arm64), and the code key.
-   - The Reference tier, which makes every JIT entry and is every export fallback, is
-     AArch64 only. x86-64 needs a fallback of its own, or a refusal by name.
-3. **The ELF writer.**
-   - `blaze-export`: add `Platform::LinuxX86_64`, `EM_X86_64`, `/lib64/ld-linux-x86-64.so.2`,
-     and the `R_X86_64_{RELATIVE,GLOB_DAT,64,TPOFF64,TLSDESC}` relocations.
-   - Write an x86-64 `_start` (start.rs).
-   - Thread-locals: x86-64 uses `%fs`, so `blaze-launch-rt` `tls::thunk` and the export's
-     TLS runtime need x86-64 forms.
-4. **The native image**: blaze-native `Platform::LinuxX86_64` (`engine_native.rs`).
-5. **`run`/`test`**: launcher run mode on x86-64. `blaze-launch-rt` `run_mode.rs` refuses
-   it, and `ladder` `stub.rs`/`trap.rs` are AArch64 only.
-
-The shortest route to a first native executable is `build --release` (items 1–4). That avoids
-the JIT launcher entirely.
+Tests that fail on this host for reasons older than the fork: `blaze-report --test backticks`;
+three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not compile);
+`read_back` tests, which run AArch64 code on any host.
 
 ## Patches (oldest first)
 
@@ -204,6 +206,13 @@ the JIT launcher entirely.
 | `patch/front-macro-const-path`: a constant inside an expansion reads by the expansion's marks | `$crate` in a macro-built array length was refused (syn `custom_punctuation!`, so `bevy_scene_macros`). Without it a def-site macro's length could read the caller's constant and check clean. | yes | ladder `front2_head_const_marks` |
 | `patch/expand-alloc-error-handler`: expand `#[alloc_error_handler]` | `std::alloc::rust_oom` was silently missing from std's names. Needed before the next patch, or `std` is refused. | yes | `blaze-expand`, `blaze-scope` |
 | `patch/macro-module-failure-blocks-callers` (on `expand-alloc-error-handler`) | A refused macro call in a non-member crate was dropped silently; dependents got false errors and a check that claimed to be complete. The crate's `CrateScope` now fails, naming the macro. **Strict:** any refused call in any dependency blocks everything downstream. | yes | `blaze-cli` `engine_body_reads_memory_tests` |
+| **The x86-64 backend stack**, in merge order: `patch/x86-code-records` → `x86-emit-records` → `x86-unwind` → `x86-reference-tier` | Records carry their architecture and x86-64 site kinds; records are emitted for x86-64; unwind tables; an x86-64 Reference tier (rbp frame, SysV calls through the GOT, `ud1` traps, `%fs` TLS) that makes every x86-64 record. | yes, as a stack | `blaze-emit` 323, `blaze-code`, ladder `code_records` |
+| **The launcher stack**, on `x86-reference-tier`: `patch/x86-launcher-faults` → `x86-launcher-tls` → `x86-run-mode` → `x86-test-purity` → `x86-run-fault-names` | Crash reports read x86-64 registers; run-mode TLS root as a signed offset; the x86-64 refusals in `run`/`test` removed and a record of another architecture refused; the test-cache purity scan covers x86-64 (it scanned nothing before); crash lines name x86-64 traps. | yes, on the backend stack | `blaze-launch-rt`, `blaze-sys`, `blaze-code`, `blaze-cli` `run_parent` |
+| `patch/x86-linux-exe` (on the two stacks) | x86-64 ELF executables and `LinuxX86_64` native images (libraries only). | yes | `blaze-export`, `blaze-native`, `blaze-cunit`; `x86_64_run` |
+| `patch/linux-libm` (on `x86-linux-exe`) | Cherry-pick of upstream `d44ca426e`, adapted for x86-64. | it is upstream's | `blaze-export`; `blaze-cli` `engine_native` |
+| `patch/x86-spin-pause` (on `x86-reference-tier`) | `llvm.x86.sse2.pause`, the intrinsic behind `spin_loop`. | yes | target tests, an x86 run test |
+| `patch/x86-resolver-vector-state` (on `x86-run-fault-names`) | The x86-64 resolver saved only the low 128 bits of `xmm0–7`, so a first call passing `__m256`/`__m512` by value could lose its upper halves. Now XSAVE. AVX-512 untested (no such host). | yes, a fix to upstream code | one test with its own control |
+| `patch/consteval-simd-splat` (from `fork-base`) | Const eval of `simd_splat` (`Simd::ZERO`, which hashbrown's `HashMap` reaches on x86). | yes | `simd_splat_fills_every_lane` |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
