@@ -41,6 +41,8 @@ These override upstream's AGENTS.md and skills where they conflict.
   - Any number of children may work, but at most two heavy commands run at once. Every cargo
     build, test or check, and every blaze run over a large workspace, goes through
     `~/dev/blaze/fork/buildslot.sh <command>`, which waits its turn, oldest first.
+    While `.fork/locks/PAUSED` exists nothing heavy starts: `touch` it when the owner needs the
+    machine, and remove it to resume.
   - Only the coordinator merges into `main`, rebuilds stage-0 and pushes.
   - Upstream's "lane" workflow (one shared directory, `land.py`, PRs) still does not apply.
 - **Goal (owner, 2026-12-02):** agents working in several worktrees of a real Bevy workspace

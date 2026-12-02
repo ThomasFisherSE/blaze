@@ -7,6 +7,8 @@
 # Put `timeout` inside (`buildslot.sh timeout 1800 nice -n 19 cargo ...`) so queueing time
 # does not count against it. The slot is released when the command exits, however it exits.
 #
+# While .fork/locks/PAUSED exists nothing starts (the coordinator's pause switch).
+#
 # Waiters are served oldest first: each takes a numbered ticket, and only the $BUILD_SLOTS
 # oldest live tickets may try for a slot. A ticket whose process has died is dropped.
 set -uo pipefail
@@ -32,7 +34,14 @@ my_turn() {
   done
   return 0
 }
+paused_said=0
 while :; do
+  # The owner needs the machine: no heavy command starts while $locks/PAUSED exists. Waiters keep
+  # their place in line. The coordinator removes the file to resume.
+  if [ -e "$locks/PAUSED" ]; then
+    [ "$paused_said" -eq 0 ] && echo "buildslot: PAUSED by the coordinator (the owner is using the machine); waiting, place in line kept. Do not work around this: keep to reading and writing code until it resumes." >&2
+    paused_said=1; sleep 20; waited=$((waited + 20)); continue
+  fi
   if my_turn; then
     for i in $(seq 1 "$slots"); do
       exec 9>>"$locks/slot$i"
