@@ -5,8 +5,9 @@
 //! build script gets (native_script.rs `run_script`), narrowed to one compile:
 //!
 //! - the program: `bin/clang-23` of the shelf, run with `-fintegrated-cc1 -c` and
-//!   `--no-default-config`, so it starts no helper (no `helpers`: it may exec nothing) and reads
-//!   no `clang.cfg`;
+//!   `--no-default-config`, so a C or C++ compile starts no helper (no `helpers`: it may exec
+//!   nothing) and reads no `clang.cfg`; an assembler source's compile starts the one helper
+//!   clang runs its assembler as, the same `bin/clang-23` (`-cc1as`);
 //! - reads: the package's folder, the script's `OUT_DIR` as its record laid, each dependency's
 //!   laid `OUT_DIR` (`DEP_*_INCLUDE`), the SDK, the shelf: each a tree root named by its
 //!   digest ([`Laid`]); nothing else but macOS's loader reads;
@@ -506,6 +507,18 @@ fn lang_flags(lang: Lang) -> &'static [&'static str] {
     }
 }
 
+/// Whether a compile of `lang` starts a second process: clang runs an assembler source's
+/// assembler as its own job, `clang-23 -cc1as`, which `-fintegrated-cc1` does not keep in the
+/// driver's process (that flag runs `-cc1` alone in it); under a grant of no helpers its spawn
+/// was refused (`posix_spawn failed: Operation not permitted`, every `.S` of blake3, ring and
+/// aws-lc). Such a compile's one helper is the shelf's clang itself; C and C++ start none.
+fn starts_assembler(lang: Lang) -> bool {
+    match lang {
+        Lang::AsmCpp | Lang::Asm => true,
+        Lang::C | Lang::Cxx => false,
+    }
+}
+
 fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
     let mut words = String::new_in(alloc);
     for part in parts {
@@ -636,6 +649,8 @@ impl CCompiler for ShelfClang<'_> {
         files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
         let env = [("SOURCE_DATE_EPOCH", "0")];
         let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| refused(alloc, &["the depfile's name"]))?;
+        // The shelf's own clang, the one program an assembler source's compile may start.
+        let own_assembler = [self.clang];
         let spec = HermeticSpec::new(HermeticOpts {
             program: Program::Stored { name: "clang", digest: Digest(self.shelf.digest), path: self.clang },
             args: &args,
@@ -643,7 +658,7 @@ impl CCompiler for ShelfClang<'_> {
             roots,
             mounts: &mounts,
             cwd: self.task_out,
-            helpers: &[],
+            helpers: if starts_assembler(unit.lang) { &own_assembler } else { &[] },
             helper_folders: &[],
             channels: &[],
             clock: ClockSpec::Fixed { unix_secs: 0 },
@@ -718,9 +733,18 @@ fn replace_all<'a>(text: &str, from: &str, to: &str, alloc: Alloc<'a>) -> AStrin
 
 #[cfg(test)]
 mod tests {
-    use super::{Depfile, Laid, PATH_MOST, join, laid_of, lang_flags, linux_sysroot_flag};
+    use super::{Depfile, Laid, PATH_MOST, join, laid_of, lang_flags, linux_sysroot_flag, starts_assembler};
     use blaze_build_script::c_tasks::Lang;
     use bstd::procs::hermetic::ReportParser;
+
+    /// An assembler source (`.S` or `.s`) is assembled by a second clang process
+    /// (`clang-23 -cc1as`), so its compile may start the shelf's clang; a C or C++ compile, kept
+    /// in one process by `-fintegrated-cc1`, may start nothing.
+    #[test]
+    fn only_an_assembler_source_starts_the_assembler() {
+        assert!(starts_assembler(Lang::AsmCpp) && starts_assembler(Lang::Asm));
+        assert!(!starts_assembler(Lang::C) && !starts_assembler(Lang::Cxx));
+    }
 
     /// aws-lc's and ring's `.S`: clang's preprocessor writes a temporary file the assembler reads;
     /// in the grant's world only the task folder may be written, so `.S` names it there. Twin:
