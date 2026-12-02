@@ -23,10 +23,11 @@
 use core::alloc::Allocator;
 
 use blaze_lir::builder::MemAttrs;
+use blaze_lir::target_x86::{Arg, Ret, X86Intrinsic};
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::ExprId;
 
-use super::{Repr, V, Walk, malformed};
+use super::{Repr, Shape, V, Walk, malformed};
 use crate::BuildError;
 use crate::intrinsics;
 use crate::intrinsics::target::Target;
@@ -65,6 +66,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Target::Sha2(f) => self.sha2_intrinsic(e, list, t, f),
             Target::Crc32(f) => self.crc32_intrinsic(e, list, t, f),
             Target::Pmull(f) => self.pmull_intrinsic(e, list, t, f),
+            Target::X86(x) => self.x86_intrinsic(e, list, t, x),
             Target::Wasm64MemoryGrow => {
                 let &[mem_arg, pages_arg] = list else {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "llvm.wasm.memory.grow.i64 expects (u32, usize)" });
@@ -428,6 +430,104 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
         }
         self.push_val(V::Place(to.0, to.1), None);
+        Ok(())
+    }
+
+    /// x86-64 intrinsic call `e` of `x` (`t` is `Target::X86(x)`; blaze-lir target_x86.rs, the
+    /// one home of the rows): `target_intrinsic` of `x`'s name, its operands each
+    /// [`Arg::Int`]'s value, each [`Arg::Vec`]'s address, each [`Arg::Imm`] an `i32` `iconst`
+    /// of the constant's low byte, then for a [`Ret::Vec`] the address of a temporary the
+    /// result is written to. An operand or result not of the row's shape is refused by name.
+    fn x86_intrinsic(&mut self, e: ExprId, list: &[ExprId], t: Target, x: &'static X86Intrinsic) -> Result<(), BuildError> {
+        let refuse = move |why: &'static str| BuildError::Target { target: t, expr: Some(e), why };
+        let n = list.len();
+        if n != x.args.len() {
+            return Err(refuse("a call with other than its intrinsic's number of operands"));
+        }
+        let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        // After a diverging argument the call is unreachable: nothing to build.
+        if !self.live {
+            self.truncate_vals(base);
+            self.push_val(V::None, None);
+            return Ok(());
+        }
+        let (_, count) = x.operands();
+        let mut ops = [Value(0); 6];
+        for (i, (&a, arg)) in list.iter().zip(x.args).enumerate() {
+            let v = self.vals[base + i];
+            let at = self.adjusted_ty(a)?;
+            let repr = self.repr_at(a, at)?;
+            ops[i] = match *arg {
+                Arg::Int(ty) => {
+                    if repr.scalar() != Some(ty) {
+                        return Err(refuse("an integer operand not of the type its intrinsic takes"));
+                    }
+                    self.scalar(v, ty)?
+                }
+                Arg::Imm => {
+                    let ty = repr.scalar().ok_or(refuse("an immediate that is not an integer"))?;
+                    let value = self.scalar(v, ty)?;
+                    intrinsics::target::x86_imm(&mut self.b, value).map_err(refuse)?
+                }
+                Arg::Vec(bytes) => {
+                    let Repr::Agg(_) = repr else { return Err(refuse("a vector operand not held as a vector")) };
+                    if self.size_align(repr).0 != u32::from(bytes) {
+                        return Err(refuse("a vector operand whose size is not its intrinsic's"));
+                    }
+                    let place = self.place(v, repr)?;
+                    self.address(place)
+                }
+            };
+        }
+        self.truncate_vals(base);
+        let rt = self.expr_ty(e)?;
+        let rrepr = self.repr_at(e, rt)?;
+        let to = match x.ret {
+            Ret::Vec(bytes) => {
+                let Repr::Agg(_) = rrepr else { return Err(refuse("a vector result not held as a vector")) };
+                if self.size_align(rrepr).0 != u32::from(bytes) {
+                    return Err(refuse("a vector result whose size is not its intrinsic's"));
+                }
+                let to = self.temp(rrepr);
+                ops[x.args.len()] = self.address(to);
+                Some(to)
+            }
+            _ => None,
+        };
+        let res = intrinsics::target::build_x86(&mut self.b, x, &ops[..count]).map_err(refuse)?;
+        let out = match x.ret {
+            Ret::None => V::None,
+            Ret::Int(ty) => {
+                if rrepr.scalar() != Some(ty) {
+                    return Err(refuse("a result not of the integer type its intrinsic gives"));
+                }
+                V::Scalar(res)
+            }
+            Ret::Pair(a, b) => {
+                // A tuple of two scalars, each stored at its field's offset (the layout may
+                // order them either way).
+                let Repr::Agg(row) = rrepr else { return Err(refuse("a pair result not held as a tuple")) };
+                let Shape::Fields { first, len: 2 } = self.layouts[row as usize].shape else {
+                    return Err(refuse("a pair result whose layout is not two fields"));
+                };
+                let to = self.temp(rrepr);
+                for (k, want) in [a, b].into_iter().enumerate() {
+                    let (_, off, repr) = self.layout_fields[first as usize + k];
+                    if repr.scalar() != Some(want) {
+                        return Err(refuse("a pair result whose fields are not the types its intrinsic gives"));
+                    }
+                    let off = i32::try_from(off).map_err(|_| malformed("a pair's field past `i32` bytes"))?;
+                    let member = self.b.project(res, k as u32);
+                    self.store(V::Scalar(member), repr, (to.0, to.1 + off))?;
+                }
+                V::Place(to.0, to.1)
+            }
+            Ret::Vec(_) => {
+                let to = to.ok_or(malformed("a vector result without its temporary (a build bug)"))?;
+                V::Place(to.0, to.1)
+            }
+        };
+        self.push_val(out, None);
         Ok(())
     }
 

@@ -12,6 +12,7 @@ use blaze_build::layout::{LayoutCx, LayoutId, Prim};
 use blaze_build::vtable::{self, HEADER_WORDS};
 use blaze_build::{Abi, CallerSite, Instance, Intrinsic, OverflowChecks, Panic, PanicConst, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
+use blaze_lir::target_x86::{Arg as X86Arg, Ret as X86Ret, X86Intrinsic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamKind, RefId, SigId, SlotKind};
 use blaze_lir::{Block, Flags, IntCond, Ty, Value};
 use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy};
@@ -426,21 +427,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             }
             Out::Pair(a, b) => {
                 if let Some(dest) = dest {
-                    let dlay = self.dest_layout(dest)?;
-                    let dl = *self.layouts.get(dlay);
-                    if dl.pair.is_some() {
-                        self.write(dest, V::Two(a, b), dlay)?;
-                    } else {
-                        let dty = self.place_ty(dest)?;
-                        let PNode::Tuple(flist) = self.node(dty)? else {
-                            return Err(self.malformed("an intrinsic pair result written to a non-pair place"));
-                        };
-                        let &[t0, t1] = self.subst.ground.view().list(flist).map_err(|_| self.malformed("a tuple's fields past the ground table"))? else {
-                            return Err(self.malformed("an intrinsic pair result written to a non-2-tuple"));
-                        };
-                        let (l0, l1) = (self.layout(t0)?, self.layout(t1)?);
-                        self.write_fields(dest, dlay, None, &[(0, V::One(a), l0), (1, V::One(b), l1)])?;
-                    }
+                    self.write_pair(dest, a, b)?;
                 }
             }
             Out::At(addr) => {
@@ -452,6 +439,85 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             }
         }
         Ok(true)
+    }
+
+    /// Writes the two-member result `a`, `b` of an intrinsic to `dest`: a scalar pair's halves,
+    /// or a 2-tuple's fields by their layouts (which may order them either way).
+    fn write_pair(&mut self, dest: Place, a: Value, b: Value) -> Result<(), BuildError> {
+        let dlay = self.dest_layout(dest)?;
+        let dl = *self.layouts.get(dlay);
+        if dl.pair.is_some() {
+            return self.write(dest, V::Two(a, b), dlay);
+        }
+        let dty = self.place_ty(dest)?;
+        let PNode::Tuple(flist) = self.node(dty)? else {
+            return Err(self.malformed("an intrinsic pair result written to a non-pair place"));
+        };
+        let &[t0, t1] = self.subst.ground.view().list(flist).map_err(|_| self.malformed("a tuple's fields past the ground table"))? else {
+            return Err(self.malformed("an intrinsic pair result written to a non-2-tuple"));
+        };
+        let (l0, l1) = (self.layout(t0)?, self.layout(t1)?);
+        self.write_fields(dest, dlay, None, &[(0, V::One(a), l0), (1, V::One(b), l1)])
+    }
+
+    /// x86-64 intrinsic call of `x` (blaze-lir target_x86.rs; blaze-build's walk/target_intr.rs
+    /// builds the same through the same [`blaze_build::intrinsics::target::build_x86`]): each
+    /// integer operand its value, each vector operand its address, each immediate a constant,
+    /// a vector result written to `dest`'s memory, an integer or pair result written to `dest`.
+    fn x86_intrinsic(&mut self, x: &'static X86Intrinsic, args: Ops, dest: Option<Place>, target: Option<BodyBlock>) -> Result<(), BuildError> {
+        let stmt = self.stmt;
+        let target_why = move |why: &'static str| crate::unsupported_at(stmt, why);
+        let ops_in: Vec<Operand, A> = {
+            let mut out = Vec::with_capacity_in(args.len() as usize, self.alloc);
+            out.extend(self.v.ops(args));
+            out
+        };
+        if ops_in.len() != x.args.len() {
+            return Err(target_why("a call with other than its intrinsic's number of operands"));
+        }
+        let mut ops = [Value(0); 6];
+        for (k, (&o, arg)) in ops_in.iter().zip(x.args).enumerate() {
+            let (v, _) = self.operand(o)?;
+            ops[k] = match *arg {
+                X86Arg::Int(_) => self.scalar(v)?,
+                X86Arg::Imm => {
+                    let value = self.scalar(v)?;
+                    blaze_build::intrinsics::target::x86_imm(&mut self.b, value).map_err(target_why)?
+                }
+                X86Arg::Vec(bytes) => match v {
+                    V::Mem { ptr, off, lay } if self.layouts.get(lay).size == u64::from(bytes) => self.addr(ptr, off),
+                    _ => return Err(target_why("a vector operand not held in memory at its intrinsic's size")),
+                },
+            };
+        }
+        let mut count = x.args.len();
+        if let X86Ret::Vec(bytes) = x.ret {
+            let dest = dest.ok_or(target_why("a vector result with no place to write it"))?;
+            match self.resolve(dest)?.0 {
+                At::Mem { ptr, off, lay, .. } if self.layouts.get(lay).size == u64::from(bytes) => ops[count] = self.addr(ptr, off),
+                _ => return Err(target_why("a vector result whose place is not memory of its intrinsic's size")),
+            }
+            count += 1;
+        }
+        let res = blaze_build::intrinsics::target::build_x86(&mut self.b, x, &ops[..count]).map_err(target_why)?;
+        match (x.ret, dest) {
+            (X86Ret::Int(_), Some(dest)) => {
+                let lay = self.dest_layout(dest)?;
+                self.write(dest, V::One(res), lay)?;
+            }
+            (X86Ret::Pair(..), Some(dest)) => {
+                let (a, b) = (self.b.project(res, 0), self.b.project(res, 1));
+                self.write_pair(dest, a, b)?;
+            }
+            _ => {}
+        }
+        match target {
+            Some(to) => self.goto(to),
+            None => {
+                self.b.unreachable();
+                Ok(())
+            }
+        }
     }
 
     fn table_intrinsic(
@@ -605,6 +671,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     }
                     Some(Intrinsic::Table(which)) => {
                         return self.table_intrinsic(which, fn_args, args, dest, target);
+                    }
+                    Some(Intrinsic::Target(IntrinsicTarget::X86(x))) => {
+                        return self.x86_intrinsic(x, args, dest, target);
                     }
                     Some(Intrinsic::Target(_)) => {
                         return Err(self.unsupported("a target-specific non-float intrinsic call"));

@@ -87,6 +87,7 @@ pub mod print;
 pub mod simplify;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.
 pub mod summary;
+pub mod target_x86;
 pub mod ty;
 pub mod verify;
 

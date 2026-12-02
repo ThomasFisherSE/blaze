@@ -126,3 +126,42 @@ fn an_immediate_that_is_not_a_constant_is_refused() {
     let error = build(&mut b, Target::Aarch64Dmb, wide).expect_err("an `i64` is not the signature's `i32`");
     assert!(matches!(error, BuildError::Target { why: "an immediate that is not an `i32`", .. }), "{error}");
 }
+
+/// stdarch's x86-64 intrinsics (`#[link_name = "llvm.x86.rdtsc"] fn rdtsc() -> u64;`,
+/// `"llvm.x86.pclmulqdq"`, `"llvm.prefetch.p0"`, every row of blaze-lir target_x86.rs) are
+/// named, and a call builds as one `target_intrinsic` of the row's name and operand types, an
+/// immediate as an `i32` of the constant's low byte. An immediate that is not a constant, or an
+/// operand of another type, is refused by name. Without the `named` arm each name is refused
+/// as one blaze does not know, as it was.
+#[test]
+fn x86_intrinsics_are_named_and_build_their_rows() {
+    for row in blaze_lir::target_x86::ALL {
+        assert_eq!(named(row.name), Ok(Target::X86(row)), "{}", row.name);
+        assert_eq!(Target::X86(row).link_name(), row.name);
+    }
+    let Ok(Target::X86(clmul)) = named("llvm.x86.pclmulqdq") else { panic!("pclmulqdq is a row") };
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y, out) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
+    // `_mm_clmulepi64_si128::<0x111>` passes `IMM8 as u8`: the instruction takes 0x11.
+    let imm = b.iconst(Ty::I64, 0x111);
+    let imm = super::x86_imm(&mut b, imm).expect("a constant immediate");
+    super::build_x86(&mut b, clmul, &[x, y, imm, out]).expect("pclmulqdq builds");
+    assert_eq!(super::x86_imm(&mut b, x), Err("an immediate that is not a constant"));
+    assert_eq!(super::build_x86(&mut b, clmul, &[x, y, x, out]), Err("an operand not of the type its intrinsic takes"));
+    assert_eq!(super::build_x86(&mut b, clmul, &[x, y, imm]), Err("a call with other than its intrinsic's operands"));
+    b.ret(&[]);
+    let func = b.finish_checked().expect("a hand-built function builds");
+    let view = func.view();
+    let calls: Vec<usize> = (0..view.ops.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic).collect();
+    assert_eq!(calls.len(), 1);
+    let mut o = view.operands(calls[0]);
+    assert_eq!(view.intrinsic_name(o.intrinsic()), b"llvm.x86.pclmulqdq");
+    let args: Vec<_> = o.values().iter().collect();
+    assert_eq!(args.len(), 4);
+    assert_eq!((view.op(args[2].index()), view.data[args[2].index()]), (Op::Iconst, 0x11));
+    println!("{} x86-64 rows named; pclmulqdq built with imm 0x11", blaze_lir::target_x86::ALL.len());
+}

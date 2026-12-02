@@ -66,6 +66,7 @@ use crate::sota::enc_x64::{self as x, Cc, R8, R9, R10, R11, RAX, RBP, RCX, RDI, 
 use crate::{EmitError, Isa, RelocTo, Routine};
 
 mod asm;
+mod intrinsic;
 mod call;
 mod float;
 mod int;
@@ -499,14 +500,18 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
         self.bytes(&bytes);
     }
 
-    /// Target intrinsic `inst`: x86-64's one, `llvm.x86.sse2.pause` with no operand and no
-    /// result, is `pause` (`F3 90`; a core without SSE2 runs it as `rep nop`). Any other name,
-    /// an aarch64 barrier among them, is refused by name.
+    /// Target intrinsic `inst`: `llvm.x86.sse2.pause` with no operand and no result is `pause`
+    /// (`F3 90`; a core without SSE2 runs it as `rep nop`); a row of blaze-lir target_x86.rs
+    /// is its instructions (pass_x64/intrinsic.rs). Any other name, an aarch64 barrier among
+    /// them, is refused by name.
     fn target_intrinsic(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
         let mut o = self.view.operands(inst);
         let name = self.view.intrinsic_name(o.intrinsic());
+        if let Some(row) = blaze_lir::target_x86::named(name) {
+            return self.x86_intrinsic(inst, op, row);
+        }
         if name != b"llvm.x86.sse2.pause" {
-            return Err(unsupported(inst, op, "a target intrinsic blaze has no x86-64 encoding for (it has `llvm.x86.sse2.pause`)"));
+            return Err(unsupported(inst, op, "a target intrinsic blaze has no x86-64 encoding for (it has `llvm.x86.sse2.pause` and blaze-lir target_x86.rs's rows)"));
         }
         if !o.values().is_empty() {
             return Err(unsupported(inst, op, "`llvm.x86.sse2.pause` with operands"));
