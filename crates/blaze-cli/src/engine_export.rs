@@ -597,7 +597,7 @@ pub(crate) fn command(
             let select = run_package::Select { member: standing.member, ..select };
             let picked = match standing.picked {
                 Some(picked) => picked,
-                None => run_package::pick(cx, root, select, frame)?,
+                None => run_package::pick(cx, root, select, crate::graph::GraphAsk::of(&flags, frame), frame)?,
             };
             match mode {
                 BuildMode::JitOnCall => {

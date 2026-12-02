@@ -505,6 +505,7 @@ fn serve(
                 ..crate::run_package::Select::NONE
             };
             let scope = check_scope(cx, root, select, frame)?;
+            crate::run_package::selection_features(cx, root, scope.selected(), opts().features, frame)?;
             phases.mark_cx(cx, "check selection", frame);
             let opts = || Opts { scope, ..opts() };
             let checked = match flags.fix {
@@ -2226,7 +2227,7 @@ fn check_and_open<R>(
             OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
                 let select = crate::run_package::Select { member, ..sel };
-                let picked = crate::run_package::pick(cx, root, select, frame)?;
+                let picked = crate::run_package::pick(cx, root, select, opts().features, frame)?;
                 phases.mark_cx(cx, "package selected", frame);
                 (true, CheckScope::Bin { package: picked.package, root: picked.root }, Some(picked), None, false)
             }
@@ -2266,6 +2267,7 @@ fn check_and_open<R>(
                         }
                     }
                 };
+                crate::run_package::selection_features(cx, root, check_scope.selected(), opts().features, frame)?;
                 phases.mark_cx(cx, "test selection", frame);
                 (true, check_scope, None, packages, defer_all)
             }

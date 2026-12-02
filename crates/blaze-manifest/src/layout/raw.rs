@@ -110,6 +110,8 @@ pub(super) struct RawPackage<'a> {
     pub features: Vec<Feature<'a>, Alloc<'a>>,
     pub build: RawBuild<'a>,
     pub links: Option<Text<'a>>,
+    /// `package.default-run`, as written.
+    pub default_run: Option<Text<'a>>,
     pub version: RawVersion<'a>,
     /// The metadata keys, in [`META_KEYS`]' order.
     pub meta: [RawMeta<'a>; 8],
@@ -444,6 +446,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             },
         };
         let links = self.opt_text(package, "links")?;
+        let default_run = self.opt_text(package, "default-run")?;
         let version = match package.get("version") {
             None => RawVersion::Absent,
             Some(item) => match self.inherits(item, "package.version")? {
@@ -478,6 +481,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             features,
             build,
             links,
+            default_run,
             version,
             meta,
             resolver,

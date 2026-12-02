@@ -287,7 +287,7 @@ pub(crate) fn command(
             let started = match command {
                 Command::Run => match standing.picked {
                     Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
-                    None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
+                    None => run_package::pick(cx, root, select, crate::graph::GraphAsk::of(&flags, frame), frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
                 },
                 Command::Test => match standing.test_packages {
                     Some(packages) => run_tests(cx, standing, packages, select.bin, &launch, clock, rng, phases, watch),

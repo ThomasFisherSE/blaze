@@ -178,6 +178,16 @@ pub enum PickError {
     /// `blaze test --bin <asked>`: no selected package has a binary `asked`; the binaries of
     /// the selected packages, each `package/bin`.
     TestBin { asked: Owned, bins: Owneds },
+    /// `--features` names a feature the one selected package does not have, nor a dependency
+    /// of it (`<dependency>/<feature>`): the package and the feature as given (cargo's words).
+    NoSuchFeature { package: Owned, feature: Owned },
+    /// `--features` names features none of the selected packages has (cargo's words).
+    NoSelectedFeature { features: Owneds },
+    /// The binary chosen needs features that are off (its `required-features`): the binary,
+    /// its package and the features (cargo's words).
+    RequiresFeatures { bin: Owned, package: Owned, missing: Owneds },
+    /// The package's `default-run` names none of its binaries: the name, and its binaries.
+    DefaultRunMissing { package: Owned, asked: Owned, bins: Owneds },
 }
 
 /// Each item, back-quoted, comma-separated.
@@ -276,6 +286,30 @@ impl core::fmt::Display for PickError {
                 listed(f, bins)?;
                 write!(f, " ({rule})")
             }
+            PickError::NoSuchFeature { package, feature } => write!(f, "the package '{package}' does not contain this feature: {feature} ({rule})"),
+            PickError::NoSelectedFeature { features } => {
+                write!(f, "none of the selected packages contains these features: ")?;
+                for (at, feature) in features.iter().enumerate() {
+                    let comma = if at == 0 { "" } else { ", " };
+                    write!(f, "{comma}{feature}")?;
+                }
+                write!(f, " ({rule})")
+            }
+            PickError::RequiresFeatures { bin, package, missing } => {
+                write!(f, "target `{bin}` in package `{package}` requires the features: ")?;
+                listed(f, missing)?;
+                write!(f, "\nConsider enabling them by passing, e.g., `--features=\"")?;
+                for (at, feature) in missing.iter().enumerate() {
+                    let space = if at == 0 { "" } else { " " };
+                    write!(f, "{space}{feature}")?;
+                }
+                write!(f, "\"` ({rule})")
+            }
+            PickError::DefaultRunMissing { package, asked, bins } => {
+                write!(f, "the package `{package}`'s `default-run` names `{asked}`, which is none of its binaries: ")?;
+                listed(f, bins)?;
+                write!(f, " ({rule})")
+            }
         }
     }
 }
@@ -303,9 +337,114 @@ fn at_dir<'u, 'a>(members: &'u [Member<'a>], dir: &str) -> Result<Option<&'u Mem
     }
 }
 
+/// Each entry of `features` (`--features`) one of `selected` has, as cargo takes them: `f` a
+/// feature of one, `<package>/f` a feature of the selected package of that name, or of a
+/// dependency of one (`<dependency>/f`, its feature judged by the unit graph). Else refused in
+/// cargo's words ([`PickError::NoSuchFeature`] for one package, [`PickError::NoSelectedFeature`]).
+fn features_known(selected: &[&Member<'_>], features: crate::graph::GraphAsk<'_>) -> Result<(), PickError> {
+    let has = |member: &Member<'_>, name: &str| member.features.iter().any(|feature| feature.name.as_str() == name);
+    let mut missing = Owneds::new();
+    for &asked in features.features {
+        let known = selected.iter().any(|member| match asked.split_once('/') {
+            Some((package, feature)) if package == member.name.as_str() => has(member, feature),
+            Some((dependency, _)) => member.dependencies.iter().any(|dep| dep.name.as_str() == dependency),
+            None => has(member, asked),
+        });
+        if !known {
+            missing.push(owned(asked));
+        }
+    }
+    match (selected, missing.first()) {
+        (_, None) => Ok(()),
+        ([member], Some(feature)) => Err(PickError::NoSuchFeature { package: owned(member.name.as_str()), feature: feature.clone() }),
+        _ => Err(PickError::NoSelectedFeature { features: missing }),
+    }
+}
+
+/// The features of `member` on under `features`, as cargo turns them on: its `default` unless
+/// `--no-default-features`, every one under `--all-features`, each asked `f` or `<member>/f`,
+/// then what each turns on, closed (`f`, and the implicit feature of `x` for `x/f`; never
+/// `dep:x` or the weak `x?/f`).
+fn features_on<'m, 'f>(member: &'m Member<'_>, features: crate::graph::GraphAsk<'_>, frame: &'f Frame) -> Vec<&'m str, &'f Frame> {
+    let own = member.name.as_str();
+    let mut stack: Vec<&'m str, &'f Frame> = Vec::new_in(frame);
+    for feature in member.features.iter() {
+        let name = feature.name.as_str();
+        let asked = features.all_features
+            || (name == "default" && !features.no_default_features)
+            || features.features.iter().any(|asked| *asked == name || asked.strip_prefix(own).and_then(|rest| rest.strip_prefix('/')) == Some(name));
+        if asked {
+            stack.push(name);
+        }
+    }
+    let mut on: Vec<&'m str, &'f Frame> = Vec::new_in(frame);
+    while let Some(name) = stack.pop() {
+        if on.contains(&name) {
+            continue;
+        }
+        on.push(name);
+        let Some(feature) = member.features.iter().find(|feature| feature.name.as_str() == name) else { continue };
+        for value in feature.enables.iter() {
+            let next = match value.as_str().split_once('/') {
+                Some((dependency, _)) if !dependency.ends_with('?') => dependency,
+                Some(_) => continue,
+                None if value.as_str().starts_with("dep:") => continue,
+                None => value.as_str(),
+            };
+            if let Some(feature) = member.features.iter().find(|feature| feature.name.as_str() == next) {
+                stack.push(feature.name.as_str());
+            }
+        }
+    }
+    on
+}
+
+/// `bin`'s `required-features` all on under `features` (cargo refuses to run a binary whose
+/// are not, rather than build it without them). A `x/f` entry is on when `x` is (a feature on,
+/// or a dependency that is not optional); its `f` is judged by the unit graph, which leaves the
+/// binary out when it is off (blaze-unit-graph `LeftOut`).
+fn required_on(member: &Member<'_>, bin: &Target<'_>, features: crate::graph::GraphAsk<'_>, frame: &Frame) -> Result<(), PickError> {
+    let on = features_on(member, features, frame);
+    let missing: Owneds = bin
+        .required_features
+        .iter()
+        .map(|required| required.as_str())
+        .filter(|required| match required.split_once('/') {
+            Some((dependency, _)) => {
+                let dependency = dependency.trim_end_matches('?');
+                !(on.contains(&dependency) || member.dependencies.iter().any(|dep| dep.name.as_str() == dependency && !dep.optional))
+            }
+            None => !on.contains(required),
+        })
+        .map(owned)
+        .collect();
+    match missing.is_empty() {
+        true => Ok(()),
+        false => Err(PickError::RequiresFeatures { bin: owned(bin.name.as_str()), package: owned(member.name.as_str()), missing }),
+    }
+}
+
+/// Refuses, before anything is checked or built, a `--features` entry no package of the
+/// selection has ([`features_known`], cargo's words): `packages` the selection's names, every
+/// member when `None` (the whole workspace). Reads the layout only when a feature is named.
+pub(crate) fn selection_features(cx: &Cx, root: &Dir<ReadWrite>, packages: Option<&[&str]>, features: crate::graph::GraphAsk<'_>, frame: &Frame) -> Result<(), CliError> {
+    if features.features.is_empty() {
+        return Ok(());
+    }
+    let cx = cx.span("blaze: the selection's features");
+    with_layout(&cx, root, "", frame, |units, _| {
+        let mut selected: Vec<&Member<'_>, &Frame> = Vec::new_in(frame);
+        selected.extend(units.members.iter().filter(|member| packages.is_none_or(|names| names.contains(&member.name.as_str()))));
+        features_known(&selected, features).map_err(CliError::RunPackage)
+    })
+}
+
 /// The package and binary `select` chooses from the workspace's layout, the root's manifest
-/// text beside it (for `default-members`).
-fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, frame: &Frame) -> Result<(&'u Member<'a>, &'u Target<'a>), PickError> {
+/// text beside it (for `default-members`), under `features`: with no `--bin`, the package's
+/// `default-run`, else its one binary (cargo's rule: several binaries and no `default-run` is a
+/// refusal listing them, whatever their `required-features`); then the features named and the
+/// binary's `required-features` refused in cargo's words when not met.
+fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, features: crate::graph::GraphAsk<'_>, frame: &Frame) -> Result<(&'u Member<'a>, &'u Target<'a>), PickError> {
     let members = units.members.as_slice();
     if select.test_packages.len() > 1 {
         return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
@@ -361,15 +500,24 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
                 return Err(PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name.as_str())), bins });
             }
         },
-        None => match member.bins.as_slice() {
-            [] => return Err(PickError::NoBinary { package: owned(member.name.as_str()) }),
-            [bin] => bin,
-            bins => {
+        None => match (&member.default_run, member.bins.as_slice()) {
+            (Some(asked), bins) => match bins.iter().find(|bin| bin.name.as_str() == asked.as_str()) {
+                Some(bin) => bin,
+                None => {
+                    let bins = bins.iter().map(|bin| owned(bin.name.as_str())).collect();
+                    return Err(PickError::DefaultRunMissing { package: owned(member.name.as_str()), asked: owned(asked.as_str()), bins });
+                }
+            },
+            (None, []) => return Err(PickError::NoBinary { package: owned(member.name.as_str()) }),
+            (None, [bin]) => bin,
+            (None, bins) => {
                 let bins = bins.iter().map(|bin| owned(&std::format!("{} ({})", bin.name.as_str(), bin.root.as_str()))).collect();
                 return Err(PickError::WhichBin { package: owned(member.name.as_str()), bins });
             }
         },
     };
+    features_known(&[member], features)?;
+    required_on(member, bin, features, frame)?;
     Ok((member, bin))
 }
 
@@ -811,11 +959,11 @@ fn beneath(path: &str, entry: &str) -> bool {
 
 /// The program `select` chooses in the checkout at `root` (the workspace's root, [`locate`]),
 /// read by the workspace's manifest reader (blaze-manifest `Layout`) through `root`, every text
-/// kept in `frame`.
-pub(crate) fn pick<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<Program<'f>, CliError> {
+/// kept in `frame`, under cargo's feature flags `features` ([`choose`]).
+pub(crate) fn pick<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, features: crate::graph::GraphAsk<'_>, frame: &'f Frame) -> Result<Program<'f>, CliError> {
     let cx = cx.span("blaze run: which program");
     with_layout(&cx, root, "", frame, |units, root_text| {
-        let (member, bin) = choose(units, root_text, select, frame).map_err(CliError::RunPackage)?;
+        let (member, bin) = choose(units, root_text, select, features, frame).map_err(CliError::RunPackage)?;
         let manifest = units.manifests.get(member.manifest.0 as usize).ok_or(CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
         let edition = match member.edition.blaze {
             Some(blaze) => blaze.manifest(),
@@ -1068,7 +1216,7 @@ mod tests {
     /// The choice `select` makes in a simulated checkout of `files` (path, text), its texts
     /// copied out of the command's frame.
     fn picked(files: &[(&str, &str)], select: Select<'_>) -> Result<(std::string::String, std::string::String, std::string::String), PickError> {
-        checkout(files, |cx, root| match pick(cx, root, select, cx.frame()) {
+        checkout(files, |cx, root| match pick(cx, root, select, crate::graph::GraphAsk::NONE, cx.frame()) {
             Ok(program) => Ok((program.package.into(), program.manifest.into(), program.root.into())),
             Err(CliError::RunPackage(why)) => Err(why),
             Err(other) => panic!("a refusal that is not the choice's: {other}"),
@@ -1192,6 +1340,70 @@ mod tests {
         assert_eq!(picked(&one, Select::NONE), Ok(triple("app", "app/Cargo.toml", "app/src/main.rs")));
     }
 
+    /// THE BINARY AND ITS FEATURES ARE CARGO'S (each verdict measured with cargo 1.101 on a
+    /// fixture of these manifests): with no `--bin`, `default-run`; several binaries and no
+    /// `default-run` a refusal listing them all, whatever their `required-features`; a binary
+    /// whose `required-features` are off refused naming them (`x` on by `--features x`, `m/x`,
+    /// `--all-features`, or a feature that turns it on); a feature the package lacks, or a
+    /// `<name>/f` of no dependency of it, refused in cargo's words. CONTROL: before, `default-run`
+    /// was ignored (`WhichBin`), `--bin xonly` started a check that found no unit, and an unknown
+    /// feature was a note of the graph's.
+    #[test]
+    fn the_binary_and_its_features_are_cargos() {
+        let m = std::format!("{}\n[features]\nx = []\ny = [\"x\"]\n\n[[bin]]\nname = \"plain\"\npath = \"src/main.rs\"\n\n[[bin]]\nname = \"xonly\"\npath = \"src/bin/xonly.rs\"\nrequired-features = [\"x\"]\n", package("m"));
+        let p = package("p").replace("edition", "default-run = \"two\"\nedition");
+        let q = package("q").replace("edition", "default-run = \"zzz\"\nedition");
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"m\", \"p\", \"q\"]\n"),
+            ("m/Cargo.toml", m.as_str()),
+            ("m/src/main.rs", "fn main() {}"),
+            ("m/src/bin/xonly.rs", "fn main() {}"),
+            ("p/Cargo.toml", p.as_str()),
+            ("p/src/bin/one.rs", "fn main() {}"),
+            ("p/src/bin/two.rs", "fn main() {}"),
+            ("q/Cargo.toml", q.as_str()),
+            ("q/src/bin/one.rs", "fn main() {}"),
+            ("q/src/bin/two.rs", "fn main() {}"),
+        ];
+        let with = |select: Select<'_>, features: crate::graph::GraphAsk<'_>| {
+            checkout(&files, |cx, root| match pick(cx, root, select, features, cx.frame()) {
+                Ok(program) => Ok(std::string::String::from(program.root)),
+                Err(CliError::RunPackage(why)) => Err(why),
+                Err(other) => panic!("a refusal that is not the choice's: {other}"),
+            })
+        };
+        let none = crate::graph::GraphAsk::NONE;
+        let on = |features: &'static [&'static str]| crate::graph::GraphAsk { features, ..none };
+        let m_bin = |bin| Select { package: Some("m"), bin: Some(bin), ..Select::NONE };
+        // `default-run`, and `--bin` over it.
+        assert_eq!(with(Select { package: Some("p"), ..Select::NONE }, none), Ok("p/src/bin/two.rs".into()));
+        assert_eq!(with(Select { package: Some("p"), bin: Some("one"), ..Select::NONE }, none), Ok("p/src/bin/one.rs".into()));
+        assert!(matches!(with(Select { package: Some("q"), ..Select::NONE }, none), Err(PickError::DefaultRunMissing { .. })));
+        // Several binaries, no `default-run`: both listed, `xonly` too, with or without `x`.
+        for features in [none, on(&["x"])] {
+            let Err(PickError::WhichBin { bins, .. }) = with(Select { package: Some("m"), ..Select::NONE }, features) else { panic!("which binary") };
+            assert_eq!(bins.len(), 2);
+        }
+        // `required-features`.
+        let refused = with(m_bin("xonly"), none);
+        assert_eq!(refused, Err(PickError::RequiresFeatures { bin: owned("xonly"), package: owned("m"), missing: strings(&["x"]) }));
+        let words = refused.err().map(|why| why.to_string()).unwrap_or_default();
+        assert_eq!(words, "target `xonly` in package `m` requires the features: `x`\nConsider enabling them by passing, e.g., `--features=\"x\"` (run_package.rs)");
+        for features in [on(&["x"]), on(&["m/x"]), on(&["y"]), crate::graph::GraphAsk { all_features: true, ..none }] {
+            assert_eq!(with(m_bin("xonly"), features), Ok("m/src/bin/xonly.rs".into()), "{features:?}");
+        }
+        // A feature the package lacks, and a `<name>/f` of no dependency of it.
+        let refused = with(m_bin("plain"), on(&["nope"]));
+        assert_eq!(refused, Err(PickError::NoSuchFeature { package: owned("m"), feature: owned("nope") }));
+        assert_eq!(refused.err().map(|why| why.to_string()).unwrap_or_default(), "the package 'm' does not contain this feature: nope (run_package.rs)");
+        assert_eq!(with(m_bin("plain"), on(&["p/x"])), Err(PickError::NoSuchFeature { package: owned("m"), feature: owned("p/x") }));
+        // The selection's check (`check`, `test`): a feature one selected package has passes.
+        let selection = |packages: Option<&[&str]>, features| checkout(&files, |cx, root| selection_features(cx, root, packages, features, cx.frame()).map_err(|error| error.to_string()));
+        assert_eq!(selection(None, on(&["x"])), Ok(()));
+        assert_eq!(selection(Some(&["p"]), on(&["x"])), Err("the package 'p' does not contain this feature: x (run_package.rs)".into()));
+        assert_eq!(selection(Some(&["p", "q"]), on(&["x"])), Err("none of the selected packages contains these features: x (run_package.rs)".into()));
+    }
+
     /// `--bin` picks among a package's binaries; with none named, several are refused by name;
     /// with no `-p` it finds the one member holding a binary of that name.
     #[test]
@@ -1284,7 +1496,7 @@ mod tests {
                 let here = Select { member: located.member, ..Select::NONE };
                 let tested = test_packages(cx, &located.root, here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
                 assert_eq!(tested.as_slice(), ["a"]);
-                let program = pick(cx, &located.root, here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
+                let program = pick(cx, &located.root, here, crate::graph::GraphAsk::NONE, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
                 assert_eq!((program.package, program.manifest, program.root, program.edition), ("a", "a/Cargo.toml", "a/src/main.rs", "2021"));
             }
             // The start folder is the root: no member, the virtual root's defaults (both).
@@ -1294,7 +1506,7 @@ mod tests {
             assert_eq!(tested.as_slice(), ["a", "b"]);
             // Control: the member's folder as the checkout itself.
             let alone = fs.root().subdir(&Path::new("a").expect("a path"));
-            match pick(cx, &alone, Select::NONE, cx.frame()) {
+            match pick(cx, &alone, Select::NONE, crate::graph::GraphAsk::NONE, cx.frame()) {
                 Err(CliError::Program(crate::ManifestRefused { why })) => assert!(why.contains("does not offer it"), "{why}"),
                 Err(other) => panic!("the member read alone is refused by its layout, not: {other}"),
                 Ok(program) => panic!("the member read alone was chosen: {program:?}"),
@@ -1399,7 +1611,7 @@ mod tests {
                 other => panic!("an unknown `-p` is refused by name: {:?}", other.map(|names| names.len())),
             }
             let two = Select { package: Some("b"), ..asked(&["a", "b"]) };
-            assert!(matches!(pick(cx, &root, two, cx.frame()), Err(CliError::RunPackage(PickError::SeveralPackages { .. }))));
+            assert!(matches!(pick(cx, &root, two, crate::graph::GraphAsk::NONE, cx.frame()), Err(CliError::RunPackage(PickError::SeveralPackages { .. }))));
             // A member folder no member is at is refused with the members.
             assert!(matches!(
                 test_packages(cx, &root, Select { member: "c", ..Select::NONE }, cx.frame()),
