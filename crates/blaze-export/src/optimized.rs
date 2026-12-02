@@ -56,7 +56,7 @@
 use blaze_code::a64::{ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
-use blaze_code::record::{CodeRecord, CodeView, OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
+use blaze_code::record::{Arch, CodeRecord, CodeView, OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::unwind::{self, Row, Unwind};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
@@ -145,6 +145,10 @@ impl LayoutMember for Member02<'_> {
     }
     fn traps(&self) -> usize {
         self.record.traps()
+    }
+    /// A `bzcode02` record's relocations are AArch64's (`Branch26`, the `adrp` pages).
+    fn arch(&self) -> Arch {
+        Arch::Arm64
     }
     fn is_made_start(&self) -> bool {
         self.tier.is_none()
@@ -304,6 +308,9 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     if platform == Platform::Wasm64 {
         return Err(ExportError::Wasm64RequiresWasmProgram);
     }
+    if platform == Platform::LinuxX86_64 {
+        return Err(ExportError::Arm64Only { what: "the `bzcode02` export (its relocations are AArch64's)", platform });
+    }
     let has = |symbol: Symbol| program.functions.iter().any(|f| f.symbol == symbol);
     let main = main_of(program.entry);
     if !matches!(program.entry, Entry::Hosted { .. }) && !has(main) {
@@ -336,8 +343,8 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     }
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan(), 0u64),
-        Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
+        Platform::LinuxArm64 => (elf::plan(Arch::Arm64), elf::arm64_tls_root(elf::TLS_ROOT_OFFSET).map_err(ExportError::Native)?),
+        Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("refused above"),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, mod_init_fn: start.tls_init, initial_root });
     let rows = rows_of(&members, alloc);
@@ -353,7 +360,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let identity = match platform {
         Platform::MacosArm64 => macho::write(&laid, &eh, program.name, &seed, out, alloc)?,
         Platform::LinuxArm64 => elf::write(&laid, &eh, &seed, out, alloc)?,
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
+        Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("refused above"),
     };
     let (mut functions, mut folded, mut fast, mut optimized, mut made_count) = (0u32, 0u32, 0u32, 0u32, 0u32);
     for p in laid.placed.iter() {

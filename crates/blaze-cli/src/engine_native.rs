@@ -573,14 +573,14 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
     let described = descriptor.words > 0 || descriptor.inits > 0 || descriptor.pointers > 0;
     let holds = match platform {
         Platform::MacosArm64 => described || macho_holds_native(payload).map_err(refused)?,
-        Platform::LinuxArm64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
     };
     if !holds {
         return Ok(None);
     }
     let shadows_pure = match platform {
         Platform::MacosArm64 => macho_exports_pure_symbol(payload),
-        Platform::LinuxArm64 => elf_exports_pure_symbol(payload),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => elf_exports_pure_symbol(payload),
     };
     let load_mode = if descriptor.inits > 0 || shadows_pure {
         NativeLoadMode::Eager
@@ -702,13 +702,6 @@ pub(crate) struct ScriptIn<'a> {
     pub(crate) payload: &'a [u8],
 }
 
-/// The image's platform as one byte of the key.
-fn platform_code(platform: Platform) -> u8 {
-    match platform {
-        Platform::MacosArm64 => 0,
-        Platform::LinuxArm64 => 1,
-    }
-}
 
 /// The store key of the native image linking `crates` (content-addressed by native link inputs
 /// alone, before the work): excludes the program's identity and pure-Rust crates with empty link
@@ -717,7 +710,7 @@ fn platform_code(platform: Platform) -> u8 {
 /// whose stubs state the libraries' install names.
 pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
-    h.update(&[platform_code(platform)]).update(&producer.id().0);
+    h.update(&[platform.key_byte()]).update(&producer.id().0);
     let contributing = crates.iter().filter(|c| contributes_native(c)).count();
     h.update(&u64::try_from(contributing).unwrap_or(u64::MAX).to_le_bytes());
     for (idx, c) in crates.iter().enumerate() {
@@ -806,7 +799,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
             }
         },
-        Platform::LinuxArm64 => (None, crate::native_runner_c::TargetSdk::LinuxHost),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => (None, crate::native_runner_c::TargetSdk::LinuxHost),
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
@@ -1111,7 +1104,7 @@ pub(crate) fn image_in<'w>(
     let sdk = match (platform, sdk) {
         (Platform::MacosArm64, Some(sdk)) => Some(sdk),
         (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
-        (Platform::LinuxArm64, _) => None,
+        (Platform::LinuxArm64 | Platform::LinuxX86_64, _) => None,
     };
     let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
     let record_name = Name::new(Kind::Native, key.0);
@@ -1408,7 +1401,7 @@ mod tests {
     fn sdk_key(f: &Fixture) -> Option<blaze_apple_sdk::SdkId> {
         match f.platform {
             Platform::MacosArm64 => Some(f.sdk.identity()),
-            Platform::LinuxArm64 => None,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
         }
     }
 

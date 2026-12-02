@@ -3,7 +3,7 @@
 //! runs left. Everything here is borrowed: the caller holds the records (read in place from the
 //! store) and the export keeps nothing.
 
-use blaze_code::record::{CodeView, Symbol, Target};
+use blaze_code::record::{Arch, CodeView, Symbol, Target};
 use blaze_native::image::Image;
 
 /// The tier a function's record was made at. The frame (bottom.md, section 11) says an export is
@@ -115,17 +115,28 @@ pub enum Platform {
     MacosArm64,
     /// ELF `ET_DYN` (PIE), AArch64, glibc's dynamic loader.
     LinuxArm64,
+    /// ELF `ET_DYN` (PIE), x86-64, glibc's dynamic loader.
+    LinuxX86_64,
     /// WebAssembly 64-bit linear memory (`memory64`, Wasmtime 64) over Blaze's sans-IO ring ABI.
     Wasm64,
 }
 
 impl Platform {
     /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux and Wasm64
-    /// 64 KiB (arm64 max kernel page / WebAssembly page size).
+    /// 64 KiB (arm64's largest kernel page, a multiple of x86-64's 4 KiB; WebAssembly's page).
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
-            Platform::LinuxArm64 | Platform::Wasm64 => 0x1_0000,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => 0x1_0000,
+        }
+    }
+
+    /// The architecture of the code the file holds; `None` for Wasm64, which holds no record's.
+    pub fn arch(self) -> Option<Arch> {
+        match self {
+            Platform::MacosArm64 | Platform::LinuxArm64 => Some(Arch::Arm64),
+            Platform::LinuxX86_64 => Some(Arch::X86_64),
+            Platform::Wasm64 => None,
         }
     }
 }

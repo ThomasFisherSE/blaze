@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use blaze_code::record::Symbol;
+use blaze_code::record::{Arch, Symbol};
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::Region as NativeRegion;
 use blaze_own::{AVec, Alloc, Vec};
@@ -85,6 +85,7 @@ impl Exported {
         let form = match self.platform {
             Platform::MacosArm64 => "Mach-O for arm64 macOS, signed ad hoc",
             Platform::LinuxArm64 => "ELF for arm64 Linux",
+            Platform::LinuxX86_64 => "ELF for x86-64 Linux",
             Platform::Wasm64 => "WebAssembly memory64 for Wasmtime 64 (blaze_host_v1)",
         };
         write!(f, "wrote {} bytes ({form}), {} C names bound at start, identity ", self.len, self.imports)?;
@@ -160,6 +161,13 @@ pub fn export_par<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
+        // blaze-native's x86-64 image names libraries alone (its `Platform::LinuxX86_64`).
+        (Some(image), Platform::LinuxX86_64) => {
+            if image.platform != NativePlatform::LinuxX86_64 {
+                return Err(ExportError::Native(MergeError::Platform));
+            }
+            Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
+        }
     };
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64),
@@ -167,7 +175,13 @@ pub fn export_par<'a, R: ExportRunner>(
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             let has_inits = natives.as_ref().is_some_and(|(image, _)| image.region(NativeRegion::Inits).is_some_and(|r| r.len > 0));
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for(libs, has_inits), root_off | blaze_code::tls::ROOT_OWN)
+            (elf::plan_for(Arch::Arm64, libs, has_inits), elf::arm64_tls_root(root_off).map_err(ExportError::Native)?)
+        }
+        Platform::LinuxX86_64 => {
+            let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            // An x86-64 image holds no C thread-local and no initializer (it is libraries alone),
+            // so `PT_TLS` is `ROOT`'s alone and the root is below `%fs:0` by its own room.
+            (elf::plan_for(Arch::X86_64, libs, false), elf::X64_TLS_ROOT)
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
@@ -194,7 +208,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let merged = match natives {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge_elf(&laid, image, program.exports, libraries, alloc).map_err(ExportError::Native)?),

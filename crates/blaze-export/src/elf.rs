@@ -1,8 +1,8 @@
-//! The ELF writer: a laid-out program as one AArch64 Linux executable, position-independent
-//! (`ET_DYN` with `DF_1_PIE`), started by glibc's dynamic loader, which binds its C names and
-//! applies its relocations before `_start`. Structures: the System V gABI and its AArch64
-//! supplement (`Elf64_Ehdr`, `Elf64_Phdr`, `Elf64_Dyn`, `Elf64_Sym`, `Elf64_Rela`, the SysV hash
-//! table; `R_AARCH64_RELATIVE` 1027, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_ABS64` 257), and
+//! The ELF writer: a laid-out program as one AArch64 or x86-64 Linux executable,
+//! position-independent (`ET_DYN` with `DF_1_PIE`), started by glibc's dynamic loader, which
+//! binds its C names and applies its relocations before `_start`. Structures: the System V gABI
+//! and its AArch64 and x86-64 supplements (`Elf64_Ehdr`, `Elf64_Phdr`, `Elf64_Dyn`, `Elf64_Sym`,
+//! `Elf64_Rela`, the SysV hash table; each machine's relocation kinds in [`ElfMachine`]), and
 //! glibc's `<elf.h>` for the GNU program headers and `DT_FLAGS_1`.
 //!
 //! The file has no section headers: a loader reads program headers only.
@@ -14,11 +14,15 @@
 //! | data | writable statics, zeroed ones past the file bytes | rw- |
 //! | meta | `.dynsym`, `.dynstr`, the SysV hash, `.rela.dyn` | r-- |
 //!
+//! x86-64's thread-locals are variant II ([`X64_TLS_ROOT`]); a native image is AArch64's alone
+//! (blaze-native lays none for x86-64), so an x86-64 file with one is refused by the export.
+//!
 //! Facts marked "to verify" (by the Linux run test, not written yet: the host test is macOS's):
 //! glibc's `ld.so` accepts the dynamic section's tables in a load after the data; an
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+use blaze_code::record::Arch;
 use blaze_ids::Hasher;
 use blaze_native::image::{Image, Region};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -37,9 +41,62 @@ pub(crate) const PHDR: u64 = 56;
 /// Every program header at the most: PHDR, INTERP, NOTE, up to six LOADs (text, const, data,
 /// native text, native data, meta), DYNAMIC, TLS, GNU_RELRO, GNU_EH_FRAME, GNU_STACK.
 const MAX_PHDRS: u64 = 14;
-const INTERP: &str = "/lib/ld-linux-aarch64.so.1";
 const INTERP_AT: u64 = EHDR + PHDR * MAX_PHDRS;
-const NOTE_AT: u64 = (INTERP_AT + INTERP.len() as u64 + 1 + 3) & !3;
+/// The interpreter's room: the longer of the two paths and its NUL, so the code starts at one
+/// offset for both machines.
+const INTERP_ROOM: u64 = max(AARCH64.interp.len(), X86_64.interp.len()) as u64 + 1;
+const NOTE_AT: u64 = (INTERP_AT + INTERP_ROOM + 3) & !3;
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+/// What the file says of its machine: `e_machine`, the dynamic loader's path, and the
+/// relocation kinds the loader applies (each supplement's numbers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ElfMachine {
+    pub(crate) em: u16,
+    pub(crate) interp: &'static str,
+    pub(crate) relative: u64,
+    pub(crate) glob_dat: u64,
+    pub(crate) abs64: u64,
+    pub(crate) tp_off64: u64,
+    pub(crate) tls_desc: u64,
+}
+
+/// ELF for the Arm 64-bit Architecture (AArch64), 5.7: `EM_AARCH64` 183; `R_AARCH64_ABS64`
+/// 257, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_RELATIVE` 1027, `R_AARCH64_TLS_TPREL64` 1030,
+/// `R_AARCH64_TLSDESC` 1031.
+pub(crate) const AARCH64: ElfMachine = ElfMachine {
+    em: 183,
+    interp: "/lib/ld-linux-aarch64.so.1",
+    relative: 1027,
+    glob_dat: 1025,
+    abs64: 257,
+    tp_off64: 1030,
+    tls_desc: 1031,
+};
+
+/// System V AMD64 psABI 4.4 (table 4.9) and 5.2.1: `EM_X86_64` 62; `R_X86_64_64` 1,
+/// `R_X86_64_GLOB_DAT` 6, `R_X86_64_RELATIVE` 8, `R_X86_64_TPOFF64` 18, `R_X86_64_TLSDESC` 36;
+/// the loader `/lib64/ld-linux-x86-64.so.2`.
+pub(crate) const X86_64: ElfMachine = ElfMachine {
+    em: 62,
+    interp: "/lib64/ld-linux-x86-64.so.2",
+    relative: 8,
+    glob_dat: 6,
+    abs64: 1,
+    tp_off64: 18,
+    tls_desc: 36,
+};
+
+/// The machine of `arch`'s code.
+pub(crate) const fn machine(arch: Arch) -> ElfMachine {
+    match arch {
+        Arch::Arm64 => AARCH64,
+        Arch::X86_64 => X86_64,
+    }
+}
 /// `Elf64_Nhdr` (namesz, descsz, type), "GNU\0", a 16-byte id.
 const NOTE_LEN: u64 = 12 + 4 + 16;
 pub const TEXT_AT: u64 = (NOTE_AT + NOTE_LEN + 15) & !15;
@@ -88,11 +145,6 @@ const DF_1: u64 = 0x1 | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
 const DYN_COUNT: u64 = 14;
 
-pub(crate) const R_AARCH64_ABS64: u64 = 257;
-pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
-pub(crate) const R_AARCH64_RELATIVE: u64 = 1027;
-const R_AARCH64_TLS_TPREL64: u64 = 1030;
-const R_AARCH64_TLSDESC: u64 = 1031;
 /// `STB_GLOBAL << 4 | STT_FUNC`.
 const GLOBAL_FUNC: u8 = 0x12;
 const STB_GLOBAL: u8 = 1;
@@ -102,18 +154,44 @@ const STT_NOTYPE: u8 = 0;
 pub(crate) const LIBC: &str = "libc.so.6";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
-/// The layout plan an ELF file with no native image needs: the dynamic section heads the const region.
-pub fn plan() -> Plan {
-    plan_for(None, false)
+/// The layout plan an ELF file of `arch`'s code with no native image needs: the dynamic section
+/// heads the const region.
+pub fn plan(arch: Arch) -> Plan {
+    plan_for(arch, None, false)
 }
 
 /// The layout plan for an ELF file with an optional merged native image: reserves room at the head
 /// of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+pub fn plan_for(arch: Arch, native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
-    Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16 }
+    Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16, arch }
+}
+
+/// The descriptor's `root` (blaze-code tls.rs) of an x86-64 executable with no native C TLS:
+/// x86-64 places the TLS blocks BELOW the thread pointer (variant II; Drepper, "ELF Handling
+/// For Thread-Local Storage" 3.4.6), the executable's first, ending at `%fs:0`, so `ROOT`
+/// (byte 0 of a `PT_TLS` of [`TLS_ROOT_MEMSZ`] bytes at [`TLS_ROOT_ALIGN`]) is at
+/// `%fs:0 - up(8, 16)`, glibc's `_dl_determine_tlsoffset` for `TLS_TCB_AT_TP`. The word is
+/// blaze-code's Linux form of that negative offset ([`blaze_code::tls::own_root`]), which
+/// blaze-emit's access sequence (pass_x64/mem.rs) sign-extends from bit 62.
+pub(crate) const X64_TLS_ROOT: u64 = {
+    let below = (TLS_ROOT_MEMSZ + TLS_ROOT_ALIGN - 1) & !(TLS_ROOT_ALIGN - 1);
+    match blaze_code::tls::own_root(-(below as i64)) {
+        Some(word) => word,
+        None => panic!("a 16-byte offset fits 63 bits"),
+    }
+};
+
+/// The descriptor's `root` of an AArch64 executable whose `ROOT` is `offset` bytes above
+/// `tpidr_el0` ([`tls_root_offset`]): blaze-code's Linux form, or the offset refused by name
+/// when it does not fit 63 bits.
+pub(crate) fn arm64_tls_root(offset: u64) -> Result<u64, MergeError> {
+    i64::try_from(offset)
+        .ok()
+        .and_then(blaze_code::tls::own_root)
+        .ok_or(MergeError::TooLarge { what: "the thread-local root's offset from the thread pointer (63 bits)", len: offset })
 }
 
 /// Computes the `tpidr_el0`-relative byte offset of Rust's 8-byte `ROOT` pointer in the
@@ -224,6 +302,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
     let t_write = runner.now_ns();
+    let machine = machine(laid.arch);
     // Program imports defined by the native image — plus ELF linker-synthesized symbols such as
     // `__dso_handle` (the image's ELF header at vaddr 0, matching crtbegin.o / lld's
     // `ElfSym::__dso_handle`) — become `R_AARCH64_RELATIVE` and leave `.dynsym`.
@@ -335,19 +414,19 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_end = laid.got_at + 8 * u64_of(laid.imports.len(), "program GOT length")?;
     let mut relative = 0u64;
-    // All `R_AARCH64_RELATIVE` entries first (`DT_RELACOUNT`), program then native (sorted).
+    // All `RELATIVE` entries first (`DT_RELACOUNT`), program then native (sorted).
     for f in laid.fixups.iter() {
         match f.to {
             FixTo::Rebase { target } => {
                 bytes::u64(&mut meta, f.at);
-                bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                bytes::u64(&mut meta, machine.relative);
                 bytes::u64(&mut meta, target);
                 relative += 1;
             }
             FixTo::Bind { import } => {
                 if let Some(target) = direct(import) {
                     bytes::u64(&mut meta, f.at);
-                    bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                    bytes::u64(&mut meta, machine.relative);
                     bytes::u64(&mut meta, target);
                     relative += 1;
                 }
@@ -357,7 +436,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
             bytes::u64(&mut meta, at);
-            bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+            bytes::u64(&mut meta, machine.relative);
             bytes::u64(&mut meta, target);
             relative += 1;
         }
@@ -367,7 +446,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         if let FixTo::Bind { import } = f.to
             && direct(import).is_none()
         {
-            let kind = if f.at >= laid.got_at && f.at < got_end { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+            let kind = if f.at >= laid.got_at && f.at < got_end { machine.glob_dat } else { machine.abs64 };
             let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
             let Some(&row) = row_of.get(idx) else {
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
@@ -383,17 +462,17 @@ pub fn write_native_par<'a, R: ExportRunner>(
             bytes::u64(&mut meta, r.at);
             match r.kind {
                 ElfRelaKind::Import { import, addend, got } => {
-                    let kind = if got && addend == 0 { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+                    let kind = if got && addend == 0 { machine.glob_dat } else { machine.abs64 };
                     let sym = native_sym_base + u64::from(import);
                     bytes::u64(&mut meta, (sym << 32) | kind);
                     meta.extend_from_slice(&addend.to_le_bytes());
                 }
                 ElfRelaKind::TlsDesc { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLSDESC);
+                    bytes::u64(&mut meta, machine.tls_desc);
                     bytes::u64(&mut meta, offset);
                 }
                 ElfRelaKind::TlsTpRel { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLS_TPREL64);
+                    bytes::u64(&mut meta, machine.tp_off64);
                     bytes::u64(&mut meta, offset);
                 }
             }
@@ -487,7 +566,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let phnum = MAX_PHDRS - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
     bytes::u16(out, 3); // ET_DYN
-    bytes::u16(out, 183); // EM_AARCH64
+    bytes::u16(out, machine.em);
     bytes::u32(out, 1); // EV_CURRENT
     bytes::u64(out, laid.entry);
     bytes::u64(out, EHDR); // e_phoff
@@ -500,7 +579,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     bytes::u16(out, 0); // e_shnum
     bytes::u16(out, 0); // e_shstrndx
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
-    let interp_len = u64_of(INTERP.len(), "PT_INTERP")? + 1;
+    let interp_len = u64_of(machine.interp.len(), "PT_INTERP")? + 1;
     phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
     phdr(out, PT_NOTE, PF_R, NOTE_AT, NOTE_AT, NOTE_LEN, NOTE_LEN, 4);
     // The executable load holds the code and, after it, the unwind tables (eh_out.rs).
@@ -529,7 +608,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         return Err(ExportError::Remeasured { what: "the ELF program headers", measured: EHDR + phnum * PHDR, written: ph_written });
     }
     out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
-    out.extend_from_slice(INTERP.as_bytes());
+    out.extend_from_slice(machine.interp.as_bytes());
     out.push(0);
     out.resize(usize_of(NOTE_AT, "NOTE_AT")?, 0);
     bytes::u32(out, 4); // namesz

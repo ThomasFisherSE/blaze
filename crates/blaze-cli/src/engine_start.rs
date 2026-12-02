@@ -934,11 +934,7 @@ fn native_empty_memo_key(
     crates: &[(blaze_id::CrateItemKey, &str, Key, Option<(blaze_drive::Name, Key, ContentId)>)],
 ) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(NATIVE_EMPTY_MEMO_DOMAIN);
-    let platform_byte: u8 = match platform {
-        blaze_ladder::native_links::Platform::MacosArm64 => 0,
-        blaze_ladder::native_links::Platform::LinuxArm64 => 1,
-    };
-    h.update(&[platform_byte]).id(producer.id());
+    h.update(&[platform.key_byte()]).id(producer.id());
     match sdk {
         None => {
             h.update(&[0]);
@@ -1035,7 +1031,7 @@ pub(crate) fn native_image_for_cached<'r>(
         let platform = crate::native_image::platform()?;
         let sdk = match platform {
             blaze_ladder::native_links::Platform::MacosArm64 => Some(standing.resolve_sdk(cx).ok()?.identity()),
-            blaze_ladder::native_links::Platform::LinuxArm64 => None,
+            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => None,
         };
         let first = closure.first()?;
         let root = (0..list.len()).find(|&r| list.key(r) == first.key)?;

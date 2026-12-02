@@ -195,6 +195,9 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::elf::read(bytes, alloc)
         }
+        // The layout applies AArch64's relocations alone (layout.rs): an x86-64 object is
+        // refused before anything of it is laid out.
+        Platform::LinuxX86_64 => Err(ReadError::Unsupported { what: "an x86-64 relocatable object (blaze-native lays out AArch64 objects alone)", value: 62, at: 18 }),
     }
 }
 

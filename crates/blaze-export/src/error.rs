@@ -6,11 +6,12 @@ use core::fmt;
 use blaze_code::eh::EhError;
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
-use blaze_code::record::{RecordError, Symbol, Target};
+use blaze_code::record::{Arch, RecordError, Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
 use blaze_native::unwind::UnwindInfoError;
 
+use crate::input::Platform;
 use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,6 +99,10 @@ pub enum ExportError {
     NativeUnwind { error: UnwindInfoError },
     /// `Platform::Wasm64` takes Wasm64 IR via [`crate::wasm64::export_wasm64`], not AArch64 machine code records.
     Wasm64RequiresWasmProgram,
+    /// Function `symbol`'s record holds `record`'s code, and the file is `file`'s.
+    Arch { symbol: Symbol, record: Arch, file: Arch },
+    /// `what` writes AArch64 files alone, and `platform` is another's.
+    Arm64Only { what: &'static str, platform: Platform },
 }
 
 impl From<ImageError> for ExportError {
@@ -218,6 +223,10 @@ impl fmt::Display for ExportError {
             ExportError::Wasm64RequiresWasmProgram => {
                 write!(f, "export: Platform::Wasm64 takes a Wasm64Program via blaze_export::export_wasm64, not AArch64 code records")
             }
+            ExportError::Arch { symbol, record, file } => {
+                write!(f, "export: function {symbol} holds {} code, and the file is {}'s", record.name(), file.name())
+            }
+            ExportError::Arm64Only { what, platform } => write!(f, "export: {what} writes AArch64 files alone, not {platform:?}"),
         }
     }
 }
