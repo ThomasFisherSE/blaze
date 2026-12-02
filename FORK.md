@@ -173,16 +173,20 @@ Each is a known stop between today and a large Bevy workspace building and runni
    it.
 4. **The optimizing tier.** Every x86-64 record comes from the Reference tier; the x86-64 Sota
    emitter is not used, and there is no inline bulk memory. Too slow for a game.
-5. **A function's address in a static.** Constant evaluation refuses memchr's
-   `static FN: AtomicPtr<()>` ("a pointer used as an integer"), which leaves one unbuilt stub in
-   every release build. It traps only if called.
+5. **x86-64 `asm!` and `xgetbv`.** `__cpuid_count` (inline `asm!`) and the `llvm.x86.xgetbv`
+   intrinsic are not built, so runtime CPU-feature detection (memchr's dispatch, and
+   `is_x86_feature_detected!`) leaves unbuilt stubs that trap when called.
 6. **Features and profiles.** Under `-p`, features are unified across the whole workspace,
    unlike cargo; dev-dependency features leak into `build` and `run`; `opt-level` and the other
    codegen profile keys are dropped without a note.
 7. **A failed run kept as a pass.** After a transient failure (io_uring ENOMEM) an incomplete
    answer was saved and stood as a certificate on every later run of the same ask;
    `blaze clean .` does not clear it.
-8. **Smaller:** the build script of a member that calls git reruns on every command; the native
+8. **Cleanup against a running command.** A command can race the background `blaze gc`: its
+   commit is refused when a sweep slice replaced a record its root names (rc 125; a rerun
+   passes). After one such sweep, `blaze run` in that checkout kept reporting "check is
+   incomplete" while `blaze check` was fine. Repro script: `$BF/logs/consteval/revert-gc.sh`.
+9. **Smaller:** the build script of a member that calls git reruns on every command; the native
    build-script runner ignores `BLAZE_SANDBOX`; reverting an edit recompiled the function once;
    cargo's `[lints]` levels are not applied; `check` cannot start inside a member folder.
 
@@ -219,6 +223,9 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/consteval-simd-splat` (from `fork-base`) | Const eval of `simd_splat` (`Simd::ZERO`, which hashbrown's `HashMap` reaches on x86). | yes | `simd_splat_fills_every_lane` |
 | `patch/feature-selection` (on `check-package-selection`) | `--features`/`-F`, `--all-features`, `--no-default-features` were refused on every command. They now apply to the selected packages and are hashed into the graph's ask and the stored answer's root name. Unification is still whole-workspace under `-p`, unlike cargo. | yes | `blaze-unit-graph`, `blaze-cli-spec`, `blaze-cli` |
 | `patch/debug-assertions-by-profile` (on `toolchain-file-notice`; contains a merge of `feature-selection`) | `cfg(debug_assertions)` was on for every unit in every profile. Now on in dev, off in release, with the root `[profile.dev]`/`[profile.release]` setting honoured. Host units and std keep it on. | yes, after `feature-selection` | `blaze-manifest`, `blaze-unit-graph` `unit_cfgs` |
+| `patch/consteval-pointer-values` (from `fork-base`) | A fn item cast to a raw pointer in a constant (`static FN: AtomicPtr<()> = AtomicPtr::new(f as *mut ())`, memchr's dispatch) was refused as "a pointer used as an integer". It is now one relocated word. | yes | `blaze-consteval` `tests/pointer_values.rs` |
+| `patch/code-record-revert-reuse` (from `fork-base`) | A program's root named only the last run's code, so a cleanup sweep deleted an earlier text's records and reverting an edit compiled again. The root now keeps 7 earlier generations. | yes | `store/reach_tests.rs` (simulation, with a planted bug) |
+| `patch/consteval-simd-lanes` (on `consteval-simd-splat`) | Const eval of `simd_extract`/`insert`, lane arithmetic, comparisons and `simd_bitmask`. | yes | `blaze-consteval` `tests/simd_lanes.rs` |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
