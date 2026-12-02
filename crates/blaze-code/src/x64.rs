@@ -91,8 +91,10 @@ pub fn trap_code(code: &[u8], at: usize) -> Option<u32> {
     (bytes[..3] == TRAP_HEAD).then(|| u32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]))
 }
 
-/// Whether the bytes before the field at `at` of `code` are the head `kind` says.
-fn head_is(code: &[u8], at: u64, kind: SiteKind) -> bool {
+/// Whether the bytes before the field at `at` of `code` are the head `kind` says (an AArch64
+/// kind never is): what every completion checks, and a record's check before placement
+/// (blaze-emit record_check.rs `no_address_word`).
+pub fn head_is(code: &[u8], at: u64, kind: SiteKind) -> bool {
     let Ok(at) = usize::try_from(at) else { return false };
     let Some(start) = at.checked_sub(kind.head() as usize) else { return false };
     let Some(head) = code.get(start..at) else { return false };
