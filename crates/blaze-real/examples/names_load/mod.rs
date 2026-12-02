@@ -528,7 +528,7 @@ pub fn load(root: &Path, store: &Path, modules: Option<(&Path, &Path)>, scripts:
         facts.push((id, Package::from_member(m, alloc)));
     }
     let ask: &'static Ask<'static> =
-        leak(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests });
+        leak(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests });
     // The program's panic strategy: tempo's `[profile.dev]` writes no `panic`, and this loader
     // reads no profile, so Rust's default, named (manifest-panic replaces it with the profile's).
     let target: &'static TargetDesc<'static> = leak(mac(alloc, blaze_ladder::run::Panic::Unwind));

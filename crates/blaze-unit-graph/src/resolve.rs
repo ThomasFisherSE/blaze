@@ -500,12 +500,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
             false => [Some(Side::Target), None],
         };
         for &(root, package) in roots.iter() {
+            let selected = ask.selected.has(root);
             for side in sides(package).into_iter().flatten() {
                 let n = node(root, self.fside(side));
-                if !ask.no_default_features && package.feature("default").is_some() {
+                if !(selected && ask.no_default_features) && package.feature("default").is_some() {
                     st.work.push(Work::Value(n, V::Feature("default"), "the command line"));
                 }
-                if ask.all_features {
+                if selected && ask.all_features {
                     for feature in package.features.iter() {
                         st.work.push(Work::Value(n, V::Feature(&feature.name), "--all-features"));
                     }
@@ -515,7 +516,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         for text in ask.features.iter() {
             let mut any = false;
-            for &(root, package) in roots.iter() {
+            for &(root, package) in roots.iter().filter(|&&(root, _)| ask.selected.has(root)) {
                 let value = match text.split_once('/') {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
                     Some((p, _)) => package.deps.iter().any(|d| d.key.as_str() == p).then(|| V::parse(text)),

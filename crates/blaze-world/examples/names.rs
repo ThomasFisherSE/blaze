@@ -1608,7 +1608,7 @@ fn main() {
         members.push((id, Package::from_member(m, g())));
         paths.push(blaze_world::CheckoutPath { id, dir: Box::leak(m.dir.as_str().to_string().into_boxed_str()), kind: blaze_world::PathKind::Member });
     }
-    let ask: &'static Ask<'static> = Box::leak(Box::new(Ask { roots: roots_ids, features: AVec::new_in(g()), all_features: false, no_default_features: false, tests: args.iter().any(|a| a == "--tests") }));
+    let ask: &'static Ask<'static> = Box::leak(Box::new(Ask { roots: roots_ids, features: AVec::new_in(g()), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: args.iter().any(|a| a == "--tests") }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac()));
     let mut res = Resolution::new(lock, target, target, ask, resolver, g());
     for (id, p) in members {
