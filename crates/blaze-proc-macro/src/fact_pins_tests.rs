@@ -11,6 +11,7 @@
 //! `test blaze-proc-macro: exit 0; 4 passed, 0 failed`.
 
 use blaze_build_script::key::CMode;
+use blaze_build_script::sandbox_off::HostTools;
 use blaze_own::AString;
 use blaze_record::Digest;
 
@@ -81,8 +82,8 @@ fn sandbox_off_pkg_config_is_the_hosts_and_keyed_by_its_reply() {
     std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).expect("executable");
     let host = host.to_str().expect("utf-8").to_owned();
 
-    let off = command_spawn_setting("x86_64-unknown-linux-gnu", None, alloc).unwrap_or_else(|e| panic!("{e}"));
-    let on = command_spawn_setting("x86_64-unknown-linux-gnu", Some(&host), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let off = command_spawn_setting("x86_64-unknown-linux-gnu", HostTools::default(), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let on = command_spawn_setting("x86_64-unknown-linux-gnu", HostTools { pkg_config: Some(&host), ld: false }, alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_ne!(on, off);
 
     let script_on = script(CMode::Deferred, None, on.clone());
@@ -154,7 +155,7 @@ fn fact_pins_reads_are_answered_again_under_todays_pins() {
 #[test]
 fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers() {
     let alloc = blaze_own::testing::heap().alloc();
-    let setting = command_spawn_setting("aarch64-unknown-linux-gnu", None, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let setting = command_spawn_setting("aarch64-unknown-linux-gnu", HostTools::default(), alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(setting, linux_pinned_setting("aarch64-unknown-linux-gnu", alloc).unwrap_or_else(|e| panic!("{e}")));
     let script = script(CMode::Deferred, None, setting);
     let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script));
@@ -172,4 +173,54 @@ fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_ve
         panic!("sw_vers answered on Linux");
     };
     assert!(stop.0.contains("no Apple userland"), "{}", stop.0);
+}
+
+/// `BLAZE_SANDBOX=off:ld` (host_link.rs): a wasm script's link probe, libudev-sys's shape (a
+/// snippet calling a C function, compiled and linked), is decided from this machine's
+/// libraries: a function its libc defines links (exit 0), one no library defines does not (exit
+/// 1, the linker's words); the read is the whole probe under `ld-host`, decided again equal by
+/// the lookup, and with the opt-out off it has no answer now. Off, the probe is refused naming
+/// the opt-out; a `-L` into the sandbox's own `OUT_DIR` is refused on. Reads this machine's
+/// glibc and GCC folders, as the opt-out does.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn sandbox_off_ld_decides_a_link_probe_from_this_machines_libraries() {
+    use blaze_build_script::{probe::Row, probe_ask::ships_key};
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    let alloc = blaze_own::testing::heap().alloc();
+    let off = command_spawn_setting(TARGET, HostTools::default(), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let on = command_spawn_setting(TARGET, HostTools { pkg_config: None, ld: true }, alloc).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(on, off, "the opt-out is in the executor's identity");
+    // The script on this target, with the pinned std the compile half needs.
+    let linux = |setting: SpawnSetting| {
+        let mut one = (*script(CMode::Deferred, None, setting)).clone();
+        one.target = TARGET.to_owned();
+        one.host = TARGET.to_owned();
+        one.table = std::sync::Arc::new(std::vec![Row { key: ships_key(TARGET, "std"), accepted: true }]);
+        std::sync::Arc::new(one)
+    };
+    let line = ["rustc", "-", "--crate-name", "probe", "--out-dir", "/out"];
+    let libc: &[u8] = b"extern \"C\" { fn getpid(); } fn main() { unsafe { getpid(); } }";
+    let nowhere: &[u8] = b"extern \"C\" { fn blaze_defined_nowhere(); } fn main() { unsafe { blaze_defined_nowhere(); } }";
+
+    let mut sandbox = ScriptSandbox::new(linux(off.clone()));
+    let Err(stop) = sandbox.spawn(&shim(&line, false, &[], None, libc, [2, 2])) else { panic!("decided with the opt-out off: {:?}", sandbox.reply) };
+    assert!(stop.0.contains("BLAZE_SANDBOX=off:ld"), "the refusal names the opt-out: {}", stop.0);
+
+    let mut sandbox = ScriptSandbox::new(linux(on.clone()));
+    sandbox.spawn(&shim(&line, false, &[], None, libc, [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
+    assert_eq!(reply(&sandbox.reply).0, 0, "this machine's libc defines getpid");
+    let read = sandbox.reads.iter().find(|read| read.subject.starts_with("ld-host\n")).unwrap_or_else(|| panic!("the host read: {:?}", sandbox.reads)).clone();
+    assert_eq!(read.subject, "ld-host\nx86_64-unknown-linux-gnu\n0\n0\n1\ngetpid");
+    assert_eq!(fact_now(&read.subject, on.pins.as_ref(), alloc), FactNow::Answer(read.digest), "decided again equal");
+    assert_eq!(fact_now(&read.subject, off.pins.as_ref(), alloc), FactNow::Answer(None), "off: no answer now");
+
+    sandbox.spawn(&shim(&line, false, &[], None, nowhere, [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
+    let (code, _, stderr) = reply(&sandbox.reply);
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stderr).contains("undefined reference to `blaze_defined_nowhere'"), "{}", String::from_utf8_lossy(&stderr));
+
+    let guest = ["rustc", "-", "--out-dir", "/out", "-L", "/out/lib", "-l", "udev"];
+    let Err(stop) = sandbox.spawn(&shim(&guest, false, &[], None, libc, [2, 2])) else { panic!("a guest folder searched on the host") };
+    assert!(stop.0.contains("names the sandbox's tree"), "{}", stop.0);
 }

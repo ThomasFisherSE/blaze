@@ -64,6 +64,7 @@ fn the_shim_takes_the_opt_out() {
         macos_product_version: String::new(),
         macos_build_version: String::new(),
         host_pkg_config,
+        host_ld: false,
     };
 
     // On: the host's reply, given only `PKG_CONFIG_*`; the read is the host subject, and the

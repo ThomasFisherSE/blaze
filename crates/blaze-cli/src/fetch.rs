@@ -251,11 +251,12 @@ pub struct FetchEnv<'f> {
     /// Optional LAN UDP peer-to-peer `.crate` fetch configuration, read at the edge (rule 75:
     /// `BLAZE_NO_LAN_PEER=1` disables it; disabled in offline unit tests).
     pub lan_peer: LanPeerConfig,
-    /// `BLAZE_SANDBOX=off:pkg-config`, read at the edge (rule 75; scripts.rs
-    /// `host_pkg_config_at_edge`): this machine's pkg-config, which answers build scripts'
-    /// `pkg-config` outside the sandbox; `Ok(None)` keeps the sandbox whole; `Err` is why the
-    /// variable is not read, which every build script then fails with.
-    pub host_pkg_config: Result<Option<&'f str>, &'f str>,
+    /// `BLAZE_SANDBOX=off:..`, read at the edge (rule 75; scripts.rs `host_tools_at_edge`): this
+    /// machine's pkg-config, which answers build scripts' `pkg-config` outside the sandbox, and
+    /// whether link probes are decided from this machine's libraries; the default keeps the
+    /// sandbox whole; `Err` is why the variable is not read, which every build script then
+    /// fails with.
+    pub host_tools: Result<blaze_build_script::sandbox_off::HostTools<'f>, &'f str>,
     /// The process's heap, handed from `main` (D102, D120; never reached for deeper): what the
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.

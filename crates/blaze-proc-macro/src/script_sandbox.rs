@@ -1081,6 +1081,19 @@ impl ScriptSandbox {
         Err(self.refuse(Refusal::Path(format!("named /{}, outside {mount} and OUT_DIR ({out_dir})", parts.join("/")))))
     }
 
+    /// Whether `folder` (absolute, as a `-L` names it) is in one of the trees this sandbox serves,
+    /// as [`ScriptSandbox::place`] finds them, recording nothing: the served tree's mount,
+    /// `OUT_DIR` and the folders above it, or a dependency's mount. Such a folder is the guest's,
+    /// never a path of this machine (script_link_probe.rs, `BLAZE_SANDBOX=off:ld`).
+    pub(crate) fn guest_folder(&self, folder: &str) -> bool {
+        let Some(parts) = parts(folder) else { return true };
+        let mount = self.script.root.seen().mount();
+        let out_dir = self.script.out_dir();
+        let out: Vec<&str> = out_dir.split('/').filter(|it| !it.is_empty()).collect();
+        let shared = parts.len().min(out.len());
+        parts.first().is_some_and(|first| mount.strip_prefix('/') == Some(*first)) || (shared > 0 && parts[..shared] == out[..shared]) || self.script.deps.place(&parts, &out).is_some()
+    }
+
     /// `path` named from the descriptor `at`, as a path from the root: the root's descriptor
     /// (wasi-libc passes every absolute path from it) or an open folder's (std names a
     /// `read_dir` entry from its folder's). Any other descriptor is not a folder: ENOTDIR.

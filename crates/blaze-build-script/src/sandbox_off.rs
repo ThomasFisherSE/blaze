@@ -15,6 +15,13 @@
 //! (`-I/usr/include/..`, `-L/usr/lib`), so a record made with it describes this machine. Until
 //! system libraries are served to the sandbox (pinned `.pc` files and their headers), this is
 //! the only way a script that links a system library gets past `pkg-config`.
+//!
+//! `BLAZE_SANDBOX=off:ld` is the same choice for a link probe (a `rustc` try-compile of a
+//! snippet calling a C function, linked against `-l<name>`, crate::probe_link): its link is
+//! decided from this machine's library folders, read in place of the sandbox's (which serve
+//! none), the read's subject the whole probe ([`HOST_LD_HEAD`], probe_link.rs `subject`) and its
+//! digest the reply's, asked again by every later command. Both may be named:
+//! `BLAZE_SANDBOX=off:pkg-config,ld`.
 #![blaze::sans_io]
 
 use blaze_own::{AString, Alloc, String};
@@ -27,23 +34,38 @@ pub const OFF_FOR: &str = "off:";
 
 /// The host programs the opt-out can name: those whose answer a build script reads and that the
 /// sandbox has no deterministic answer for.
-pub const PROGRAMS: &[&str] = &["pkg-config"];
+pub const PROGRAMS: &[&str] = &["pkg-config", "ld"];
 
 /// The head of a host-answered `pkg-config` read's subject.
 pub const HOST_PKG_CONFIG_HEAD: &str = "pkg-config-host";
+
+/// The head of a link probe's read decided from this machine's libraries (`off:ld`).
+pub const HOST_LD_HEAD: &str = "ld-host";
 
 /// What the variable says: the host programs answered unsandboxed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SandboxOff {
     /// `pkg-config` (and `pkgconf`) answered by the host's pkg-config.
     pub pkg_config: bool,
+    /// A link probe's link decided from this machine's library folders.
+    pub ld: bool,
 }
 
 impl SandboxOff {
     /// Whether anything runs outside the sandbox.
     pub fn any(&self) -> bool {
-        self.pkg_config
+        self.pkg_config || self.ld
     }
+}
+
+/// What the command's edge made of the opt-out: the host tools build scripts get, each as the
+/// edge found it (rule 75). The default keeps the sandbox whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct HostTools<'a> {
+    /// `off:pkg-config`: the real path of this machine's pkg-config.
+    pub pkg_config: Option<&'a str>,
+    /// `off:ld`: a link probe is decided from this machine's libraries.
+    pub ld: bool,
 }
 
 /// Why the variable's value is not read: it names what is wrong, and what is accepted.
@@ -60,9 +82,9 @@ pub enum SandboxOffRefused<'v> {
 impl core::fmt::Display for SandboxOffRefused<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SandboxOffRefused::Whole => write!(f, "{VAR}=off: running every build script outside the sandbox is not built; name the host programs to run unsandboxed: {VAR}=off:pkg-config"),
-            SandboxOffRefused::Program { name } => write!(f, "{VAR}: `{name}` is not a host program the opt-out runs (it runs: pkg-config)"),
-            SandboxOffRefused::Malformed { value } => write!(f, "{VAR}=`{value}` is not `off:<program>[,<program>..]` (it runs: pkg-config)"),
+            SandboxOffRefused::Whole => write!(f, "{VAR}=off: running every build script outside the sandbox is not built; name the host programs to run unsandboxed: {VAR}=off:pkg-config,ld"),
+            SandboxOffRefused::Program { name } => write!(f, "{VAR}: `{name}` is not a host program the opt-out runs (it runs: pkg-config, ld)"),
+            SandboxOffRefused::Malformed { value } => write!(f, "{VAR}=`{value}` is not `off:<program>[,<program>..]` (it runs: pkg-config, ld)"),
         }
     }
 }
@@ -79,6 +101,7 @@ pub fn read(value: Option<&str>) -> Result<SandboxOff, SandboxOffRefused<'_>> {
     for name in list.split(',') {
         match name {
             "pkg-config" => off.pkg_config = true,
+            "ld" => off.ld = true,
             "" => return Err(SandboxOffRefused::Malformed { value }),
             name => return Err(SandboxOffRefused::Program { name }),
         }
@@ -102,6 +125,9 @@ pub const PKG_CONFIG_OPT_OUT: &str = pkg_config_opt_out!();
 /// serves no system library, and the opt-out that answers from this machine.
 pub const PINNED_PKG_CONFIG_HINT: &str =
     concat!("blaze: pkg-config is answered in the build-script sandbox from an empty database (no system library is served yet); ", pkg_config_opt_out!(), "\n");
+
+/// What a link probe's refusal adds with `off:ld` unset: the opt-out that decides it.
+pub const LD_OPT_OUT: &str = "BLAZE_SANDBOX=off:ld decides it from this machine's libraries, unsandboxed";
 
 /// Whether `name` (an environment variable's) is one a host `pkg-config` is given: the
 /// `PKG_CONFIG_*` variables the script set, and nothing else of its environment.
@@ -169,14 +195,18 @@ mod tests {
 
     #[test]
     fn the_variable_is_off_only_for_the_programs_it_names() {
-        assert_eq!(read(None), Ok(SandboxOff { pkg_config: false }));
-        assert_eq!(read(Some("")), Ok(SandboxOff { pkg_config: false }));
-        assert_eq!(read(Some("off:pkg-config")), Ok(SandboxOff { pkg_config: true }));
+        assert_eq!(read(None), Ok(SandboxOff { pkg_config: false, ld: false }));
+        assert_eq!(read(Some("")), Ok(SandboxOff { pkg_config: false, ld: false }));
+        assert_eq!(read(Some("off:pkg-config")), Ok(SandboxOff { pkg_config: true, ld: false }));
+        assert_eq!(read(Some("off:ld")), Ok(SandboxOff { pkg_config: false, ld: true }));
+        assert_eq!(read(Some("off:pkg-config,ld")), Ok(SandboxOff { pkg_config: true, ld: true }));
         assert_eq!(read(Some("off")), Err(SandboxOffRefused::Whole));
         assert_eq!(read(Some("off:cmake")), Err(SandboxOffRefused::Program { name: "cmake" }));
         assert_eq!(read(Some("off:")), Err(SandboxOffRefused::Malformed { value: "off:" }));
+        assert_eq!(read(Some("off:ld,")), Err(SandboxOffRefused::Malformed { value: "off:ld," }));
         assert_eq!(read(Some("on")), Err(SandboxOffRefused::Malformed { value: "on" }));
-        assert!(SandboxOffRefused::Whole.to_string().contains("BLAZE_SANDBOX=off:pkg-config"));
+        assert!(SandboxOffRefused::Whole.to_string().contains("BLAZE_SANDBOX=off:pkg-config,ld"));
+        assert!(LD_OPT_OUT.contains("BLAZE_SANDBOX=off:ld"));
     }
 
     #[test]
