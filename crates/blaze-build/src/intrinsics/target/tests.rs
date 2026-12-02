@@ -12,7 +12,7 @@ use std::alloc::Global;
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::eval::{Outcome, Val, run_in};
 use blaze_lir::func::{BlockKind, Conv};
-use blaze_lir::{Builder, Full, Op, Ty};
+use blaze_lir::{Builder, Flags, Full, Op, Ty};
 
 use super::{ALL, Target, build, build_pause, named};
 use crate::BuildError;
@@ -146,9 +146,13 @@ fn x86_intrinsics_are_named_and_build_their_rows() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let (x, y, out) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
-    // `_mm_clmulepi64_si128::<0x111>` passes `IMM8 as u8`: the instruction takes 0x11.
-    let imm = b.iconst(Ty::I64, 0x111);
-    let imm = super::x86_imm(&mut b, imm).expect("a constant immediate");
+    // `_mm_clmulepi64_si128::<0x111>` passes `IMM8 as u8`, a `trunc` of the constant: the
+    // instruction takes 0x11.
+    let wide = b.iconst(Ty::I32, 0x111);
+    let imm = b.convert(Op::Trunc, Flags::NONE, Ty::I8, wide);
+    let imm = super::x86_imm(&mut b, imm).expect("a constant immediate through its cast");
+    let sixty_four = b.iconst(Ty::I64, 0x2_0011);
+    assert!(super::x86_imm(&mut b, sixty_four).is_ok(), "an `i64` constant");
     super::build_x86(&mut b, clmul, &[x, y, imm, out]).expect("pclmulqdq builds");
     assert_eq!(super::x86_imm(&mut b, x), Err("an immediate that is not a constant"));
     assert_eq!(super::build_x86(&mut b, clmul, &[x, y, x, out]), Err("an operand not of the type its intrinsic takes"));
