@@ -6,24 +6,45 @@
 # Usage: ~/dev/blaze/fork/buildslot.sh <command> [args...]
 # Put `timeout` inside (`buildslot.sh timeout 1800 nice -n 19 cargo ...`) so queueing time
 # does not count against it. The slot is released when the command exits, however it exits.
+#
+# Waiters are served oldest first: each takes a numbered ticket, and only the $BUILD_SLOTS
+# oldest live tickets may try for a slot. A ticket whose process has died is dropped.
 set -uo pipefail
 [ $# -gt 0 ] || { echo "usage: $0 <command> [args...]" >&2; exit 2; }
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 locks=$src/.fork/locks
+tickets=$locks/tickets
 slots=${BUILD_SLOTS:-2}
-mkdir -p "$locks"
+mkdir -p "$tickets"
+ticket=$tickets/$(date +%s%N).$$
+: >"$ticket"
+trap 'rm -f "$ticket"' EXIT
 waited=0
-while :; do
-  for i in $(seq 1 "$slots"); do
-    exec 9>>"$locks/slot$i"
-    if flock -n 9; then
-      [ "$waited" -gt 0 ] && echo "buildslot: got slot $i after ${waited}s" >&2
-      "$@" 9>&-   # the command does not inherit the lock: only this shell holds it
-      exit $?
-    fi
-    exec 9>&-
+my_turn() {
+  local n=0 t pid
+  for t in $(ls "$tickets" | sort); do
+    pid=${t##*.}
+    if ! kill -0 "$pid" 2>/dev/null; then rm -f "$tickets/$t"; continue; fi
+    [ "$tickets/$t" = "$ticket" ] && return 0
+    n=$((n + 1))
+    [ "$n" -ge "$slots" ] && return 1
   done
-  [ "$waited" -eq 0 ] && echo "buildslot: both slots busy, waiting" >&2
+  return 0
+}
+while :; do
+  if my_turn; then
+    for i in $(seq 1 "$slots"); do
+      exec 9>>"$locks/slot$i"
+      if flock -n 9; then
+        rm -f "$ticket"
+        [ "$waited" -gt 0 ] && echo "buildslot: got slot $i after ${waited}s" >&2
+        "$@" 9>&-   # the command does not inherit the lock: only this shell holds it
+        exit $?
+      fi
+      exec 9>&-
+    done
+  fi
+  [ "$waited" -eq 0 ] && echo "buildslot: slots busy, waiting in line" >&2
   sleep 10
   waited=$((waited + 10))
 done
