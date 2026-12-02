@@ -1184,459 +1184,6 @@ fn parse_leading_view<'b, 'a>(
     Ok(Some((base, at, units, rest)))
 }
 
-/// Outcome of [`filter_whole_lines_for_scope`]: either the filtered lines and scoped
-/// `bodies_whole` flag ready to certify directly, or the typed reason why the scoped check
-/// should fall through to the phase path.
-enum ScopedWholeLines<'a> {
-    Filtered(crate::engine_lines::Lines<'a>, bool),
-    Skipped(&'static str),
-}
-
-/// Filters a fresh whole-workspace answer's `lines` record down to `check_scope` so a 0-edit
-/// scoped check (`blaze test <pkg>`, `blaze run <bin>`) can certify directly from `whole_root`
-/// without running the engine or rewriting the answer, even when `whole_root` holds warnings,
-/// notes, or errors in unrelated crates.
-///
-/// Returns `Ok(ScopedWholeLines::Filtered(filtered_lines, scoped_bodies_whole))` when every block
-/// in `whole_lines` was deterministically classified as in-scope or out-of-scope; returns
-/// `Ok(ScopedWholeLines::Skipped(why))` naming why on any ambiguity so the caller records it in
-/// `phases` and falls through to the phase path.
-#[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "scoped whole-lines filter: each argument one handle")]
-fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::Sharing>(
-    cx: &Cx,
-    store: &mut crate::store::CommandStore<'m, '_, D, S>,
-    pointer: &crate::engine_answer::Pointer<'_>,
-    leaves: &sweep::Rows<'_>,
-    whole_lines: &crate::engine_lines::Last<'a, '_>,
-    check_scope: CheckScope<'_>,
-    alloc: SharedAlloc<'a>,
-    heap_alloc: blaze_own::Alloc<'static>,
-) -> Result<ScopedWholeLines<'a>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
-    use ScopedWholeLines::{Filtered, Skipped};
-    if !pointer.facts.printed.names {
-        return Ok(Skipped("whole-lines cert skipped: names not printed"));
-    }
-    let Ok(whole_dir) = crate::engine_answer::open_root(cx, store, pointer.root, alloc)? else {
-        return Ok(Skipped("whole-lines cert skipped: root unreadable"));
-    };
-    let graph_key = {
-        let snapshot = store.snapshot_in(alloc)?;
-        let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let Some(header) = stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
-            return Ok(Skipped("whole-lines cert skipped: no unit_graph header"));
-        };
-        let Some(key) = header.record else {
-            return Ok(Skipped("whole-lines cert skipped: no unit_graph record"));
-        };
-        key
-    };
-    let Ok((_view, sections)) = crate::engine_units::stored_graph_at(cx, store, graph_key)? else {
-        return Ok(Skipped("whole-lines cert skipped: unit_graph record unreadable"));
-    };
-    if sections.list.is_empty() {
-        return Ok(Skipped("whole-lines cert skipped: empty crate list"));
-    }
-    let mut list_bytes: SVec<'a, u8> = SVec::with_capacity_in(sections.list.len(), alloc);
-    list_bytes.extend_from_slice(sections.list);
-    let Ok(list) = blaze_world::crate_list::CrateList::open(&list_bytes) else {
-        return Ok(Skipped("whole-lines cert skipped: crate list invalid"));
-    };
-    let Some(scoped) = ScopedUnits::of(check_scope, &list, heap_alloc) else {
-        return Ok(Skipped("whole-lines cert skipped: whole scope"));
-    };
-    let n = list.len();
-    let mut crate_allowed: SMap<'_, Name, bool> = SMap::new_in(alloc);
-    let mut crate_index: SMap<'_, Name, usize> = SMap::new_in(alloc);
-    let mut allowed_packages: SSet<'_, &str> = SSet::new_in(alloc);
-    let mut allowed_labels: SSet<'_, (bool, &str)> = SSet::new_in(alloc);
-    let mut disallowed_labels: SSet<'_, (bool, &str)> = SSet::new_in(alloc);
-    for at in 0..n {
-        let allowed = scoped.allows(at);
-        let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
-        crate_allowed.insert(scope_name, allowed);
-        crate_index.insert(scope_name, at);
-        if list.member(at) {
-            if allowed {
-                allowed_packages.insert(list.package(at));
-            }
-            let label = (list.test(at), list.name(at));
-            if allowed {
-                allowed_labels.insert(label);
-            } else {
-                disallowed_labels.insert(label);
-            }
-        }
-    }
-    let mut manifest_dirs: SVec<'_, &str> = SVec::new_in(alloc);
-    let mut manifest_name_to_dir: SMap<'_, Name, &str> = SMap::new_in(alloc);
-    for leaf in leaves.rows.iter() {
-        if leaf.kind == sweep::LeafKind::Manifest && !leaf.absent() {
-            let path = leaves.path(leaf);
-            let Some(dir) = path.strip_suffix("/Cargo.toml").or_else(|| (path == "Cargo.toml").then_some("")) else {
-                continue;
-            };
-            manifest_dirs.push(dir);
-            manifest_name_to_dir.insert(Name::manifest(path.as_bytes()), dir);
-        }
-    }
-    // Longest prefix first so nested workspace members match their deepest manifest.
-    manifest_dirs.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    manifest_dirs.dedup();
-    let pkg_dir_of = |path: &str| -> Option<&str> {
-        manifest_dirs.iter().copied().find(|&dir| {
-            dir.is_empty()
-                || path == dir
-                || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
-        })
-    };
-    let mut pkg_status: SMap<'_, &str, (bool, bool)> = SMap::new_in(alloc);
-    for at in 0..n {
-        if list.member(at)
-            && let Some(rel) = list.root(at).strip_prefix("/0/")
-            && let Some(dir) = pkg_dir_of(rel)
-        {
-            let entry = pkg_status.entry(dir).or_insert((false, false));
-            if scoped.allows(at) {
-                entry.0 = true;
-            } else {
-                entry.1 = true;
-            }
-        }
-    }
-    let contains_bytes = |haystack: &[u8], needle: &[u8]| -> bool {
-        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-    };
-    let snapshot = store.snapshot_in(alloc)?;
-    let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-    let mut filtered = crate::engine_lines::Lines::new_in(alloc);
-    let mut scoped_bodies_whole = true;
-    let mut slot_paths: Option<SMap<'_, Name, &str>> = None;
-    let mut note_paths: Option<SMap<'_, Name, &str>> = None;
-    let uncovered_note_name = crate::engine_body_plan::note_name(crate::engine_bodies::UNCOVERED_NOTE);
-    for (name, block) in whole_lines.blocks() {
-        match name.kind {
-            Kind::UnitGraph => {
-                filtered.keep(name, block);
-            }
-            Kind::Units => {
-                if name == Name::units() {
-                    filtered.keep(name, block);
-                } else if let Some(&dir) = manifest_name_to_dir.get(&name) {
-                    if pkg_status.get(dir).is_some_and(|&(has_allowed, _)| has_allowed) {
-                        filtered.keep(name, block);
-                    }
-                } else {
-                    return Ok(Skipped("whole-lines cert skipped: unknown Units manifest"));
-                }
-            }
-            Kind::CrateScope => match crate_allowed.get(&name).copied() {
-                Some(true) => filtered.keep(name, block),
-                Some(false) => {}
-                None => return Ok(Skipped("whole-lines cert skipped: unknown CrateScope")),
-            },
-            Kind::BodyCheck => {
-                let row = stored
-                    .page(name)
-                    .map_err(crate::engine_answer::page_error)?
-                    .and_then(|page| page.row(name));
-                let Some(row) = row else {
-                    // Synthetic plan/body notes live under `Kind::BodyCheck` with no engine row:
-                    // the uncovered-macro-bodies note and per-file `no unit checks this file` notes.
-                    if name == uncovered_note_name {
-                        filtered.keep(name, block);
-                        continue;
-                    }
-                    if crate::engine_lines::has_told(block).unwrap_or(false) {
-                        let notes = note_paths.get_or_insert_with(|| {
-                            let mut map = SMap::new_in(alloc);
-                            for leaf in leaves.rows.iter() {
-                                if leaf.kind == sweep::LeafKind::Slot && !leaf.absent() {
-                                    let p = leaves.path(leaf);
-                                    map.insert(crate::engine_body_plan::note_name(p.as_bytes()), p);
-                                }
-                            }
-                            map
-                        });
-                        let Some(&path) = notes.get(&name) else {
-                            return Ok(Skipped("whole-lines cert skipped: unknown BodyCheck told note"));
-                        };
-                        let Some(dir) = pkg_dir_of(path) else {
-                            return Ok(Skipped("whole-lines cert skipped: BodyCheck note outside package"));
-                        };
-                        if pkg_status.get(dir).is_some_and(|&(has_allowed, _)| has_allowed) {
-                            filtered.keep(name, block);
-                        }
-                        continue;
-                    }
-                    return Ok(Skipped("whole-lines cert skipped: BodyCheck missing row"));
-                };
-                let mut seen_crates = 0u32;
-                let mut any_disallowed = false;
-                for (id, _) in row.reads() {
-                    if id.of.kind == Kind::CrateScope {
-                        seen_crates = seen_crates.saturating_add(1);
-                        match crate_allowed.get(&id.of).copied() {
-                            Some(true) => {}
-                            Some(false) => any_disallowed = true,
-                            None => return Ok(Skipped("whole-lines cert skipped: BodyCheck unknown crate read")),
-                        }
-                    }
-                }
-                if seen_crates == 0 {
-                    // A body that stopped before recording reads (e.g. `FrameUsedUp`): classify by
-                    // the `CrateScope` readers of its file when all agree on scope membership.
-                    let surface = CellId { of: row.facts.file, cell: crate::engine_tasks::SURFACE };
-                    let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) missing file readers page"));
-                    };
-                    let mut file_allowed = false;
-                    let mut file_disallowed = false;
-                    for reader in file_page.readers(&surface) {
-                        if reader.kind == Kind::CrateScope {
-                            match crate_allowed.get(&reader).copied() {
-                                Some(true) => file_allowed = true,
-                                Some(false) => file_disallowed = true,
-                                None => return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) unknown reader")),
-                            }
-                        }
-                    }
-                    if !file_allowed && file_disallowed {
-                        continue;
-                    }
-                    if !(file_allowed && !file_disallowed) {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) split file"));
-                    }
-                } else if any_disallowed {
-                    continue;
-                }
-                if scoped_bodies_whole && crate::engine_lines::not_checked_whole(block).unwrap_or(true) {
-                    scoped_bodies_whole = false;
-                }
-                match parse_leading_view(block, alloc) {
-                    Ok(Some((base, at, view_units, body))) => {
-                        // Prefer per-file `CrateScope` readers (ordered identically to
-                        // `Reach::ranked`: `(list.test(u), u)`) so crates compiled under multiple
-                        // unit rows (e.g. Target + Macro) never collide by label.
-                        let mut file_units: SVec<'_, (bool, usize)> = SVec::new_in(alloc);
-                        let mut allowed_file_count = 0usize;
-                        let mut disallowed_file_count = 0usize;
-                        let surface = CellId { of: row.facts.file, cell: crate::engine_tasks::SURFACE };
-                        if let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? {
-                            for reader in file_page.readers(&surface) {
-                                if reader.kind == Kind::CrateScope
-                                    && let Some(&u) = crate_index.get(&reader)
-                                    && list.member(u)
-                                {
-                                    file_units.push((list.test(u), u));
-                                }
-                            }
-                            file_units.sort_unstable();
-                            file_units.dedup();
-                            for &(_, u) in file_units.iter() {
-                                if scoped.allows(u) {
-                                    allowed_file_count += 1;
-                                } else {
-                                    disallowed_file_count += 1;
-                                }
-                            }
-                        }
-                        if !file_units.is_empty() && disallowed_file_count == 0 {
-                            // Every unit holding this file is in scope: the VIEW header is exact.
-                            filtered.keep(name, block);
-                        } else if !file_units.is_empty() && allowed_file_count <= 1 {
-                            // At most one unit holding this file is in scope (e.g. a workspace
-                            // library dependency narrowed from lib+test to lib alone): strip VIEW.
-                            let Ok(stripped) = strip_leading_view(block) else {
-                                return Ok(Skipped("whole-lines cert skipped: strip_leading_view failed"));
-                            };
-                            if !stripped.is_empty() {
-                                filtered.keep(name, stripped);
-                            }
-                        } else {
-                            let exact_match = file_units.len() == view_units.len()
-                                && file_units
-                                    .iter()
-                                    .zip(view_units.iter())
-                                    .all(|(&(test, u), v)| test == v.test && list.name(u) == v.name);
-                            let mut kept_units: SVec<'_, crate::engine_lines::ViewUnit<'_>> = SVec::with_capacity_in(view_units.len(), alloc);
-                            let mut new_at: Option<u32> = None;
-                            for (idx, unit) in view_units.iter().copied().enumerate() {
-                                let in_allowed = if exact_match {
-                                    file_units.get(idx).is_some_and(|&(_, u)| scoped.allows(u))
-                                } else {
-                                    let label = (unit.test, unit.name);
-                                    let a = allowed_labels.contains(&label);
-                                    let d = disallowed_labels.contains(&label);
-                                    if a && d {
-                                        return Ok(Skipped("whole-lines cert skipped: ambiguous VIEW label"));
-                                    }
-                                    a
-                                };
-                                if in_allowed {
-                                    if u32::try_from(idx).ok() == Some(at) {
-                                        new_at = u32::try_from(kept_units.len()).ok();
-                                    }
-                                    kept_units.push(unit);
-                                }
-                            }
-                            let Some(new_at) = new_at else {
-                                return Ok(Skipped("whole-lines cert skipped: VIEW at not kept"));
-                            };
-                            if kept_units.len() == view_units.len() {
-                                filtered.keep(name, block);
-                            } else if kept_units.len() < 2 {
-                                let Ok(stripped) = strip_leading_view(block) else {
-                                    return Ok(Skipped("whole-lines cert skipped: strip_leading_view failed"));
-                                };
-                                if !stripped.is_empty() {
-                                    filtered.keep(name, stripped);
-                                }
-                            } else {
-                                filtered.view(name, base, new_at, &kept_units);
-                                if !body.is_empty() {
-                                    filtered.keep(name, body);
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => filtered.keep(name, block),
-                    Err(_) => return Ok(Skipped("whole-lines cert skipped: parse_leading_view failed")),
-                }
-            }
-            Kind::Signature | Kind::ImplBucket => {
-                let Some(page) = stored.page(name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing page"));
-                };
-                let Some(row) = page.row(name) else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing row"));
-                };
-                let mut any_allowed = false;
-                let mut any_disallowed = false;
-                for (id, _) in row.reads() {
-                    if id.of.kind == Kind::CrateScope {
-                        match crate_allowed.get(&id.of).copied() {
-                            Some(true) => any_allowed = true,
-                            Some(false) => any_disallowed = true,
-                            None => return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket unknown crate")),
-                        }
-                    }
-                }
-                if any_allowed && !any_disallowed {
-                    filtered.keep(name, block);
-                } else if !any_allowed && any_disallowed {
-                    // Out of scope.
-                } else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket split file"));
-                }
-            }
-            Kind::Lint => {
-                let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint missing header"));
-                };
-                let surface = CellId { of: header.facts.file, cell: crate::engine_tasks::SURFACE };
-                let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint missing file readers page"));
-                };
-                let mut any_allowed = false;
-                let mut any_disallowed = false;
-                for reader in file_page.readers(&surface) {
-                    if reader.kind == Kind::CrateScope {
-                        match crate_allowed.get(&reader).copied() {
-                            Some(true) => any_allowed = true,
-                            Some(false) => any_disallowed = true,
-                            None => return Ok(Skipped("whole-lines cert skipped: Lint unknown reader")),
-                        }
-                    }
-                }
-                if any_allowed {
-                    filtered.keep(name, block);
-                } else if any_disallowed {
-                    // Out of scope.
-                } else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint 0 readers"));
-                }
-            }
-            Kind::FileItems => {
-                let surface = CellId { of: name, cell: crate::engine_tasks::SURFACE };
-                let file_page = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)?;
-                let mut any_allowed = false;
-                let mut any_disallowed = false;
-                if let Some(file_page) = file_page {
-                    for reader in file_page.readers(&surface) {
-                        if reader.kind == Kind::CrateScope {
-                            match crate_allowed.get(&reader).copied() {
-                                Some(true) => any_allowed = true,
-                                Some(false) => any_disallowed = true,
-                                None => return Ok(Skipped("whole-lines cert skipped: FileItems unknown reader")),
-                            }
-                        }
-                    }
-                }
-                if any_allowed {
-                    filtered.keep(name, block);
-                } else if any_disallowed {
-                    // Out of scope.
-                } else if crate::engine_lines::has_told(block).unwrap_or(false) && contains_bytes(block, b"is not built") {
-                    // Skipped bin target note: `bin `<name>` of package `<pkg>` is not built...`
-                    // (stored under the skipped target's root file with no `FileItems` row).
-                    let marker = b" of package `";
-                    let Some(pos) = block.windows(marker.len()).position(|w| w == marker) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin no marker"));
-                    };
-                    let Some(after) = block.get(pos + marker.len()..) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin truncated"));
-                    };
-                    let Some(end) = after.iter().position(|&b| b == b'`') else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin no closing tick"));
-                    };
-                    let Some(pkg_bytes) = after.get(..end) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin pkg slice"));
-                    };
-                    let Ok(pkg) = core::str::from_utf8(pkg_bytes) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin non-utf8"));
-                    };
-                    if allowed_packages.contains(&pkg) {
-                        // A skipped bin inside an active package: let the phase path decide
-                        // whether this specific scope selects it.
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin in allowed pkg"));
-                    }
-                } else {
-                    let paths = slot_paths.get_or_insert_with(|| {
-                        let mut map = SMap::new_in(alloc);
-                        for leaf in leaves.rows.iter() {
-                            if leaf.kind == sweep::LeafKind::Slot && !leaf.absent() {
-                                let p = leaves.path(leaf);
-                                map.insert(Name::file(p.as_bytes()), p);
-                            }
-                        }
-                        map
-                    });
-                    let Some(&path) = paths.get(&name) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems unreached path missing"));
-                    };
-                    let Some(dir) = pkg_dir_of(path) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems outside package"));
-                    };
-                    let (has_allowed, has_disallowed) = pkg_status.get(dir).copied().unwrap_or((false, false));
-                    if !has_allowed {
-                        // File in an out-of-scope package (e.g. unreached module).
-                    } else if !has_disallowed {
-                        filtered.keep(name, block);
-                    } else if crate::engine_lines::has_told(block).unwrap_or(false) && contains_bytes(block, b"no unit checks this file") {
-                        filtered.keep(name, block);
-                    } else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems unreached partial pkg"));
-                    }
-                }
-            }
-            _ => return Ok(Skipped("whole-lines cert skipped: unhandled task kind")),
-        }
-    }
-    Ok(Filtered(filtered, scoped_bodies_whole))
-}
-
 /// When a scoped check runs over a stored answer (such as this checkout's own whole-workspace
 /// answer), member crates that share a crate root with an active scoped dependency (e.g.
 /// `dep-test` beside `dep-lib`) had their `CrateScope` cells read by `dep`'s `Signature` tasks in
@@ -3026,14 +2573,24 @@ pub(crate) struct Opts<'f> {
 }
 
 impl CheckScope<'_> {
-    /// The members the command selected, by name, that cargo's feature flags apply to: `None`
-    /// for the whole workspace (every member).
+    /// The members the command selected, by name: the unit graph's roots, which features unify
+    /// over and cargo's feature flags apply to (graph.rs `Graph::new`); `None` for the whole
+    /// workspace (every member).
     pub(crate) fn selected(&self) -> Option<&[&str]> {
         match self {
             CheckScope::Whole => None,
             CheckScope::Test { packages, .. } => Some(packages),
             CheckScope::Bin { package, .. } => Some(core::slice::from_ref(package)),
         }
+    }
+
+    /// Whether the graph takes the members' dev-dependencies and test targets in: `check` and
+    /// `test` do (blaze checks every member's tests, as `cargo check --all-targets`); `run`,
+    /// `build` and `export` build one binary, and cargo resolves their features with no
+    /// dev-dependency (resolver 2: "Dev-dependencies do not activate features unless building a
+    /// target that needs them").
+    pub(crate) fn tests(&self) -> bool {
+        !matches!(self, CheckScope::Bin { .. })
     }
 }
 
@@ -3822,20 +3379,15 @@ fn checking<'f, 's: 'f>(
         // `StoredBase::OtherCheckout` base whose every leaf digest matched this checkout
         // (`!moved`), whose tools match (`certifies_under(&tools)`), and that has 0 owed tasks:
         // adopting it writes this checkout's own pointer, fresh leaf stamps, journal cursor, and
-        // GC reach roots without falling through to `Phases`. For a scoped check reusing this
-        // checkout's own whole-workspace answer (`own_whole`), the whole answer is a strict
-        // superset and certifies directly when completely clean (0 findings, 0 lines blocks,
-        // names checked, bodies checked whole); if it holds any finding/note (possibly in an
-        // unrelated crate outside `check_scope`), we fall through to narrow cleanly into
-        // `answer_root` without re-running standing Heads or Bodies.
-        let whole_clean_cert = !own_whole
-            || (facts.findings == 0
-                && facts.printed.names
-                && facts.printed.bodies_whole
-                && lines.blocks().next().is_none());
-        let cert_reach_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
+        // GC reach roots without falling through to `Phases`. Never on this checkout's whole
+        // answer for a scoped check (`own_whole`): features unify over the selection (graph.rs
+        // `Graph::new`, as cargo's do), so the whole answer's graph is not the scoped one's (a
+        // member outside the selection can turn on a feature the selection needs and lacks:
+        // `blaze check` clean, `blaze check -p a` an error). It is the scoped check's base, its
+        // rows taken by key (`StoredBase::OtherCheckout` below), never its certificate.
         let own_certifies = base == crate::engine_ready_edit::StoredBase::Own
-            && crate::engine_answer::reach_roots_live_without_root(&opened.lent, cert_reach_root, frame);
+            && !own_whole
+            && crate::engine_answer::reach_roots_live_without_root(&opened.lent, answer_root.as_str(), frame);
         let other_certifies = base == crate::engine_ready_edit::StoredBase::OtherCheckout
             && check_scope.is_whole()
             && !own_whole
@@ -3860,55 +3412,29 @@ fn checking<'f, 's: 'f>(
                 )?,
                 _ => None,
             };
-            let scoped_filtered = if whole_clean_cert || !own_certifies {
-                None
-            } else {
-                match filter_whole_lines_for_scope(cx, &mut store, pointer, &followed.now, lines, check_scope, request_mem_of(request_mem_slot)?.shared(), heap.alloc())? {
-                    ScopedWholeLines::Filtered(filtered, bodies_whole) => Some((filtered, bodies_whole)),
-                    ScopedWholeLines::Skipped(why) => {
-                        phases.mark_cx(cx, why, frame);
-                        None
-                    }
-                }
-            };
-            if (own_certifies && (whole_clean_cert || scoped_filtered.is_some())) || adopted.is_some() {
+            if own_certifies || adopted.is_some() {
                 // The certificate's print and commit, then its profile, each in a call of its own
                 // (rule 54: no stage's temporaries in this frame).
-                let cert_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
-                if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, cert_root, &followed.now, frame)?; sweep_counts.status = Some(sweep.counts()); }
-                let cert_view_slot = if scoped_filtered.is_some() {
-                    None
-                } else if own_whole {
-                    Some(crate::engine_lines::ViewSlot::load(&opened.lent, whole_root.as_str(), fresh, shown, &tools, frame)?)
-                } else {
-                    None
-                };
-                let active_view_slot = if scoped_filtered.is_some() {
-                    None
-                } else {
-                    Some(cert_view_slot.as_ref().unwrap_or(&view_slot))
-                };
-                let filtered_arg = scoped_filtered.as_ref().map(|(filtered, bodies_whole)| (filtered, *bodies_whole));
+                if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &followed.now, frame)?; sweep_counts.status = Some(sweep.counts()); }
                 let journal = (&chosen, &now_places, &mut journal_counts);
                 if let Some(live) = live {
                     live.see(blaze_screen::Step::Says);
                 }
                 *printed_out = true;
-                let stood = certified(cx, root, active_view_slot, pointer, lines, filtered_arg, cert_root, adopted.is_some(), journal, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
-                drop(scoped_filtered);
-                drop(cert_view_slot);
+                let stood = certified(cx, root, &view_slot, pointer, lines, answer_root.as_str(), adopted.is_some(), journal, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
                 drop(view_slot);
                 drop(store);
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let ignore = if adopted.is_some() { CheckoutIgnore::Ensure } else { CheckoutIgnore::AlreadyPresent };
-                return certificate_checked(cx, root, stood, sweep_counts, &journal_counts, &cleanup, phases, heap, frame, own_whole, ignore);
+                return certificate_checked(cx, root, stood, sweep_counts, &journal_counts, &cleanup, phases, heap, frame, ignore);
             }
         }
     }
     // If a scoped check's own `answer_root` existed but was stale (`own_scoped_moved` or older
     // tools), check whether this checkout's own `whole_root` is strictly fresher (e.g. user ran
-    // `blaze test -p a`, edited a file, ran `blaze check`, then ran `blaze test -p a` again).
+    // `blaze test -p a`, edited a file, ran `blaze check`, then ran `blaze test -p a` again):
+    // then it is the base the phases start from, never a certificate (see `own_certifies`).
     if !fresh
         && !check_scope.is_whole()
         && !own_whole
@@ -3949,48 +3475,11 @@ fn checking<'f, 's: 'f>(
             || whole_followed.now.rows.iter().zip(whole_followed.was.iter()).any(|(now, was)| now.state() != *was);
         if !whole_moved {
             let whole_now_places = crate::journal_checkpoint::Places::of_taken(&whole_journal, frame);
-            let mut whole_journal_counts = crate::journal_checkpoint::Counts::of(whole_ptr.journal, &whole_chosen, whole_now_places.stored());
+            let whole_journal_counts = crate::journal_checkpoint::Counts::of(whole_ptr.journal, &whole_chosen, whole_now_places.stored());
             let whole_sweep_counts = whole_journal
                 .counts(whole_statted, u32::try_from(whole_ptr.leaves.len()).unwrap_or(u32::MAX))
                 .with_parts(whole_journal.parts(&whole_ptr.leaves, frame))
                 .with_looks(whole_followed.looks, follow_ns);
-            let whole_facts = whole_ptr.facts;
-            let whole_clean_cert = whole_facts.findings == 0
-                && whole_facts.printed.names
-                && whole_facts.printed.bodies_whole
-                && whole_lines.blocks().next().is_none();
-            let scoped_filtered = if whole_clean_cert {
-                None
-            } else {
-                match filter_whole_lines_for_scope(cx, &mut store, &whole_ptr, &whole_followed.now, &whole_lines, check_scope, request_mem_of(request_mem_slot)?.shared(), heap.alloc())? {
-                    ScopedWholeLines::Filtered(filtered, bodies_whole) => Some((filtered, bodies_whole)),
-                    ScopedWholeLines::Skipped(why) => {
-                        phases.mark_cx(cx, why, frame);
-                        None
-                    }
-                }
-            };
-            if whole_clean_cert || scoped_filtered.is_some() {
-                let whole_view_slot = if scoped_filtered.is_some() {
-                    None
-                } else {
-                    Some(crate::engine_lines::ViewSlot::load(&opened.lent, whole_root.as_str(), fresh, shown, &tools, frame)?)
-                };
-                let filtered_arg = scoped_filtered.as_ref().map(|(filtered, bodies_whole)| (filtered, *bodies_whole));
-                let journal_arg = (&whole_chosen, &whole_now_places, &mut whole_journal_counts);
-                if let Some(live) = live {
-                    live.see(blaze_screen::Step::Says);
-                }
-                *printed_out = true;
-                let stood = certified(cx, root, whole_view_slot.as_ref(), &whole_ptr, &whole_lines, filtered_arg, whole_root.as_str(), false, journal_arg, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
-                drop(scoped_filtered);
-                drop(whole_view_slot);
-                drop(view_slot);
-                drop(store);
-                let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
-                phases.mark_cx(cx, "store committed", frame);
-                return certificate_checked(cx, root, stood, whole_sweep_counts, &whole_journal_counts, &cleanup, phases, heap, frame, true, CheckoutIgnore::AlreadyPresent);
-            }
             pointer = Some(whole_ptr);
             last_lines = Some(whole_lines);
             preopened_root = None;
@@ -4358,8 +3847,9 @@ fn checking<'f, 's: 'f>(
                 let wasm_host = crate::graph::wasm_host_of(cx, &env, frame)?;
                 // PHASE-MEM-DEBT(Units): the unit graph on the process heap (graph.rs `Graph::of`,
                 // `heap: &'static Heap`): the request's; the graph is a record (`discover` puts it).
-                // cargo's feature flags apply to the members the scope selects (graph.rs `Graph::new`).
-                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, wasm_host, true, features, check_scope.selected(), heap, frame));
+                // The graph's roots are the members the scope selects, its tests the scope's
+                // (graph.rs `Graph::new`): features unify over the selection, as cargo's do.
+                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, wasm_host, check_scope.tests(), features, check_scope.selected(), heap, frame));
             }
             phases.mark_cx(cx, "plan (the graph's inputs: the profile's panic, the target's and the host's cfg)", frame);
             let mut discovered = {
@@ -5721,10 +5211,9 @@ fn print_answer<'m, 'f, 'a>(
 fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    view_slot: Option<&crate::engine_lines::ViewSlot<'m, 'f>>,
+    view_slot: &crate::engine_lines::ViewSlot<'m, 'f>,
     pointer: &crate::engine_answer::Pointer<'_>,
     lines: &crate::engine_lines::Last<'_, '_>,
-    scoped_filtered: Option<(&crate::engine_lines::Lines<'_>, bool)>,
     answer_root: &str,
     adopted: bool,
     journal: (&crate::journal_checkpoint::Chosen<'_>, &crate::journal_checkpoint::Places<'_>, &mut crate::journal_checkpoint::Counts),
@@ -5741,37 +5230,17 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     // A rendered view is immutable under its semantic lines key and presentation.  A hit
     // transfers the stored stream in one write, avoiding a re-render of every note and finding.
     // Older answers, a different view, or a caller needing a listing take the ordinary semantic
-    // printer below and publish a view on the next edit. When a scoped check certifies directly
-    // from `whole_root` via `scoped_filtered`, render the filtered subset directly without
-    // reading or overwriting `whole_root`'s rendered view slot.
-    let (tally, view_hit, whole) = match (scoped_filtered, view_slot) {
-        (Some((filtered, scoped_bodies_whole)), _) => (
-            crate::engine_lines::print_all(cx, root, filtered.blocks(), shown, request_mem_of(request_mem)?.shared(), frame, out)?,
-            false,
-            scoped_bodies_whole,
-        ),
-        (None, Some(slot)) => match slot.certified(cx, pointer.lines, shown, frame, out)? {
-            Some(tally) => (tally, true, facts.printed.bodies_whole),
-            None => {
-                let alloc = if lines.blocks().next().is_none() {
-                    heap.shared()
-                } else {
-                    request_mem_of(request_mem)?.shared()
-                };
-                (slot.new_view(cx, root, store, pointer.lines, lines, shown, alloc, frame, out)?, false, facts.printed.bodies_whole)
-            }
-        },
-        (None, None) => {
+    // printer below and publish a view on the next edit.
+    let whole = facts.printed.bodies_whole;
+    let (tally, view_hit) = match view_slot.certified(cx, pointer.lines, shown, frame, out)? {
+        Some(tally) => (tally, true),
+        None => {
             let alloc = if lines.blocks().next().is_none() {
                 heap.shared()
             } else {
                 request_mem_of(request_mem)?.shared()
             };
-            (
-                crate::engine_lines::print_all(cx, root, lines.blocks(), shown, alloc, frame, out)?,
-                false,
-                facts.printed.bodies_whole,
-            )
+            (view_slot.new_view(cx, root, store, pointer.lines, lines, shown, alloc, frame, out)?, false)
         }
     };
     let (ran_stages, not_stages) = crate::check_coverage(facts.printed.names, whole, whole && tally.borrows == 0, frame);
@@ -5799,10 +5268,8 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         // `adopt_certified` already pinned `answer_root`, its reach/answer roots, and its journal
         // root with this checkout's fresh cursor; only renew shared seeds/toolchain (and view).
         let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(2, frame);
-        if view_hit
-            && let Some(slot) = view_slot
-        {
-            to_renew.push(slot.name.as_str());
+        if view_hit {
+            to_renew.push(view_slot.name.as_str());
         }
         to_renew.push(seeds_root.as_str());
         store.renew(&to_renew, toolchain)?;
@@ -5820,10 +5287,8 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         to_renew.push(reach.as_str());
         to_renew.push(answer_index.as_str());
         to_renew.push(journal_root.as_str());
-        if view_hit
-            && let Some(slot) = view_slot
-        {
-            to_renew.push(slot.name.as_str());
+        if view_hit {
+            to_renew.push(view_slot.name.as_str());
         }
         to_renew.push(seeds_root.as_str());
         for shard in &reach_shards {
@@ -5849,7 +5314,6 @@ fn certificate_checked(
     phases: &Phases,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
-    used_whole_root: bool,
     ignore: CheckoutIgnore,
 ) -> Result<BoxedChecked, CliError> {
     let tail = tally.tail.line(tally.listed, frame);
@@ -5873,7 +5337,8 @@ fn certificate_checked(
         bodies: (std::vec::Vec::new_in(std::alloc::Global), 0),
         times: std::vec::Vec::new_in(std::alloc::Global),
         certified: true,
-        used_whole_root,
+        // A certificate stands on the scope's own answer alone (`own_certifies`).
+        used_whole_root: false,
         from_last: true,
         unreadable: None,
         #[cfg(test)]

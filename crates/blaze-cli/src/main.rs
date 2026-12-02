@@ -1071,6 +1071,7 @@ mod tests {
     mod engine_expansion_tests;
     mod engine_lazy_expansions_tests;
     mod engine_owed_listing_tests;
+    mod engine_selection_unify_tests;
     mod engine_head_notes_tests;
     mod engine_refusal_causes_tests;
     mod engine_refused_reads_tests;

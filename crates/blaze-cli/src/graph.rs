@@ -362,8 +362,11 @@ impl<'f> Graph<'f> {
     /// scripts), `host` (both from [`target_of`], each asked for its unit's kind), plus optional
     /// `wasm_host` (`wasm64-blaze-wasip1`, from [`wasm_host_of`]) so wasm64-only locked deps of
     /// build scripts and proc macros are fetched during discovery; `workspace_read` is the units'
-    /// source. Every member is a root; `features` apply to the members named by `selected`
-    /// (`-p`, a member's folder, `--workspace --exclude`), to every member when it is `None`.
+    /// source. The roots are the members named by `selected` (`-p`, a member's folder,
+    /// `--workspace --exclude`), every member when it is `None`, and `features` apply to them:
+    /// features unify over the selection alone, as cargo's resolver 2 does (`cargo run -p a`
+    /// never takes a feature only `b` turns on). `tests` takes the members' dev-dependencies
+    /// and test targets in: `check` and `test`, never `run`, `build` or `export`.
     #[expect(clippy::too_many_arguments, reason = "graph task constructor taking target, host, and optional wasm64 host descriptions")]
     pub fn new(
         parts: Parts,
@@ -379,20 +382,10 @@ impl<'f> Graph<'f> {
         frame: &'f Frame,
     ) -> Graph<'f> {
         let mut roots = Vec::with_capacity_in(parts.members.len(), heap.alloc());
-        roots.extend(parts.members.iter().map(|(id, _)| *id));
+        roots.extend(parts.members.iter().filter(|(_, member)| selected.is_none_or(|names| names.contains(&member.name.as_str()))).map(|(id, _)| *id));
         let mut asked = Vec::with_capacity_in(features.features.len(), heap.alloc());
         asked.extend(features.features.iter().map(|feature| blaze_own::String::from_str_in(feature, heap.alloc())));
-        let selected = match selected {
-            None => blaze_unit_graph::Selected::Roots,
-            Some(names) => {
-                let mut only = Vec::with_capacity_in(names.len(), heap.alloc());
-                only.extend(parts.members.iter().filter(|(_, member)| names.contains(&member.name.as_str())).map(|(id, _)| *id));
-                only.sort_unstable();
-                only.dedup();
-                blaze_unit_graph::Selected::Only(only)
-            }
-        };
-        let ask = Ask { roots, features: asked, all_features: features.all_features, no_default_features: features.no_default_features, selected, tests };
+        let ask = Ask { roots, features: asked, all_features: features.all_features, no_default_features: features.no_default_features, tests };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));

@@ -661,16 +661,6 @@ impl Source {
             self.0.part(f.as_bytes());
         }
         self.0.part(&[u8::from(ask.all_features), u8::from(ask.no_default_features), u8::from(ask.tests)]);
-        match &ask.selected {
-            crate::Selected::Roots => self.0.part(b"selected: every root"),
-            crate::Selected::Only(selected) => {
-                self.0.part(b"selected").part(&(selected.len() as u64).to_le_bytes());
-                for root in selected.iter() {
-                    self.0.part(&root.0.to_le_bytes());
-                }
-                &mut self.0
-            }
-        };
         self
     }
 
