@@ -21,6 +21,11 @@
 //! The one `--cfg` parser ([`cfg_spec`]) reads a spec by the cfg grammar (blaze-cond `cfg`):
 //! `name` or `name = "value"`, nothing else.
 //!
+//! Every other key of a config file (`env`, `alias`, `target.<key>.linker` and `.runner`,
+//! `build.target`, `source`, `net`, ..) is not applied, and each is kept by name
+//! ([`RustflagsConfig::not_read`]) for the caller to say (blaze-cli units.rs
+//! `INPUT_NOT_APPLIED`).
+//!
 //! Not read yet, each named where it matters: config files above the checkout and
 //! `$CARGO_HOME/config.toml` (the caller reads the checkout's own); `CARGO_BUILD_RUSTFLAGS` and
 //! `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (cargo merges them into the files' values: refused by name,
@@ -74,6 +79,11 @@ pub struct RustflagsConfig<'a> {
     /// `target.<key>.rustflags` by key (a triple or `cfg(..)`), sorted by key as cargo's
     /// `BTreeMap` of the tables is.
     tables: Vec<(Text<'a>, Value<'a>), Alloc<'a>>,
+    /// Every other key of each file read, as `(file, dotted key)` in the files' order: cargo
+    /// reads them (`env`, `alias`, `target.<key>.linker`, `build.target`, `source`, ..) and blaze
+    /// does not, so the caller names them ([`RustflagsConfig::not_read`]), never drops them
+    /// quietly (rule 3).
+    not_read: Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
     alloc: Alloc<'a>,
 }
 
@@ -87,7 +97,24 @@ pub struct Include<'a> {
 impl<'a> RustflagsConfig<'a> {
     /// No file read: every source but the environment is unset.
     pub fn new(alloc: Alloc<'a>) -> RustflagsConfig<'a> {
-        RustflagsConfig { build: None, tables: Vec::new_in(alloc), alloc }
+        RustflagsConfig { build: None, tables: Vec::new_in(alloc), not_read: Vec::new_in(alloc), alloc }
+    }
+
+    /// The keys of the files read that blaze does not apply, each `(file, dotted key)`: every
+    /// key but `include`, `build.rustflags` and `target.<key>.rustflags`.
+    pub fn not_read(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.not_read.iter().map(|(file, key)| (file.as_str(), key.as_str()))
+    }
+
+    fn skip(&mut self, file: &str, key: &[&str]) {
+        let mut dotted = String::new_in(self.alloc);
+        for (at, part) in key.iter().enumerate() {
+            if at > 0 {
+                dotted.push('.');
+            }
+            dotted.push_str(part);
+        }
+        self.not_read.push((String::from_str_in(file, self.alloc), dotted));
     }
 
     /// The `include` entries of the file `file` (`text`), in order: what the caller reads and
@@ -128,6 +155,26 @@ impl<'a> RustflagsConfig<'a> {
                     Ok(at) => merge_into(&mut self.tables[at].1, value, key, alloc)?,
                     Err(at) => self.tables.insert(at, (String::from_str_in(key, alloc), value)),
                 }
+            }
+        }
+        // Every key cargo would read here and blaze does not, by name (`not_read`).
+        for entry in root.children() {
+            match entry.key() {
+                "include" => {}
+                section @ ("build" | "target") if entry.is_table() => {
+                    for inner in entry.children() {
+                        match (section, inner.is_table()) {
+                            ("build", _) if inner.key() == "rustflags" => {}
+                            ("target", true) => {
+                                for setting in inner.children().filter(|setting| setting.key() != "rustflags") {
+                                    self.skip(file, &[section, inner.key(), setting.key()]);
+                                }
+                            }
+                            _ => self.skip(file, &[section, inner.key()]),
+                        }
+                    }
+                }
+                other => self.skip(file, &[other]),
             }
         }
         Ok(())

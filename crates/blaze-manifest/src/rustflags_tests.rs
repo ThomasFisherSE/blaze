@@ -115,3 +115,30 @@ fn a_cfg_spec_is_one_atom() {
     assert!(matches!(choose(&config, merged, TRIPLE, &APPLE, LIB, alloc), Err(RustflagsError::NotMerged { var: "CARGO_BUILD_RUSTFLAGS" })));
     assert_eq!(target_variable("aarch64-apple-darwin", alloc).as_str(), "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS");
 }
+
+/// Every key of a config file but `include` and the two `rustflags` is named as not read, by its
+/// file and dotted key, in the text's order; the flags are still read. CONTROL: a file of only
+/// `rustflags` names nothing (before `not_read`, every one of these was dropped quietly).
+#[test]
+fn every_key_blaze_does_not_apply_is_named() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut config = RustflagsConfig::new(alloc);
+    let text = "include = [\"more.toml\"]\n\n[env]\nFOO = \"bar\"\n\n[alias]\nxc = \"check\"\n\n[build]\nrustflags = [\"--cfg=a\"]\ntarget = \"wasm32-unknown-unknown\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\nrunner = \"echo\"\n";
+    config.read(".cargo/config.toml", text).expect("read");
+    config.read(".cargo/more.toml", "[source.crates-io]\nreplace-with = \"vendored\"\n").expect("read");
+    let named: Vec<(String, String)> = config.not_read().map(|(file, key)| (file.to_owned(), key.to_owned())).collect();
+    let want = [
+        (".cargo/config.toml", "env"),
+        (".cargo/config.toml", "alias"),
+        (".cargo/config.toml", "build.target"),
+        (".cargo/config.toml", "target.x86_64-unknown-linux-gnu.linker"),
+        (".cargo/config.toml", "target.x86_64-unknown-linux-gnu.runner"),
+        (".cargo/more.toml", "source"),
+    ];
+    assert_eq!(named, want.map(|(file, key)| (file.to_owned(), key.to_owned())));
+    let (_, cfg, _, _) = chosen(&[text], RustflagsEnv::default(), &LINUX, LIB).expect("chosen");
+    assert_eq!(cfg, ["a"], "the flags are read as before");
+    let mut only = RustflagsConfig::new(alloc);
+    only.read(".cargo/config.toml", BUILD).expect("read");
+    assert_eq!(only.not_read().count(), 0);
+}
