@@ -912,10 +912,66 @@ pub(crate) mod random {
     const DATA: u32 = 32;
     const MIX: u128 = 0x9E37_79B9_7F4A_7C15;
 
+    /// What a generator draws from: its types, the ones it loads and stores, its operations, and
+    /// whether it makes overflow pairs.
+    pub(crate) struct Shape {
+        ints: &'static [Ty],
+        stored: &'static [Ty],
+        binary: &'static [Op],
+        unary: &'static [Op],
+        overflow: bool,
+        params: usize,
+    }
+
+    /// The baseline tier's subset (`program`).
+    const BASE: Shape = Shape { ints: &INTS, stored: &STORED, binary: &BINARY, unary: &[Op::Neg, Op::Not, Op::Freeze], overflow: false, params: 4 };
+
+    /// The baseline subset widened to `i128` and to the rotates, minima and maxima, saturating
+    /// operations, bit counts and overflow pairs (`program_wide`). At most three parameters, so
+    /// they fill no more than the six System V integer registers.
+    pub(crate) const WIDE: Shape = Shape {
+        ints: &[Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128],
+        stored: &[Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128],
+        binary: &[
+            Op::Add,
+            Op::Sub,
+            Op::Mul,
+            Op::Udiv,
+            Op::Sdiv,
+            Op::Urem,
+            Op::Srem,
+            Op::And,
+            Op::Or,
+            Op::Xor,
+            Op::Shl,
+            Op::Lshr,
+            Op::Ashr,
+            Op::Rotl,
+            Op::Rotr,
+            Op::Umin,
+            Op::Umax,
+            Op::Smin,
+            Op::Smax,
+            Op::UaddSat,
+            Op::SaddSat,
+            Op::UsubSat,
+            Op::SsubSat,
+        ],
+        unary: &[Op::Neg, Op::Not, Op::Freeze, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap, Op::Bitrev],
+        overflow: true,
+        params: 3,
+    };
+
+    /// `bits` low ones, through 128.
+    fn ones(bits: u32) -> u128 {
+        u128::MAX >> (128 - bits.min(128))
+    }
+
     /// Builds one random program: blaze-lir's tier generator (src/tiers.rs) cut to the
     /// baseline tier's subset. Up to 6 blocks of up to 12 operations, forward edges plus
     /// counted self-loops, every value mixed into an accumulator the last block returns.
     struct Gen {
+        shape: &'static Shape,
         b: Builder<Global, Full>,
         blocks: Vec<Block>,
         block_params: Vec<Vec<Ty>>,
@@ -929,8 +985,8 @@ pub(crate) mod random {
         counters: Value,
     }
 
-    fn ty(tape: &Tape, label: &'static str) -> Ty {
-        *tape.one_of(&INTS, label)
+    fn ty(shape: &Shape, tape: &Tape, label: &'static str) -> Ty {
+        *tape.one_of(shape.ints, label)
     }
 
     fn log2(bytes: u32) -> u8 {
@@ -962,7 +1018,7 @@ pub(crate) mod random {
         fn any(&mut self, tape: &Tape) -> Value {
             match self.pool.is_empty() {
                 true => {
-                    let ty = ty(tape, "type");
+                    let ty = ty(self.shape, tape, "type");
                     self.constant(tape, ty)
                 }
                 false => self.pool[tape.below(self.pool.len() as u64, "which value") as usize].0,
@@ -970,13 +1026,13 @@ pub(crate) mod random {
         }
 
         fn op(&mut self, tape: &Tape) {
-            match tape.below(9, "operation") {
+            match tape.below(if self.shape.overflow { 10 } else { 9 }, "operation") {
                 0 => {
-                    let ty = ty(tape, "constant type");
+                    let ty = ty(self.shape, tape, "constant type");
                     self.constant(tape, ty);
                 }
                 1 => {
-                    let op = *tape.one_of(&BINARY, "binary");
+                    let op = *tape.one_of(self.shape.binary, "binary");
                     let a = self.any(tape);
                     let ty = self.b.ty(a);
                     let mut b = self.of(tape, ty);
@@ -989,8 +1045,10 @@ pub(crate) mod random {
                     self.keep(value);
                 }
                 2 => {
-                    let op = *tape.one_of(&[Op::Neg, Op::Not, Op::Freeze], "unary");
+                    let op = *tape.one_of(self.shape.unary, "unary");
                     let a = self.any(tape);
+                    // `bswap` only at whole bytes.
+                    let op = if op == Op::Bswap && self.b.ty(a).bits(64) % 8 != 0 { Op::Not } else { op };
                     let value = self.b.unary(op, Flags::NONE, a);
                     self.keep(value);
                 }
@@ -1010,7 +1068,7 @@ pub(crate) mod random {
                 }
                 5 => {
                     let a = self.any(tape);
-                    let (from, to) = (self.b.ty(a), ty(tape, "conversion type"));
+                    let (from, to) = (self.b.ty(a), ty(self.shape, tape, "conversion type"));
                     let op = match (to.bits(64), from.bits(64)) {
                         (to, from) if to == from => return,
                         (to, from) if to < from => Op::Trunc,
@@ -1021,14 +1079,27 @@ pub(crate) mod random {
                     self.keep(value);
                 }
                 6 | 7 => {
-                    let ty = *tape.one_of(&STORED, "load type");
+                    let ty = *tape.one_of(self.shape.stored, "load type");
                     let size = ty.bits(64) / 8;
                     let at = size * tape.below(u64::from(DATA / size), "load offset") as u32;
                     let value = self.b.load(ty, Flags::NONE, self.data, at as i32, MemAttrs::aligned(log2(size)));
                     self.keep(value);
                 }
+                9 => {
+                    let op = *tape.one_of(
+                        &[Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow],
+                        "overflow",
+                    );
+                    let a = self.any(tape);
+                    let b = self.of(tape, self.b.ty(a));
+                    let pair = self.b.overflow(op, a, b);
+                    for k in 0..2 {
+                        let value = self.b.project(pair, k);
+                        self.keep(value);
+                    }
+                }
                 _ => {
-                    let ty = *tape.one_of(&STORED, "store type");
+                    let ty = *tape.one_of(self.shape.stored, "store type");
                     let size = ty.bits(64) / 8;
                     let value = self.of(tape, ty);
                     let at = size * tape.below(u64::from(DATA / size), "store offset") as u32;
@@ -1044,6 +1115,14 @@ pub(crate) mod random {
             for value in std::mem::take(&mut self.made) {
                 let wide = match self.b.ty(value).bits(64) {
                     64 => value,
+                    // Both words.
+                    128 => {
+                        let low = self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, value);
+                        let k = self.b.iconst(Ty::I128, 64);
+                        let shifted = self.b.binary(Op::Lshr, Flags::NONE, value, k);
+                        let high = self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, shifted);
+                        self.b.binary(Op::Xor, Flags::NONE, low, high)
+                    }
                     _ => self.b.convert(Op::Zext, Flags::NONE, Ty::I64, value),
                 };
                 let xored = self.b.binary(Op::Xor, Flags::NONE, acc, wide);
@@ -1135,7 +1214,12 @@ pub(crate) mod random {
 
     /// A random program and its arguments, each its parameter's bits.
     pub(crate) fn program(tape: &Tape) -> Result<(Func<Global>, Vec<Val>), BuildError> {
-        let params: Vec<Ty> = tape.vec(0..=4, "parameters", |tape| ty(tape, "parameter"));
+        program_with(tape, &BASE)
+    }
+
+    /// A random program of `shape` and its arguments.
+    pub(crate) fn program_with(tape: &Tape, shape: &'static Shape) -> Result<(Func<Global>, Vec<Val>), BuildError> {
+        let params: Vec<Ty> = tape.vec(0..=shape.params, "parameters", |tape| ty(shape, tape, "parameter"));
         let n = tape.int_in(1usize..=6, "blocks");
         let mut b = Builder::<Global, Full>::new_in(64, Global);
         let sig_params: Vec<Param> = params.iter().map(|&ty| Param::of(ty)).collect();
@@ -1146,14 +1230,14 @@ pub(crate) mod random {
         let counter_slot = b.slot(8 * n as u32, 3, SlotKind::Temp);
         let blocks: Vec<Block> = (0..n).map(|_| b.create_block(BlockKind::Normal)).collect();
         let mut block_params = vec![params.clone()];
-        block_params.extend((1..n).map(|_| tape.vec(0..=3, "block parameters", |tape| ty(tape, "block parameter"))));
+        block_params.extend((1..n).map(|_| tape.vec(0..=3, "block parameters", |tape| ty(shape, tape, "block parameter"))));
         let loops: Vec<bool> = (0..n).map(|at| at > 0 && at + 1 < n && tape.bool("loops")).collect();
         let args: Vec<Val> = params
             .iter()
             .map(|ty| {
                 let bits = ty.bits(64);
                 let value = tape.u128("argument");
-                Val::Int(value & ((1 << bits) - 1))
+                Val::Int(value & ones(bits))
             })
             .collect();
         b.begin(blocks[0]);
@@ -1169,6 +1253,7 @@ pub(crate) mod random {
             b.store(Flags::NONE, count, counters, 8 * at as i32, MemAttrs::aligned(3));
         }
         let mut g = Gen {
+            shape,
             b,
             blocks,
             block_params,

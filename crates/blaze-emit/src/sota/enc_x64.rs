@@ -1367,7 +1367,37 @@ pub(crate) fn shift_cl_sized<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ext:
     buf.push(modrm(3, ext, dst));
 }
 
+/// `shld dst, src, imm8` (`left`, `REX.W 0F A4 /r ib`) or `shrd dst, src, imm8`
+/// (`REX.W 0F AC /r ib`): `dst` shifted by `imm & 63`, the vacated bits filled from `src`.
+pub(crate) fn double_shift_ri<A: Allocator>(buf: &mut Vec<u8, A>, left: bool, dst: XReg, src: XReg, imm: u8) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, if left { 0xa4 } else { 0xac }, modrm(3, src, dst), imm]);
+}
+
+/// `val` into `dst` leaving the flags as they are: [`mov_imm64`]'s forms, but zero as
+/// `mov r32, 0` (`B8+r id`), not `xor`, which writes them. A carry or a comparison's flags
+/// read after it (an `adc` chain, a `cmovcc`) stay the instruction's before it.
+pub(crate) fn mov_imm_keep_flags<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, val: u64) {
+    if val == 0 {
+        emit_rex(buf, false, 0, 0, dst);
+        buf.push(0xb8 | (dst & 7));
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        mov_imm64(buf, dst, val);
+    }
+}
+
+/// `test cl, imm8` (`F6 C1 ib`): a 128-bit shift's bit 6 of its count.
+pub(crate) fn test_cl_imm8<A: Allocator>(buf: &mut Vec<u8, A>, imm: u8) {
+    buf.extend_from_slice(&[0xf6, 0xc1, imm]);
+}
+
 /// `mov byte al, imm8` (`B0 ib`): the count of vector registers a variadic call passes.
+/// `pause` (`F3 90`): the spin-loop hint.
+pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0x90]);
+}
+
 pub(crate) fn mov_al_imm8<A: Allocator>(buf: &mut Vec<u8, A>, imm: u8) {
     buf.extend_from_slice(&[0xb0, imm]);
 }
@@ -1404,6 +1434,11 @@ mod base_set_tests {
         is(&|b| shift_cl_sized(b, 2, 0, 0), &[0x66, 0xd3, 0xc0], "rol ax, cl");
         is(&|b| shift_cl_sized(b, 1, 1, 6), &[0x40, 0xd2, 0xce], "ror sil, cl");
         is(&|b| shift_cl_sized(b, 8, 4, 0), &[0x48, 0xd3, 0xe0], "shl rax, cl");
+        is(&|b| double_shift_ri(b, true, 10, 11, 5), &[0x4d, 0x0f, 0xa4, 0xda, 0x05], "shld r10, r11, 5");
+        is(&|b| double_shift_ri(b, false, 0, 2, 7), &[0x48, 0x0f, 0xac, 0xd0, 0x07], "shrd rax, rdx, 7");
+        is(&|b| mov_imm_keep_flags(b, 9, 0), &[0x41, 0xb9, 0, 0, 0, 0], "mov r9d, 0");
+        is(&|b| mov_imm_keep_flags(b, 0, 5), &[0xb8, 5, 0, 0, 0], "mov eax, 5");
+        is(&|b| test_cl_imm8(b, 64), &[0xf6, 0xc1, 0x40], "test cl, 64");
     }
 }
 

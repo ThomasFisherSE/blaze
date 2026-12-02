@@ -1,0 +1,6 @@
+# blaze-emit's kept failing tapes (docs/v2/plan/design/test.md, piece S3), compiled in by
+# `blaze_sim::sim_kept!()` and replayed first by `blaze_sim::check_kept`.
+# One line a tape, as a failure's report prints it after `blaze-sim keep: `:
+#   <test path> v<primitives version> <tape>  # <date> <one line why>
+# Lines are only added; a line whose test is renamed moves to the new path.
+sota_x64_run_tests::sota_wide_random_programs_agree_with_the_evaluator v1 0 1 1 1 0*8 6 0 5 6 4 0 1 0*6 6 1 9  # 2026-12-02 at Fast an i8 `uadd_overflow` made as an i128 one (its operand's type read from `data`, the index of its operands)
