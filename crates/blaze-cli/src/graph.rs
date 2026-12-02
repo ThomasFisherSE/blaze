@@ -248,6 +248,51 @@ impl Parts {
     }
 }
 
+/// What a command asks of the unit graph beyond the checkout's files and its selection: cargo's
+/// feature flags as the command was given them (`--features`/`-F`, `--all-features`,
+/// `--no-default-features`; main.rs `Flags`), for the graph's [`Ask`]. They apply to the
+/// selected packages (blaze-unit-graph's rule 4 and `Selected`). Canonical: each feature once,
+/// sorted, so the words' order and splitting move no key. They are an input of everything
+/// checked or built under them: the graph's source holds them (blaze-unit-graph record.rs
+/// `Source::ask`), and the stored answer's root is named by them (engine_answer.rs
+/// `asked_root_name`), so a toggle never stands on an answer of other features and toggling
+/// back finds its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GraphAsk<'f> {
+    pub features: &'f [&'f str],
+    pub all_features: bool,
+    pub no_default_features: bool,
+}
+
+impl<'f> GraphAsk<'f> {
+    /// No flag: each root's `default`.
+    pub const NONE: GraphAsk<'static> = GraphAsk { features: &[], all_features: false, no_default_features: false };
+
+    /// The flags of `flags`, canonical, in `frame`.
+    pub(crate) fn of(flags: &crate::Flags<'_>, frame: &'f Frame) -> GraphAsk<'f> {
+        let mut features: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(flags.features.len(), frame);
+        features.extend(flags.features.iter().map(|feature| &*frame.alloc_str(feature)));
+        features.sort_unstable();
+        features.dedup();
+        GraphAsk { features: features.into_bump_slice(), all_features: flags.all_features, no_default_features: flags.no_default_features }
+    }
+
+    /// Whether no flag was given.
+    pub fn is_none(&self) -> bool {
+        *self == GraphAsk::NONE
+    }
+
+    /// The ask's bytes, each part handed to `part` (engine_answer.rs names a root by them).
+    pub fn parts(&self, mut part: impl FnMut(&[u8])) {
+        part(b"features");
+        part(&(self.features.len() as u64).to_le_bytes());
+        for feature in self.features {
+            part(feature.as_bytes());
+        }
+        part(&[u8::from(self.all_features), u8::from(self.no_default_features)]);
+    }
+}
+
 /// The job's inputs and what its entries mapped, for the command.
 pub struct Graph<'f> {
     /// The job's source (`unit_graph_task::source`), handed in `Start`.
@@ -280,12 +325,14 @@ impl<'f> Graph<'f> {
         host: Targeted,
         wasm_host: Option<TargetDesc<'static>>,
         tests: bool,
+        features: GraphAsk<'_>,
+        selected: Option<&[&str]>,
         heap: &'static blaze_own::Heap,
         frame: &'f Frame,
     ) -> Graph<'f> {
         let told = RustflagsTold(&target.flags);
         let told = told.any().then(|| held_str(bstd::mem::format_in!(frame, "{told}").as_str(), frame));
-        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, wasm_host, tests, heap, frame);
+        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, wasm_host, tests, features, selected, heap, frame);
         graph.told = told;
         graph
     }
@@ -294,7 +341,8 @@ impl<'f> Graph<'f> {
     /// scripts), `host` (both from [`target_of`], each asked for its unit's kind), plus optional
     /// `wasm_host` (`wasm64-blaze-wasip1`, from [`wasm_host_of`]) so wasm64-only locked deps of
     /// build scripts and proc macros are fetched during discovery; `workspace_read` is the units'
-    /// source.
+    /// source. Every member is a root; `features` apply to the members named by `selected`
+    /// (`-p`, a member's folder, `--workspace --exclude`), to every member when it is `None`.
     #[expect(clippy::too_many_arguments, reason = "graph task constructor taking target, host, and optional wasm64 host descriptions")]
     pub fn new(
         parts: Parts,
@@ -304,12 +352,26 @@ impl<'f> Graph<'f> {
         host: TargetDesc<'static>,
         wasm_host: Option<TargetDesc<'static>>,
         tests: bool,
+        features: GraphAsk<'_>,
+        selected: Option<&[&str]>,
         heap: &'static blaze_own::Heap,
         frame: &'f Frame,
     ) -> Graph<'f> {
         let mut roots = Vec::with_capacity_in(parts.members.len(), heap.alloc());
         roots.extend(parts.members.iter().map(|(id, _)| *id));
-        let ask = Ask { roots, features: Vec::new_in(heap.alloc()), all_features: false, no_default_features: false, tests };
+        let mut asked = Vec::with_capacity_in(features.features.len(), heap.alloc());
+        asked.extend(features.features.iter().map(|feature| blaze_own::String::from_str_in(feature, heap.alloc())));
+        let selected = match selected {
+            None => blaze_unit_graph::Selected::Roots,
+            Some(names) => {
+                let mut only = Vec::with_capacity_in(names.len(), heap.alloc());
+                only.extend(parts.members.iter().filter(|(_, member)| names.contains(&member.name.as_str())).map(|(id, _)| *id));
+                only.sort_unstable();
+                only.dedup();
+                blaze_unit_graph::Selected::Only(only)
+            }
+        };
+        let ask = Ask { roots, features: asked, all_features: features.all_features, no_default_features: features.no_default_features, selected, tests };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));

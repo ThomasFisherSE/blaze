@@ -335,7 +335,7 @@ fn main() -> ExitCode {
         member_dirs.insert(id.0, root.join(m.dir.as_str()));
         facts.push((id, Package::from_member(m, alloc)));
     }
-    let ask: &'static Ask<'static> = leak(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests: false });
+    let ask: &'static Ask<'static> = leak(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: false });
     let target: &'static TargetDesc<'static> = leak(mac(alloc));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in facts {

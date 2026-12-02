@@ -257,7 +257,7 @@ fn main() {
         }
     }
     let ask: &'static Ask<'static> =
-        Box::leak(Box::new(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests }));
+        Box::leak(Box::new(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac(alloc)));
     source.platform("target", target).platform("host", target).ask(ask);
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);

@@ -432,6 +432,13 @@ struct Flags<'a> {
     select: run_package::Select<'a>,
     /// Every `--exclude <name>` (only with `--workspace`): `Select::exclude` is made from it.
     exclude: std::vec::Vec<&'a str>,
+    /// Each feature of every `--features`/`-F` word, split at commas and spaces as cargo splits
+    /// them, in the order given (graph.rs `GraphAsk::of` sorts them and drops repeats).
+    features: std::vec::Vec<&'a str>,
+    /// `--all-features`.
+    all_features: bool,
+    /// `--no-default-features`.
+    no_default_features: bool,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
@@ -475,6 +482,9 @@ impl<'a> Flags<'a> {
             status_every: None,
             select: run_package::Select::NONE,
             exclude: std::vec::Vec::new(),
+            features: std::vec::Vec::new(),
+            all_features: false,
+            no_default_features: false,
             open: blaze_run::viewer::OpenExplore::No,
             quiet: false,
             output: None,
@@ -587,6 +597,19 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if !flags.exclude.is_empty() && !flags.select.workspace {
         return Err(CliError::Usage("--exclude leaves members out of --workspace: give --workspace too"));
     }
+    // cargo's feature flags (`check`, `build`, `run`, `test`): a word lists features, split at
+    // commas and whitespace as cargo splits it; `dep:` is the manifest's form, refused as cargo
+    // refuses it ("feature `dep:x` is not allowed to use explicit `dep:` syntax").
+    for word in parsed.values("features") {
+        for feature in word.split(|c: char| c == ',' || c.is_whitespace()).filter(|feature| !feature.is_empty()) {
+            if feature.starts_with("dep:") || feature.contains("/dep:") {
+                return Err(CliError::Usage("--features names a feature, `member/feature` or `dependency/feature`; `dep:<name>` is the manifest's form, not the command line's"));
+            }
+            flags.features.push(feature);
+        }
+    }
+    flags.all_features = parsed.has("all-features");
+    flags.no_default_features = parsed.has("no-default-features");
     if let Some(path) = parsed.last_value("output") {
         flags.output = Some(path);
     }
@@ -1916,6 +1939,35 @@ mod tests {
         for words in [&["blaze", "why", "src/lib.rs", "-p", "a"][..], &["blaze", "check", "--bin", "a"], &["blaze", "build", "--workspace"]] {
             assert!(matches!(flags(&args_of(words)), Err(CliError::UsageText(_))), "{words:?} is refused");
         }
+    }
+
+    /// `check`, `build`, `run` and `test` take cargo's three feature flags: `--features`/`-F`
+    /// words split at commas and spaces, repeatable, made canonical (sorted, each once) for the
+    /// graph's ask; `dep:` is refused as cargo refuses it; `why` (the stored answer) takes none.
+    /// CONTROL: before, each was refused as a flag the command does not know.
+    #[test]
+    fn the_four_commands_take_cargos_feature_flags() {
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("a frame");
+        for command in ["check", "build", "run", "test"] {
+            let args = args_of(&["blaze", command, "--features", "b,a  c", "-F", "a", "--features=m/x", "--all-features", "--no-default-features"]);
+            let parsed = flags(&args).unwrap_or_else(|error| panic!("{command}: {error}"));
+            assert_eq!(parsed.features, ["b", "a", "c", "a", "m/x"], "{command}");
+            assert!(parsed.all_features && parsed.no_default_features, "{command}");
+            let ask = crate::graph::GraphAsk::of(&parsed, &frame);
+            assert_eq!(ask.features, ["a", "b", "c", "m/x"], "{command}: canonical");
+            assert!(!ask.is_none());
+            let plain_args = args_of(&["blaze", command]);
+            let plain = flags(&plain_args).expect("no flag");
+            assert!(crate::graph::GraphAsk::of(&plain, &frame).is_none(), "{command}: no flag is no ask");
+            let dep = args_of(&["blaze", command, "--features", "dep:x"]);
+            assert!(matches!(flags(&dep), Err(CliError::Usage(_))), "{command}: `dep:` is refused");
+        }
+        assert!(matches!(flags(&args_of(&["blaze", "why", "src/lib.rs", "--features", "a"])), Err(CliError::UsageText(_))));
     }
 
     /// `blaze-cli-spec::blaze_app::BLAZE_APP` is the single source of truth for help, `export -> build`

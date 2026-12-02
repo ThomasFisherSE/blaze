@@ -71,12 +71,21 @@ const fn flag_rest(
     }
 }
 
+/// cargo's three feature flags, with cargo's meaning (resolver 2's): they apply to the selected
+/// packages (`check`, `build`, `run`, `test`).
+const FEATURES: ArgSpec = flag_multi("features", "features", Some('F'), "<features>", "Turn on these features of the selected packages (comma or space separated, repeatable; `member/feature`, `dependency/feature`)", false);
+const ALL_FEATURES: ArgSpec = flag_bool("all-features", "all-features", None, "Turn on every feature of the selected packages", false);
+const NO_DEFAULT_FEATURES: ArgSpec = flag_bool("no-default-features", "no-default-features", None, "Leave the `default` feature of the selected packages off", false);
+
 /// `check`'s flags: which members it checks (cargo's words: `-p`, `--workspace` with
-/// `--exclude`), then [`ANSWER_FLAGS`]'.
+/// `--exclude`), with which features, then [`ANSWER_FLAGS`]'.
 const CHECK_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Check only this package and what it depends on (repeatable)", false),
     flag_bool("workspace", "workspace", None, "Check every member, even when given a member's folder", false),
     flag_multi("exclude", "exclude", None, "<name>", "With --workspace: leave this package out (repeatable)", false),
+    FEATURES,
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", false),
     flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", false),
     flag_rest("fix", "fix", "[selector...]", "Apply fixes (id, code, path, or all)", false),
@@ -113,6 +122,9 @@ const ANSWER_FLAGS: &[ArgSpec] = &[
 const BUILD_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to build", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to build", false),
+    FEATURES,
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     flag_bool("release", "release", Some('r'), "Build a standalone AOT PGO-optimized release binary", false),
     flag_bool("standalone", "standalone", None, "Build a standalone AOT binary instead of JIT-on-call", false),
     flag_value("target", "target", None, "<triple>", "Build target (native or wasm64)", false),
@@ -138,6 +150,9 @@ const JIT_EXEC_FLAGS: &[ArgSpec] = &[
 const RUN_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to run", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to run", false),
+    FEATURES,
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     flag_bool("quiet", "quiet", Some('q'), "Do not print status lines", false),
     flag_multi("grant", "grant", None, "<k=v>", "Grant an environment/host capability", false),
     flag_bool("open", "open", None, "Open Explore viewer in browser", false),
@@ -160,6 +175,9 @@ const TEST_FLAGS: &[ArgSpec] = &[
     flag_bool("workspace", "workspace", None, "Test every member, even when given a member's folder", false),
     flag_multi("exclude", "exclude", None, "<name>", "With --workspace: leave this package out (repeatable)", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to test", false),
+    FEATURES,
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
     flag_bool("verbose", "verbose", Some('v'), "Print verbose diagnostic notes (including cfg-excluded files)", false),

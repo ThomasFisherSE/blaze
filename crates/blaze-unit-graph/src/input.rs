@@ -336,16 +336,41 @@ impl Resolver {
 }
 
 /// What the user asked: the root packages (`-p`, `--workspace`), the `--features`,
-/// `--all-features` and `--no-default-features` flags, and whether tests are built (`check
-/// --tests`, `test`), which brings in the roots' dev-dependencies.
+/// `--all-features` and `--no-default-features` flags and the roots they apply to, and whether
+/// tests are built (`check --tests`, `test`), which brings in the roots' dev-dependencies.
 #[derive(Clone, Debug)]
 pub struct Ask<'a> {
     pub roots: AVec<'a, blaze_manifest::lock::LockId>,
-    /// `f` (each root that has it) or `package/f`.
+    /// `f` (each selected root that has it) or `package/f`.
     pub features: AVec<'a, Text<'a>>,
     pub all_features: bool,
     pub no_default_features: bool,
+    /// The roots the three feature flags apply to (rule 4).
+    pub selected: Selected<'a>,
     pub tests: bool,
+}
+
+/// Which roots the command line's feature flags apply to: cargo's "selected packages" (the
+/// Cargo Book, "Features", "Resolver version 2 command-line flags": `--features`,
+/// `--all-features` and `--no-default-features` apply to each package selected with `-p` or
+/// `--workspace`). A root not selected takes its `default` alone; it is still a root, so its
+/// dependencies' features unify with the selected roots' (blaze resolves the workspace once).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Selected<'a> {
+    /// Every root (`--workspace`, or no selection).
+    Roots,
+    /// These roots, sorted, each once; each is one of [`Ask::roots`].
+    Only(AVec<'a, blaze_manifest::lock::LockId>),
+}
+
+impl Selected<'_> {
+    /// Whether the flags apply to `root`.
+    pub fn has(&self, root: blaze_manifest::lock::LockId) -> bool {
+        match self {
+            Selected::Roots => true,
+            Selected::Only(roots) => roots.binary_search(&root).is_ok(),
+        }
+    }
 }
 
 /// Which host-executed target of a package to resolve for a specific execution platform

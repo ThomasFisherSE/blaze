@@ -469,6 +469,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
     let ws_scoped = crate::engine_answer::scoped_root_name(
         "ws",
         crate::engine_check::CheckScope::Test { packages: &["ws"], bin: None, bin_roots: &[] },
+        crate::graph::GraphAsk::NONE,
         frame,
     );
     let other_root = crate::engine_answer::root_name("other", frame);
