@@ -257,6 +257,34 @@ fn hello_records_name_targets_by_symbol() {
     assert_eq!(line, "hello: 1 instance, 1 record; targets: 0 by symbol, 1 C name (write); 0 literal words");
 }
 
+/// The hello-world rung's records made for x86-64 Linux: each entry reads back (`EntryView::read`
+/// takes x86-64 instructions, which are of many lengths) and keeps the record form's promise by
+/// its sites (blaze-emit `no_address_word`). Prints
+/// `hello for x86-64: 1 instance, every entry reads and holds no address`.
+#[test]
+fn hello_records_for_x86_64_read_back() {
+    let dir = ladder().join("3-hello");
+    let edition = edition_of(&dir);
+    let overflow = rungs::x::overflow_of(&dir);
+    let files = sources(&dir);
+    let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
+    let shelf = edition.starts_with("blaze-").then(|| format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME")));
+    let new = NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow };
+    let mut store = MemoryStore::new_in(Alloc::global());
+    let builder = Builder { isa: Isa { arch: blaze_emit::Arch::X86_64, lse: false, os: Os::Linux }, ..builder_of(TierName::Reference, overflow, &edition) };
+    let met = {
+        let mut run = RecordRun::planted(&mut store, builder, ReadPlant::None).unwrap_or_else(|e| panic!("3-hello for x86-64: {e}"));
+        build_records_new(&views, "src/main.rs", new, &mut run, Alloc::global()).unwrap_or_else(|e| panic!("3-hello for x86-64: {e}"));
+        run.met
+    };
+    for m in &met {
+        check_entry("3-hello for x86-64", &store, m, &met).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let line = format!("hello for x86-64: {} instance, every entry reads and holds no address", met.len());
+    println!("{line}");
+    assert_eq!(line, "hello for x86-64: 1 instance, every entry reads and holds no address");
+}
+
 /// Every running and support rung: prints
 /// `corpus: <R> rungs, <N> instances, <S> distinct symbols, 0 literal words, 0 refused`, with
 /// S equal to N (no two instances of one program share a symbol).

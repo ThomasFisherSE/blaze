@@ -4565,10 +4565,10 @@ mod tests {
     }
 
     /// The record path follows `Isa::arch`: an x86-64 `Isa` makes an x86-64 record (in its head,
-    /// read back), and an instruction the x86-64 tier does not take on the base machine (`clz`
-    /// needs `lzcnt`) is refused naming x86-64, where the same function on AArch64 emits.
+    /// read back). The x86-64 Sota emitter refuses `clz` on the base machine (it needs
+    /// `lzcnt`); the record path takes it, since x86-64's records are the Reference tier's.
     #[test]
-    fn the_isa_architecture_picks_the_record_and_names_a_refusal() {
+    fn the_isa_architecture_picks_the_record() {
         use blaze_code::record::{Arch, CodeView};
         let alloc = test_alloc();
         let x86 = crate::Isa { arch: Arch::X86_64, lse: false, os: crate::Os::Linux };
@@ -4584,10 +4584,10 @@ mod tests {
         assert_eq!(CodeView::read(&bytes).expect("reads back").arch(), Arch::X86_64);
 
         let clz = one_op(Some(Op::Clz), alloc);
-        match crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc) {
-            Err(crate::RecordEmitError::Refused { arch: Arch::X86_64, .. }) => {}
-            other => panic!("clz on base x86-64 must be refused naming x86-64, got {:?}", other.map(|(r, ..)| r.arch)),
-        }
+        assert!(emit_sota_x64(clz.verified().view(), &NoNames, CallMode::GotSlot, 0, alloc).is_err(), "base x86-64 Sota has no `lzcnt`");
+        let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc)
+            .expect("clz emits on x86-64 through the Reference tier");
+        assert_eq!(record.arch, Arch::X86_64);
         let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, arm, &[], alloc)
             .expect("clz emits on AArch64");
         assert_eq!(record.arch, Arch::Arm64);

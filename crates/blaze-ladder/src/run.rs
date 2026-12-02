@@ -24,7 +24,7 @@ use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, Stati
 /// name blaze-build.
 pub use blaze_build::OverflowChecks;
 pub use blaze_build::Panic;
-use blaze_emit::{Code, EmitError, Isa, Os, Via};
+use blaze_emit::{Code, EmitError, Isa, Via};
 use blaze_own::Alloc;
 use blaze_typeck::{
     Adt, CheckError, DiagCode, ExprId, InferCtx, ItemKey, LangItem, List, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys,
@@ -1433,17 +1433,9 @@ impl Built {
     }
 }
 
-/// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
-/// (Armv8.1); the code runs in this process, so its system is this one's.
+/// The machine the code is emitted for: the code runs in this process, so this one.
 fn isa() -> Isa {
-    Isa {
-        arch: blaze_emit::Arch::Arm64,
-        lse: true,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    }
+    Isa::HOST.expect("blaze runs only on a machine blaze-emit makes code for (blaze-emit `Isa::HOST`)")
 }
 
 /// The thread-locals' descriptor static: not an item of the program, so a key of its own,

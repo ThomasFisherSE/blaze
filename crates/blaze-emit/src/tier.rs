@@ -10,23 +10,25 @@ use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{EmitError, Isa, Os, RecordEmitError, emit_record};
 
-/// The Reference tier: every value in its stack cell, arm64 only.
+/// The Reference tier: every value in its stack cell; AArch64 (pass.rs), and x86-64 on Linux
+/// (pass_x64.rs).
 pub struct Reference;
 
 impl Tier for Reference {
     const NAME: TierName = TierName::Reference;
 
     fn emit<'a>(&self, func: Verified<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-        if machine.arch != Arch::Arm64 {
-            return Err(TierError::Machine { tier: Self::NAME, machine });
-        }
         let os = match machine.os {
             blaze_tier::Os::MacOs => Os::MacOs,
             blaze_tier::Os::Linux => Os::Linux,
         };
+        // x86-64 is pass_x64.rs's, on Linux alone (its thread-locals and unwinder).
+        if machine.arch == Arch::X86_64 && os != Os::Linux {
+            return Err(TierError::Machine { tier: Self::NAME, machine });
+        }
         // Feature bits other than LSE permit code this tier never emits: base code runs on any
-        // machine that has them.
-        let isa = Isa { arch: Arch::Arm64, lse: machine.features & Machine::LSE != 0, os };
+        // machine that has them (x86-64: the base set with SSE2, every x86-64 core's).
+        let isa = Isa { arch: machine.arch, lse: machine.arch == Arch::Arm64 && machine.features & Machine::LSE != 0, os };
         // The routine table is the seam's input (`Names::routines`, D197 root 6 piece (a)): an
         // `f128` operation calls its routine where the caller binds it and is refused naming it
         // where not. Which routines the function calls is in the record's function targets, so
@@ -70,10 +72,8 @@ fn refused(error: RecordEmitError) -> TierError {
         RecordEmitError::TrapOrdinal { ordinal: _, unreachables: _ } => {
             TierError::Refused { tier: TIER, inst: None, what: "a trap source past the function's `unreachable` instructions" }
         }
-        // `emit` refuses any machine but AArch64 before it reaches the record path, which
-        // makes these for x86-64 alone; the seam keeps the reason.
+        // The Sota record path's x86-64 refusals; the seam keeps the reason.
         RecordEmitError::NoTier { arch: _, why } => TierError::Refused { tier: TIER, inst: None, what: why },
-        RecordEmitError::Refused { arch: _, refusal } => refusal,
     }
 }
 
