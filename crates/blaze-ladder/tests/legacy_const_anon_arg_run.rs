@@ -121,6 +121,40 @@ pub extern \"C\" fn main() -> i32 {
     assert_eq!(got, Ok(71), "the literal is the const argument");
 }
 
+/// A constant item NAMED at the listed position (stdarch callers' `_mm_srli_epi64(a, SHIFT)`):
+/// its value is the caller's to give, as for any written constant: 1 + 80.
+#[test]
+fn a_constant_item_legacy_const_argument_runs() {
+    let got = run("
+const EIGHT: u32 = 8;
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    (shr(256, EIGHT) + 80) as i32
+}
+");
+    println!("CONSTANT ITEM LEGACY ARGUMENT: {got:?}");
+    assert_eq!(got, Ok(81), "`shr(256, EIGHT)` is `shr::<EIGHT>(256)`");
+}
+
+/// A `const fn` call at the listed position (stdarch callers' `_mm_shuffle_epi32(a,
+/// order(0, 1, 2, 3))`): its anonymous constant: 1 + 90.
+#[test]
+fn a_const_fn_call_legacy_const_argument_runs() {
+    let got = run("
+const fn eight() -> u32 {
+    4 + 4
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    (shr(256, eight()) + 90) as i32
+}
+");
+    println!("CONST FN CALL LEGACY ARGUMENT: {got:?}");
+    assert_eq!(got, Ok(91), "`shr(256, eight())` is `shr::<{{ eight() }}>(256)`");
+}
+
 /// A local at the listed position is no constant (rustc E0435): never run.
 #[test]
 fn a_local_legacy_const_argument_is_refused() {
