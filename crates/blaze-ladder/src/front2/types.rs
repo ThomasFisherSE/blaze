@@ -1015,6 +1015,32 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         })
     }
 
+    /// [`Builder::const_term`] of the constant written at `at` of `v`. One written inside an
+    /// expansion lowered into `v` (a type macro's: pattern_ty.rs `macro_ty`, type_expand.rs; a
+    /// body's type a macro wrote) is read with the marks `v` holds for ITS tokens, as a path
+    /// there is ([`super::item_site::written_site`] asks [`View::mark_of_path`] first): the
+    /// builder's own marks are of the item's text, which holds no token of an expansion. syn's
+    /// `custom_punctuation_repr!` writes `[Span; 0 + $crate::custom_punctuation_len!(lenient,
+    /// -)]`, whose `$crate` names syn by its mark alone (the Reference, "Macros By Example",
+    /// "Hygiene"); read unmarked, the anonymous constant's lowering refused "`$crate` outside an
+    /// expansion" and bevy_scene_macros (`custom_punctuation!(TwoMinus, --)`) did not
+    /// self-compile.
+    pub(super) fn const_term_at(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, at: BodyRange, want: &dyn Fn(&mut PortableTys<'_>) -> Result<PTy, Why>) -> Result<PTy, Why> {
+        let text = v.text_at(at)?;
+        let r = v.site(at)?;
+        if !at.in_expansion() {
+            return self.const_term(tys, env, text, r, want);
+        }
+        let alloc = tys.alloc();
+        let rows = v.marks_in(at, alloc)?;
+        let column = |e: blaze_expand::origin_column::ColumnError| program(format!("the marks of the constant `{text}` an expansion wrote: {e:?}"), r);
+        let bytes = blaze_lower::mark_site::column_of_copy(text, &rows, alloc).map_err(column)?;
+        // Read for this one constant: the column lives as long as `bytes`, this call.
+        let (column, _) = blaze_expand::origin_column::OriginsRef::open(&bytes).map_err(column)?;
+        let own = Builder { resolver: Paths { names: self.resolver.names }, heads: self.heads, marks: Some(blaze_scope::crate_roots::TextMarks { text, column }) };
+        own.const_term(tys, env, text, r, want)
+    }
+
     /// A constant written as a generic argument, an array length or a const parameter's
     /// default (the Reference, "Generic parameters", "Const generics"): a block `{ e }` is read
     /// as `e`; `_` is a hole; a const parameter in scope is `ConstParam`; a literal or a
@@ -1317,16 +1343,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                     at_mark(Ns::Value)?;
                                 }
                                 let want = |tys: &mut PortableTys<'_>| self.const_want(tys, env, v, target, index, ar);
-                                self.const_term(tys, env, name, ar, &want)?
+                                self.const_term_at(tys, env, v, v.type_range(t)?, &want)?
                             }
                         }
                     },
                     lf::GenericArg::Const(c) => {
                         let at = v.const_range(c)?;
                         let ar = v.site(at)?;
-                        let text = v.text_at(at)?;
                         let want = |tys: &mut PortableTys<'_>| self.const_want(tys, env, v, target, index, ar);
-                        self.const_term(tys, env, text, ar, &want)?
+                        self.const_term_at(tys, env, v, at, &want)?
                     }
                     _ => continue,
                 };
@@ -1528,7 +1553,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
                     None => match body_const_len(&self.resolver, self.marks, self.heads, env, v, t, text, lr)? {
                         Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
-                        None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
+                        None => self.const_term_at(tys, env, v, at, &|_| Ok(usize_ty))?,
                     },
                 };
                 intern(tys, PNode::Array(kids[0], n))
