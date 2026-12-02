@@ -20,7 +20,8 @@ use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::{List, PNode, PTy, PTys};
 
-use super::body::{Body, identifiers};
+use super::anon::scope_words;
+use super::body::Body;
 use super::check::{CheckFail, Records, const_eval_fail, const_nested_fail, eval_len};
 use super::locals::LocalNs;
 use super::source::NamesSource;
@@ -99,12 +100,12 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             continue;
         }
         let local = expr_scope.is_some_and(|scope| {
-            identifiers(inner).any(|ident| {
+            scope_words(inner).any(|ident| {
                 r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Value).is_some()
                     || r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Type).is_some()
             })
         });
-        let use_body = local || (!marks.is_empty() && identifiers(inner).next().is_some());
+        let use_body = local || (!marks.is_empty() && scope_words(inner).next().is_some());
         let ask = if use_body {
             let Some(scope) = expr_scope else { continue };
             let Ok(leading) = u32::try_from(source.len().saturating_sub(source.trim_start().len())) else { continue };

@@ -1142,11 +1142,11 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 
     /// Whether the constant expression `text`, written in block `scope` of this body, names an
     /// item declared in the body ([`super::locals::Locals::find`] in either namespace, from
-    /// that block outwards). Each identifier is asked (a number's digits and suffix are one
-    /// token, never an identifier); one that only a block's glob `use` gives is not seen.
+    /// that block outwards). Each word a lookup reads is asked ([`super::anon::scope_words`]:
+    /// a path's first segment); one that only a block's glob `use` gives is not seen.
     fn names_body_item(&self, text: &str, scope: u32) -> bool {
         use super::locals::LocalNs;
-        identifiers(text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
+        super::anon::scope_words(text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
     }
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
@@ -1174,7 +1174,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // is about where names resolve. Before (tempo t1935d, 7 lines; ladder
             // legacy_const_anon_arg_run), such an argument had no path to take a block from
             // (`scope_within`) and was refused "whose enclosing block is missing".
-            if identifiers(inner).next().is_none() {
+            if super::anon::scope_words(inner).next().is_none() {
                 return None;
             }
         }
@@ -1322,35 +1322,6 @@ fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathI
 /// The block of the first path written inside `at` (an expression's range), which is the
 /// block the expression's names are read in; `None` when no path is written there (the
 /// expression names nothing).
-/// The words of the constant expression `text` that may be names: each run of identifier
-/// bytes not starting with a digit (a number's digits and suffix are one token, never an
-/// identifier). A word inside a string literal is one too: a superset, never short of a name.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    core::iter::from_fn(move || {
-        while i < bytes.len() {
-            if !word(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && word(bytes[i]) {
-                i += 1;
-            }
-            if bytes[start].is_ascii_digit() {
-                continue;
-            }
-            // `word` splits only at ASCII bytes, so both ends are char boundaries.
-            if let Some(ident) = text.get(start..i) {
-                return Some(ident);
-            }
-        }
-        None
-    })
-}
-
 fn scope_within(view: &View<'_>, at: blaze_lower::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
         let p = blaze_typeck::PathIdx(p as u32);

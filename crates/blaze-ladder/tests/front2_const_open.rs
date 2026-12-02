@@ -149,6 +149,28 @@ fn main() {}
     expect("ground Self", &got, &[true, false, true, false]);
 }
 
+/// A const parameter's default over a path whose LATER segment is spelled like a parameter is
+/// no expression over that parameter: unsynn 0.3's `struct DelimitedVec<T, D, P = .., const
+/// MIN: usize = 0, const MAX: usize = { usize::MAX }>` (`usize::MAX` is the type's associated
+/// constant; the Reference, "Paths": only a first segment is read in scope). Its head was
+/// refused "a constant expression over a generic parameter", so every impl over it was a
+/// refused impl and variadics_please, which parses with unsynn, did not self-compile.
+/// Expected lines: "later segment: unwrap: clean", "later segment: full: clean", "later
+/// segment: short: diags [..]" (a `D<u8, 0, 3>` where the default `usize::MAX` is the type).
+#[test]
+fn a_later_segment_named_like_a_parameter_is_no_parameter() {
+    const TEXT: &str = "struct D<T, const MIN: usize = 0, const MAX: usize = { usize::MAX }>(T);
+trait Take<U> { fn take(self) -> U; }
+impl<T, const MIN: usize, const MAX: usize> Take<T> for D<T, MIN, MAX> { fn take(self) -> T { self.0 } }
+fn unwrap(d: D<u8>) -> u8 { d.take() }
+fn full(d: D<u8>) -> D<u8, 0, { usize::MAX }> { d }
+fn short(d: D<u8>) -> D<u8, 0, 3> { d }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["unwrap", "full", "short"]);
+    expect("later segment", &got, &[true, true, false]);
+}
+
 /// State three stays a typed refusal naming the constant, never a value and never clean: the
 /// Reference's own example of what is not allowed, "fn bad_function<const N: usize>() ->
 /// [u8; {N + 1}]" ("Not allowed to combine in other expressions in types, such as the
