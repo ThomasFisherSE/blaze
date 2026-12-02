@@ -176,9 +176,13 @@ Each is a known stop between today and a large Bevy workspace building and runni
 5. **A function's address in a static.** Constant evaluation refuses memchr's
    `static FN: AtomicPtr<()>` ("a pointer used as an integer"), which leaves one unbuilt stub in
    every release build. It traps only if called.
-6. **Feature selection.** `--features`, `--all-features` and `--no-default-features` are refused
-   on every command, and `cfg(debug_assertions)` is always on.
-7. **Smaller:** the build script of a member that calls git reruns on every command; the native
+6. **Features and profiles.** Under `-p`, features are unified across the whole workspace,
+   unlike cargo; dev-dependency features leak into `build` and `run`; `opt-level` and the other
+   codegen profile keys are dropped without a note.
+7. **A failed run kept as a pass.** After a transient failure (io_uring ENOMEM) an incomplete
+   answer was saved and stood as a certificate on every later run of the same ask;
+   `blaze clean .` does not clear it.
+8. **Smaller:** the build script of a member that calls git reruns on every command; the native
    build-script runner ignores `BLAZE_SANDBOX`; reverting an edit recompiled the function once;
    cargo's `[lints]` levels are not applied; `check` cannot start inside a member folder.
 
@@ -213,6 +217,8 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/x86-spin-pause` (on `x86-reference-tier`) | `llvm.x86.sse2.pause`, the intrinsic behind `spin_loop`. | yes | target tests, an x86 run test |
 | `patch/x86-resolver-vector-state` (on `x86-run-fault-names`) | The x86-64 resolver saved only the low 128 bits of `xmm0–7`, so a first call passing `__m256`/`__m512` by value could lose its upper halves. Now XSAVE. AVX-512 untested (no such host). | yes, a fix to upstream code | one test with its own control |
 | `patch/consteval-simd-splat` (from `fork-base`) | Const eval of `simd_splat` (`Simd::ZERO`, which hashbrown's `HashMap` reaches on x86). | yes | `simd_splat_fills_every_lane` |
+| `patch/feature-selection` (on `check-package-selection`) | `--features`/`-F`, `--all-features`, `--no-default-features` were refused on every command. They now apply to the selected packages and are hashed into the graph's ask and the stored answer's root name. Unification is still whole-workspace under `-p`, unlike cargo. | yes | `blaze-unit-graph`, `blaze-cli-spec`, `blaze-cli` |
+| `patch/debug-assertions-by-profile` (on `toolchain-file-notice`; contains a merge of `feature-selection`) | `cfg(debug_assertions)` was on for every unit in every profile. Now on in dev, off in release, with the root `[profile.dev]`/`[profile.release]` setting honoured. Host units and std keep it on. | yes, after `feature-selection` | `blaze-manifest`, `blaze-unit-graph` `unit_cfgs` |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
