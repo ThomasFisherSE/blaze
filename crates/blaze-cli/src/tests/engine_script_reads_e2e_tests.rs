@@ -64,6 +64,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
                 ReadKind::Listing => "dir",
                 ReadKind::Stat => "stat",
                 ReadKind::Git => "git",
+                ReadKind::GitCommon => unreachable!("the double reads no linked worktree's git folder"),
             };
             recorded.push((format!("{word}:{path}"), (answer != reads::NONE).then_some(answer)));
             if *kind == ReadKind::File && answer == blaze_proc_macro::script_sandbox::file_answer(b"one\n") {

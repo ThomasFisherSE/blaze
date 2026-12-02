@@ -61,6 +61,7 @@ fn run(io: &Io, script: &[(ReadKind, &str)], plant: ReadsPlant) -> (reads::ReadL
             ReadKind::Listing => "dir",
             ReadKind::Stat => "stat",
             ReadKind::Git => "git",
+            ReadKind::GitCommon => unreachable!("the fake reads no linked worktree's git folder"),
         };
         // The sandbox records no digest for nothing there.
         recorded.push((format!("{word}:{path}"), (answer != reads::NONE).then_some(answer)));
@@ -370,11 +371,228 @@ fn a_pinned_tree_covers_only_observations_named_by_its_grant() {
     let file = Some(blaze_proc_macro::script_sandbox::file_answer(b"private"));
     let valid = [("file:header.h", file), ("stat:missing", None)];
     assert_eq!(reads::pinned_reads(valid.into_iter(), alloc), Ok(()));
-    for (subject, variant) in [("changed-during-run:file:header.h", "Conflicting"), ("unknown:header.h", "Kind"), ("git:pkg\nrev-parse HEAD", "Unobserved")] {
+    for (subject, variant) in [
+        ("changed-during-run:file:header.h", "Conflicting"),
+        ("unknown:header.h", "Kind"),
+        ("git:pkg\nrev-parse HEAD", "Unobserved"),
+        ("git-common-file:worktrees/wt/HEAD", "NoLinkedView"),
+    ] {
         let rejected = reads::pinned_reads(valid.into_iter().chain([(subject, None)]), alloc).unwrap_err();
         let expected = subject.strip_prefix("changed-during-run:").unwrap_or(subject);
         assert_eq!(rejected.first_rejected(), (variant, expected));
     }
+}
+
+/// A read of a linked worktree's common git folder (`git-common-<op>:<rel>`, script_sandbox.rs
+/// `linked_read`) is a cell of its own kind, its path `<op>:<rel>`, kept only where the served
+/// tree answers it again; a fetched reader's pin does not cover it.
+#[test]
+fn a_linked_worktree_read_is_a_cell_only_where_the_served_tree_answers_it() {
+    let answer = Some(blaze_proc_macro::script_sandbox::file_answer(b"ref: refs/heads/main\n"));
+    let read = reads::parse("git-common-file:worktrees/wt/HEAD", answer).expect("a cell");
+    assert_eq!((read.kind, read.path.as_str()), (ReadKind::GitCommon, "file:worktrees/wt/HEAD"));
+    assert_eq!(read.kind.leaf(), LeafKind::ScriptGitCommon);
+    assert_eq!(ReadKind::of_leaf(LeafKind::ScriptGitCommon), Some(ReadKind::GitCommon));
+    let absent = reads::parse("git-common-stat:packed-refs", None).expect("an absent path is an answer");
+    assert_eq!((absent.path.as_str(), absent.answer), ("stat:packed-refs", reads::NONE));
+    assert_eq!(reads::parse("git-common-file:../escape", answer).map_err(|why| why.first_rejected().0), Err("Path"));
+    assert_eq!(reads::parse("git-common-link:HEAD", answer).map_err(|why| why.first_rejected().0), Err("Kind"));
+    // Its cell is not the checkout's `file:` cell of the same words.
+    assert_ne!(read.name(), reads::cell_name(ReadKind::File, "worktrees/wt/HEAD"));
+    let mut cells = reads::ReadList::new_in(blaze_own::testing::heap().shared());
+    let refused = reads::collect_reads([("git-common-file:worktrees/wt/HEAD", answer)].into_iter(), ReadsPlant::None, None, &mut cells).unwrap_err();
+    assert_eq!(refused.first_rejected(), ("NoLinkedView", "git-common-file:worktrees/wt/HEAD"));
+}
+
+/// A commit id of the linked-worktree fixture: `n` as 40 hex digits.
+fn oid(n: u64) -> std::string::String {
+    format!("{n:040x}")
+}
+
+/// What the linked-worktree history's oracle can find broken.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum LinkedBroken {
+    /// No row moved, so the script was kept, yet a fresh run makes other outputs.
+    Stale { tick: u32 },
+    /// A row moved, so the script ran again, yet every read it made answers as it did.
+    Reran { tick: u32 },
+}
+
+impl core::fmt::Display for LinkedBroken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LinkedBroken::Stale { tick } => write!(f, "tick {tick}: the script was kept, yet a fresh run makes other outputs"),
+            LinkedBroken::Reran { tick } => write!(f, "tick {tick}: a row moved, yet every read the script made answers as it did"),
+        }
+    }
+}
+
+blaze_sim::plants! {
+    /// The bugs planted in a linked worktree's script reads.
+    enum LinkedPlant breaks LinkedBroken {
+        /// The cells and the sweep as they are.
+        None,
+        /// `collect_reads` drops every `git-common-` read (`ReadsPlant::GitCommonDropped`): the
+        /// script is kept across a commit or a branch switch.
+        GitCommonDropped => LinkedBroken::Stale { .. },
+        /// The rows are followed with no served tree (`now`, which cannot reach the common
+        /// folder): the script runs again on every command.
+        Unserved => LinkedBroken::Reran { .. },
+    }
+}
+
+fn linked_harness<E: core::fmt::Display>(what: &'static str) -> impl Fn(E) -> blaze_sim::Broken<LinkedBroken> {
+    move |error| blaze_sim::Broken::Harness(format!("{what}: {error}"))
+}
+
+/// A run of a script in the linked worktree, as the sandbox records it (`answer_now` is the
+/// answer a run records): its worktree's `HEAD` through `/git-common` (where `rev-parse
+/// --git-path HEAD` names it), the branch that names, and a stat of `packed-refs`. Its outputs:
+/// a digest of every answer it saw.
+#[cfg(unix)]
+fn linked_run(gitdir: &std::path::Path, tree: &blaze_proc_macro::script_sandbox::Tree) -> Result<(std::vec::Vec<(std::string::String, Option<blaze_ids::ContentId>)>, blaze_ids::ContentId), blaze_sim::Broken<LinkedBroken>> {
+    use blaze_proc_macro::script_sandbox::answer_now;
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).map_err(linked_harness("the worktree's HEAD"))?;
+    let mut subjects = std::vec![std::string::String::from("git-common-file:worktrees/wt/HEAD")];
+    if let Some(branch) = head.trim().strip_prefix("ref: ") {
+        subjects.push(format!("git-common-file:{branch}"));
+    }
+    subjects.push(std::string::String::from("git-common-stat:packed-refs"));
+    let mut outputs = blaze_ids::Hasher::new("blaze-cli test: a linked worktree script's outputs");
+    let mut recorded = std::vec::Vec::new();
+    for subject in subjects {
+        let answer = answer_now(tree, &subject).map_err(|why| blaze_sim::Broken::Harness(format!("{subject}: {}", why.0)))?;
+        outputs.update(subject.as_bytes()).update(&answer.unwrap_or(reads::NONE).0);
+        recorded.push((subject, answer));
+    }
+    Ok((recorded, outputs.finish()))
+}
+
+/// A member's script in a linked worktree (`git worktree add`): the checkout's `.git` is a file
+/// naming `<repo>/.git/worktrees/wt`, outside it, linking back. The script reads its worktree's
+/// `HEAD`, the branch it names and `packed-refs` through `/git-common`; each command follows the
+/// rows of the last run's reads through the served tree (sweep.rs `follow_served`, the
+/// `CheckoutSweep`) and runs the script again exactly when one moved. The repository is changed
+/// by a commit on the worktree's branch, a commit on another branch, a branch switch, refs
+/// packed or unpacked, or nothing, in a fixed opening (nothing, commit, switch, the other
+/// branch's commit) then as the tape chooses.
+///
+/// THE INVARIANTS, each command: a kept script's outputs are what a fresh run makes (a commit
+/// or a switch reruns it: [`LinkedBroken::Stale`]), and a script runs again only when a read it
+/// made answers otherwise (an unchanged repository, or a commit on a branch it did not read,
+/// keeps it: [`LinkedBroken::Reran`]). PLANTED, CAUGHT: [`LinkedPlant`].
+#[cfg(unix)]
+fn linked_history(tape: &blaze_sim::Tape, plant: LinkedPlant) -> Result<(), blaze_sim::Broken<LinkedBroken>> {
+    use blaze_proc_macro::script_sandbox::{RealRoot, answer_now, dir_tree};
+    use std::fs;
+    static CASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let case = CASE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("blaze-script-linked-{}-{case}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    let gitdir = repo.join(".git/worktrees/wt");
+    let checkout = dir.join("wt");
+    let write = |path: std::path::PathBuf, text: &str| fs::write(&path, text).map_err(|why| blaze_sim::Broken::Harness(format!("{}: {why}", path.display())));
+    fs::create_dir_all(repo.join(".git/refs/heads")).map_err(linked_harness("the repository"))?;
+    fs::create_dir_all(&gitdir).map_err(linked_harness("the worktree's gitdir"))?;
+    fs::create_dir_all(&checkout).map_err(linked_harness("the checkout"))?;
+    write(repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    write(repo.join(".git/refs/heads/main"), &format!("{}\n", oid(1)))?;
+    write(repo.join(".git/refs/heads/topic"), &format!("{}\n", oid(2)))?;
+    write(gitdir.join("HEAD"), "ref: refs/heads/main\n")?;
+    write(gitdir.join("commondir"), "../..\n")?;
+    write(checkout.join(".git"), &format!("gitdir: {}\n", gitdir.display()))?;
+    write(gitdir.join("gitdir"), &format!("{}\n", checkout.join(".git").display()))?;
+    let tree = dir_tree(&RealRoot::resolve(&checkout).map_err(|why| blaze_sim::Broken::Harness(format!("the checkout resolves: {why:?}")))?);
+    let reads_plant = match plant {
+        LinkedPlant::GitCommonDropped => ReadsPlant::GitCommonDropped,
+        LinkedPlant::None | LinkedPlant::Unserved => ReadsPlant::None,
+    };
+    let io = world();
+    let heap = blaze_own::testing::heap();
+    // The first command: the script runs, and its reads are cells of the new kind.
+    let cx = io.cx(BUDGET, TASK_FRAME).map_err(linked_harness("a root context"))?;
+    let (mut recorded, mut kept) = linked_run(&gitdir, &tree)?;
+    let mut cells = reads::ReadList::new_in(heap.shared());
+    let sweep = reads::CheckoutSweep::new(tree.clone(), heap.alloc(), cx.frame());
+    reads::collect_reads(recorded.iter().map(|(subject, answer)| (subject.as_str(), *answer)), reads_plant, Some(sweep.view()), &mut cells).map_err(linked_harness("the first run's reads"))?;
+    let mut bytes = table(&io, &cells);
+    if plant == LinkedPlant::None {
+        let (last, _) = Leaves::of(&bytes).map_err(linked_harness("the first table"))?;
+        let kinds: std::vec::Vec<LeafKind> = (0..last.len()).map(|k| last.row(k).kind).collect();
+        if kinds != [LeafKind::ScriptGitCommon; 3] {
+            return Err(blaze_sim::Broken::Harness(format!("the table reads back three linked rows, not {kinds:?}")));
+        }
+    }
+    let mut branch_tip = 3;
+    for tick in 0..10u32 {
+        let op = match tick {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            3 => 2,
+            _ => tape.below(5, "an operation on the repository"),
+        };
+        let head = fs::read_to_string(gitdir.join("HEAD")).map_err(linked_harness("the worktree's HEAD"))?;
+        let (ours, theirs) = match head.trim() {
+            "ref: refs/heads/main" => ("main", "topic"),
+            _ => ("topic", "main"),
+        };
+        branch_tip += 1;
+        match op {
+            0 => tape.reached("nothing changed"),
+            1 => write(repo.join(".git/refs/heads").join(ours), &format!("{}\n", oid(branch_tip)))?,
+            2 => write(repo.join(".git/refs/heads").join(theirs), &format!("{}\n", oid(branch_tip)))?,
+            3 => write(gitdir.join("HEAD"), &format!("ref: refs/heads/{theirs}\n"))?,
+            _ => match repo.join(".git/packed-refs").exists() {
+                true => fs::remove_file(repo.join(".git/packed-refs")).map_err(linked_harness("packed-refs"))?,
+                false => write(repo.join(".git/packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n")?,
+            },
+        }
+        // The next command follows the last run's rows.
+        let cx = io.cx(BUDGET, TASK_FRAME).map_err(linked_harness("a root context"))?;
+        let frame = cx.frame();
+        let root = io.need_fs().map_err(linked_harness("files"))?.open_dir(&cx, &Path::new("ws").map_err(linked_harness("a path"))?).map_err(linked_harness("the checkout's root"))?;
+        let mut sweep = reads::CheckoutSweep::new(tree.clone(), heap.alloc(), frame);
+        let (last, _) = Leaves::of(&bytes).map_err(linked_harness("the kept table"))?;
+        let served = match plant {
+            LinkedPlant::Unserved => None,
+            LinkedPlant::None | LinkedPlant::GitCommonDropped => Some(&mut sweep),
+        };
+        let (followed, _) = Follow { stamps: NoStamps, plant: Plant::None }.follow_served(&cx, &root, None, &last, None, served, frame).map_err(linked_harness("the sweep"))?;
+        let moved = (0..followed.now.rows.len()).any(|i| followed.changed(i));
+        let same = recorded.iter().all(|(subject, answer)| answer_now(&tree, subject).as_ref() == Ok(answer));
+        let (fresh, outputs) = linked_run(&gitdir, &tree)?;
+        if !moved && outputs != kept {
+            return Err(blaze_sim::Broken::Oracle(LinkedBroken::Stale { tick }));
+        }
+        if moved && same {
+            return Err(blaze_sim::Broken::Oracle(LinkedBroken::Reran { tick }));
+        }
+        if !moved {
+            tape.reached("the script kept");
+            continue;
+        }
+        tape.reached("the script ran again");
+        let mut cells = reads::ReadList::new_in(heap.shared());
+        reads::collect_reads(fresh.iter().map(|(subject, answer)| (subject.as_str(), *answer)), reads_plant, Some(sweep.view()), &mut cells).map_err(linked_harness("a run's reads"))?;
+        bytes = table(&io, &cells);
+        (recorded, kept) = (fresh, outputs);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_worktree_script_reruns_on_a_commit_or_switch_and_is_kept_otherwise() {
+    blaze_sim::check(blaze_sim::Config::cases(32), |tape| linked_history(tape, LinkedPlant::None));
+}
+
+#[cfg(unix)]
+#[test]
+fn every_linked_worktree_plant_is_caught_by_its_invariant() {
+    blaze_sim::controls(blaze_sim::Config::cases(32), |tape, plant: LinkedPlant| linked_history(tape, plant));
 }
 
 #[cfg(unix)]

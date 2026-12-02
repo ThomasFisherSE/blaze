@@ -472,13 +472,18 @@ pub enum LeafKind {
     /// sandbox digests it (engine_script_reads.rs `ReadKind::Git`). Read from `.git` files the
     /// journal may not see, so it is always followed (journal_sweep.rs).
     ScriptGit = 10,
+    /// A read of the linked worktree's common git folder a member's build script made
+    /// (`git-common-{file,dir,stat}:`), its path `<op>:<rel>` and its id the answer the run saw
+    /// (engine_script_reads.rs `ReadKind::GitCommon`). Outside the checkout, so no journal sees
+    /// it: always followed (journal_sweep.rs), answered again by the served tree alone.
+    ScriptGitCommon = 11,
 }
 
 impl LeafKind {
     /// A row a build script's read made: followed by engine_script_reads.rs `now`, read by a
     /// `Given` cell and never by the layout.
     pub fn by_script(self) -> bool {
-        matches!(self, LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit)
+        matches!(self, LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::ScriptGitCommon)
     }
 }
 
@@ -1398,7 +1403,7 @@ impl<S: Stamps> Follow<S> {
                     (flags | post_graph, stamp, id)
                 }
                 LeafKind::ScriptFile if fact_file => (0, None, fact_files.read(path, erased.handle())?),
-                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => {
+                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::ScriptGitCommon => {
                     let kind = crate::engine_script_reads::ReadKind::of_leaf(old.kind).ok_or(CliError::Text { what: "a script read's leaf row has no read kind (sweep.rs `follow_served`)" })?;
                     match served.as_deref_mut() {
                         Some(checkout) => {
@@ -1406,6 +1411,7 @@ impl<S: Stamps> Follow<S> {
                             // a git status's walk): timed by the two events, not by a wait.
                             let asked = cx.span(match old.kind {
                                 LeafKind::ScriptGit => "sweep: a build script's git fact asked again of its served tree",
+                                LeafKind::ScriptGitCommon => "sweep: a build script's read of its linked worktree's git folder asked again",
                                 LeafKind::ScriptListing => "sweep: a build script's listing asked again of its served tree",
                                 LeafKind::ScriptStat => "sweep: a build script's stat asked again of its served tree",
                                 _ => "sweep: a build script's file asked again of its served tree",
@@ -1414,7 +1420,7 @@ impl<S: Stamps> Follow<S> {
                                 crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing => {
                                     crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path)
                                 }
-                                crate::engine_script_reads::ReadKind::Stat | crate::engine_script_reads::ReadKind::Git => None,
+                                crate::engine_script_reads::ReadKind::Stat | crate::engine_script_reads::ReadKind::Git | crate::engine_script_reads::ReadKind::GitCommon => None,
                             };
                             asked.event("asked");
                             let (flags, _, id) = checkout.row(kind, path)?;
@@ -1470,12 +1476,14 @@ const LEAVES: &str = "a pointer in .blaze/v2/at (its leaf table)";
 /// What the last answer read, as rows read in place:
 ///
 /// ```text
-/// "BCL6" | rows u32 | name bytes u32 | 0 u32
+/// "BCL8" | rows u32 | name bytes u32 | 0 u32
 /// names: the paths' bytes, then rows x end u32
 /// rows:  rows x (kind u8, flags u8, 0 u16, stamp [40], digest [32])   sorted by (kind, path)
 /// ```
 ///
-/// A stamp of zeros is none (an inode of 0 proves nothing). BCL6 had no `ScriptFile`,
+/// A stamp of zeros is none (an inode of 0 proves nothing). BCL7 had no `ScriptGitCommon` kind
+/// (a member build script's reads of its linked worktree's common git folder; a BCL7 reader
+/// refuses its tag as malformed, so the form is new). BCL6 had no `ScriptFile`,
 /// `ScriptListing` and `ScriptStat` kinds (a member build script's reads of the checkout,
 /// engine_script_reads.rs). BCL5 had no `MacroFile` and
 /// `MacroFolder` kinds (member-macro-stamp-1: a member proc-macro crate's files and folders, each
@@ -1483,7 +1491,7 @@ const LEAVES: &str = "a pointer in .blaze/v2/at (its leaf table)";
 /// (member-macro-module-2: a member proc-macro crate's files, whole). BCL3 was the whole checkout's tree
 /// (directories and files), the walk this replaces; BCL2 a row a file with its whole path; BCL1
 /// had no stamp: each an older form, reported and rebuilt.
-pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL7";
+pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL8";
 
 const HEADER: usize = 16;
 const ROW: usize = 4 + Stamp::BYTES + 32;
@@ -1544,7 +1552,7 @@ impl<'f> Leaves<'f> {
             }
             start = end;
             let at = row_at + ROW * k;
-            if bytes[at] > LeafKind::ScriptGit as u8 {
+            if bytes[at] > LeafKind::ScriptGitCommon as u8 {
                 return Err(refuse(at, WireWhy::Tag(bytes[at])));
             }
             if bytes[at + 1] & !FLAGS != 0 {
@@ -1588,7 +1596,8 @@ impl<'f> Leaves<'f> {
             7 => LeafKind::ScriptFile,
             8 => LeafKind::ScriptListing,
             9 => LeafKind::ScriptStat,
-            _ => LeafKind::ScriptGit,
+            10 => LeafKind::ScriptGit,
+            _ => LeafKind::ScriptGitCommon,
         };
         let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]);
         let mut id = [0; 32];
@@ -1778,7 +1787,7 @@ mod tests {
                 // No member proc-macro crate in this sweep's workspace: no such row is made.
                 LeafKind::MacroFiles | LeafKind::MacroFile | LeafKind::MacroFolder => (ABSENT, ContentId([0; 32])),
                 // No build script in this sweep's workspace: no such row is made.
-                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => (ABSENT, ContentId([0; 32])),
+                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::ScriptGitCommon => (ABSENT, ContentId([0; 32])),
             }
         };
         let sweep = |round: &str| -> Result<(std::vec::Vec<(LeafKind, String)>, u64), Broke> {

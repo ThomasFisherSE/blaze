@@ -1044,7 +1044,10 @@ impl<'t> Taken<'t> {
             let script_asks = script_row_uses_asks(row.kind, row.flags, path, self.target_tagged);
             if script_asks {
                 let is_git_row = row.kind == LeafKind::ScriptGit || path == sweep::GIT || path.starts_with(".git/");
-                *mark = reach.asks() || (is_git_row && self.force_git_asks);
+                // A linked worktree's common folder is outside every unit replayed here, and the
+                // external check (`worktree_git_needs_check`) watches only what git's own
+                // answers read there: a script may read any of it, so it is asked every time.
+                *mark = row.kind == LeafKind::ScriptGitCommon || reach.asks() || (is_git_row && self.force_git_asks);
             }
             if !*mark || row.kind == LeafKind::MacroFiles {
                 // A `MacroFiles` row is decided by its files' rows and not counted (sweep.rs).
@@ -1053,7 +1056,7 @@ impl<'t> Taken<'t> {
             let part = match row.kind {
                 // No stream replays the home (the module's rule): its listings, on every request.
                 LeafKind::HomeListing => &mut parts.home,
-                LeafKind::ScriptGit => &mut parts.git,
+                LeafKind::ScriptGit | LeafKind::ScriptGitCommon => &mut parts.git,
                 _ if script_asks && !fact_file => &mut parts.scripts,
                 kind => match unit_of(&views, kind, path) {
                     None => &mut parts.unwatched,
@@ -1284,7 +1287,8 @@ impl<'a> Index<'a> {
             LeafKind::ScriptFile if rel.starts_with(sweep::FACT_MOUNT) => true,
             LeafKind::ScriptFile | LeafKind::ScriptStat => self.touched(rel, plant),
             // A git fact is read from `.git` files the journal may not see: always followed.
-            LeafKind::ScriptGit => true,
+            // So is a linked worktree's common folder, outside the checkout.
+            LeafKind::ScriptGit | LeafKind::ScriptGitCommon => true,
             LeafKind::ScriptListing => self.touched(rel, plant) || self.children_of(rel).next().is_some(),
             // Decided by its files' and folders' rows (macro_files.rs `proven`).
             LeafKind::MacroFiles => false,
