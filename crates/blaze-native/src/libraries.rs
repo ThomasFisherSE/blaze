@@ -13,8 +13,12 @@
 //!   ([`StubPath`]); the caller reads it through the file system it was handed and
 //!   [`StubPath::linked`] takes the install name from its bytes. A library whose stub is missing
 //!   (a header-only framework such as `Kernel`) is refused by that read, naming the path asked.
-//! - Linux: glibc's sonames, a fixed table; a name outside it is refused by name (`Unknown`),
-//!   never guessed as `lib<name>.so`; `stdc++` waits on the owner (`Undecided`).
+//! - Linux: glibc's sonames, a fixed table (the names glibc's own `.so` linker scripts and
+//!   empty compatibility archives stand for); any other name's soname is a FACT OF THE
+//!   LIBRARY, never built from the name: as `ld -l<N>` does, the first `lib<N>.so` of the
+//!   platform's machine in [`linux_library_folders`] is read and its `DT_SONAME` is the load
+//!   command's ([`SharedPath`]; a GNU linker script in its place names the file to read). The
+//!   caller reads the files; `stdc++` waits on the owner (`Undecided`).
 //!
 //! A [`Linked`] is the proof a library was resolved: the resolver and the writers take it, and
 //! nothing checks a library's name twice (rule 74).
@@ -43,10 +47,8 @@ pub struct Library<'a> {
 /// Why a library name has no install name on the platform.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LibraryError<'a> {
-    /// Linux: the name is not in glibc's table (NATIVE.md 3.5): nothing guesses a soname for it.
-    Unknown { platform: Platform, kind: LibraryKind, name: &'a str },
-    /// macOS: the name cannot be one file's name in the SDK (empty, or with a `/`, a `\` or a
-    /// NUL in it): the stub's path would name another file.
+    /// The name cannot be one file's name (empty, or with a `/`, a `\` or a NUL in it): the
+    /// SDK stub's path (macOS) or `lib<N>.so` (Linux) would name another file.
     Name { kind: LibraryKind, name: &'a str },
     /// `framework=` on a platform other than macOS (Reference: "only valid for macOS targets").
     FrameworkOffMac { name: &'a str },
@@ -103,10 +105,13 @@ impl<'a> Linked<'a> {
 /// Where a library's install name comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source<'a> {
-    /// Known without a read (Linux's sonames).
+    /// Known without a read (glibc's sonames on Linux).
     Linked(Linked<'a>),
     /// Stated by the SDK's stub at this path (macOS).
     Stub(StubPath<'a>),
+    /// Stated by the shared library a linker finds for `-l<N>` (Linux, a name outside glibc's
+    /// table): its `DT_SONAME` ([`SharedPath`]).
+    Shared(SharedPath<'a>),
 }
 
 impl<'a> Source<'a> {
@@ -115,7 +120,106 @@ impl<'a> Source<'a> {
         match self {
             Source::Linked(linked) => linked.library,
             Source::Stub(at) => at.library,
+            Source::Shared(at) => at.library,
         }
+    }
+}
+
+/// The folders, under the Linux sysroot's root, a link searches for `lib<N>.so`, in order: the
+/// multiarch folders of Debian's layout, then the 64-bit folders of Fedora's, then the plain
+/// ones (Arch's, and the rest). GNU ld's default search path for a 64-bit Linux target
+/// (`ld --verbose`, `SEARCH_DIR`) holds these less `/usr/local`, left out so a library the
+/// distribution does not own never enters an image by accident (a refusal names the folders).
+pub fn linux_library_folders(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::LinuxX86_64 => &["usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Platform::LinuxArm64 => &["usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Platform::MacosArm64 => &[],
+    }
+}
+
+/// `-l<N>` on Linux for a name outside glibc's table: the file `lib<N>.so` a linker finds in
+/// the first of [`linux_library_folders`] holding one of the platform's machine, and the
+/// soname that file states (gABI "Dynamic Section": `DT_SONAME`, what the output's
+/// `DT_NEEDED` carries), read by the caller ([`SharedPath::read`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SharedPath<'a> {
+    library: Library<'a>,
+    platform: Platform,
+}
+
+/// What one file found for a [`SharedPath`] says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SharedRead<'a> {
+    /// A shared library of the platform's machine: the library, linked.
+    Linked(Linked<'a>),
+    /// A shared library of another machine: a linker skips it and searches on ("skipping
+    /// incompatible").
+    OtherMachine { machine: u16 },
+    /// A GNU linker script standing for the library (`INPUT(libncursesw.so.6)`): the one file it
+    /// names, an absolute path or a bare file name searched for through the same folders.
+    Names(crate::ld_script::ScriptInput<'a>),
+}
+
+/// Why a file found for a [`SharedPath`] gives no soname.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SharedError {
+    /// Neither a shared library nor a linker script the reader takes.
+    Script(crate::ld_script::ScriptError),
+    /// A linker script naming other than exactly one input outside `AS_NEEDED`, or naming it by
+    /// `-l`: each names more than one library's load command.
+    ScriptInputs { inputs: u32 },
+    /// The shared library's bytes break its format (blaze-native elf_dyn.rs).
+    Read(crate::object::ReadError),
+    /// The soname (or the file's name, standing for a missing one) is not UTF-8.
+    NotText,
+}
+
+impl<'a> SharedPath<'a> {
+    /// The library whose file this is.
+    pub fn library(self) -> Library<'a> {
+        self.library
+    }
+
+    /// The file's name in a folder: `lib<N>.so`.
+    pub fn file(self) -> SharedFile<'a> {
+        SharedFile(self.library)
+    }
+
+    /// What the file `name` (its name, the soname of last resort) whose bytes are `bytes` says.
+    /// A shared library without `DT_SONAME` is linked by its file's name, as lld writes
+    /// `DT_NEEDED` for one (`SharedFile::soName` defaults to the path's file name).
+    pub fn read(self, name: &'a [u8], bytes: &'a [u8], alloc: blaze_own::Alloc<'a>) -> Result<SharedRead<'a>, SharedError> {
+        if crate::elf_dyn::is_elf(bytes) {
+            let shared = crate::elf_dyn::read(bytes, alloc).map_err(SharedError::Read)?;
+            let want = match self.platform {
+                Platform::LinuxX86_64 => crate::elf_dyn::EM_X86_64,
+                Platform::LinuxArm64 => crate::elf_dyn::EM_AARCH64,
+                Platform::MacosArm64 => return Err(SharedError::Read(crate::object::ReadError::WrongFormat { want: self.platform })),
+            };
+            if shared.machine != want {
+                return Ok(SharedRead::OtherMachine { machine: shared.machine });
+            }
+            let soname = shared.soname.unwrap_or(name);
+            let install = core::str::from_utf8(soname).map_err(|_| SharedError::NotText)?;
+            return Ok(SharedRead::Linked(Linked { library: self.library, platform: self.platform, install }));
+        }
+        let entries = crate::ld_script::read(bytes, alloc).map_err(SharedError::Script)?;
+        let mut named = entries.iter().filter(|e| !e.as_needed);
+        match (named.next(), named.next()) {
+            (Some(one), None) if !matches!(one.input, crate::ld_script::ScriptInput::Library(_)) => Ok(SharedRead::Names(one.input)),
+            _ => Err(SharedError::ScriptInputs { inputs: u32::try_from(entries.len()).unwrap_or(u32::MAX) }),
+        }
+    }
+}
+
+/// A shared library's file name in a folder, as text ([`SharedPath::file`]).
+#[derive(Clone, Copy)]
+pub struct SharedFile<'a>(Library<'a>);
+
+impl fmt::Display for SharedFile<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "lib{}.so", self.0.name)
     }
 }
 
@@ -197,7 +301,8 @@ pub fn source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, Li
             }
             match find(LINUX, library.name) {
                 Some(soname) => Ok(Source::Linked(Linked { library, platform, install: soname })),
-                None => Err(LibraryError::Unknown { platform, kind: library.kind, name: library.name }),
+                None if file_name_ok(library.name) => Ok(Source::Shared(SharedPath { library, platform })),
+                None => Err(LibraryError::Name { kind: library.kind, name: library.name }),
             }
         }
     }
