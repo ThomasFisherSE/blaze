@@ -342,7 +342,21 @@ struct World {
     /// The simulated disk's ledger ([`crate::disk`]): what was paid. `None` in a real world.
     // alloc: once per simulated world.
     disk: Option<Box<Disk>>,
+    /// The native worlds made beside this one ([`Io::beside`]), by their root's bytes: each
+    /// root's world is made once and handed out again, so a command that opens its home
+    /// many times holds one driver (one io_uring ring) for it, not one per opening. At most
+    /// [`BESIDES`]; past it the oldest leaves the table, its holders keeping theirs.
+    // alloc: one entry a root opened beside this world, at most `BESIDES`.
+    besides: Vec<(Vec<u8>, Io)>,
+    /// The simulation's refusals of second-tree openings ([`SimWorld::refused_trees`]), and
+    /// how many openings were asked.
+    refused_trees: u64,
+    trees_opened: u32,
 }
+
+/// The most worlds a world keeps made beside it ([`World::besides`]): a command opens a few
+/// trees beside its own (its home, the file system's root, a registry's folder).
+const BESIDES: usize = 8;
 
 /// One handle to the process's driver. Cloning it copies authority it holds and adds none.
 pub struct Io {
@@ -584,7 +598,16 @@ pub struct SimWorld {
     /// world's are, on leased caller cells.
     #[blaze::policy]
     pub models: u32,
+    /// The openings of a second tree ([`crate::fs::Fs::home`]) the simulation refuses, as a
+    /// native world's driver can be refused (blaze-core uring.rs: `io_uring_setup` with
+    /// ENOMEM): bit `n` refuses the `n`th opening of the world, counted from 0. None unless a
+    /// test says so.
+    pub refused_trees: u64,
 }
+
+/// What a refused second-tree opening of the simulation says ([`SimWorld::refused_trees`]):
+/// the words of a native driver refused for memory.
+pub const SIM_TREE_REFUSAL: &str = "the simulation refused this driver: io_uring_setup failed with ENOMEM";
 
 /// The simulated workers of a [`SimWorld`] unless a test says otherwise: enough that a task
 /// that moves at each wait lands on a cell other than its last.
@@ -615,6 +638,7 @@ impl SimWorld {
             above: Vec::new(),
             top: u8::MAX,
             models: SIM_WORKERS,
+            refused_trees: 0,
         }
     }
 }
@@ -736,7 +760,8 @@ impl Io {
     }
 
     fn planted_on(world: SimWorld, plant: Plant, workers: crate::workers::Workers) -> Io {
-        Io::over(Start {
+        let refused_trees = world.refused_trees;
+        let io = Io::over(Start {
             // alloc: once per simulated world.
             driver: Backend::Sim(Box::new({
                 let mut sim = Sim::new(world.seed, world.faults);
@@ -757,7 +782,21 @@ impl Io {
             plant,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             native_root_dir: None,
-        }, workers)
+        }, workers);
+        if let Reach::Shared { world, .. } = &io.reach {
+            world.lock().refused_trees = refused_trees;
+        }
+        io
+    }
+
+    /// Whether this world's next opening of a second tree is refused, counting it: the
+    /// simulation's ([`SimWorld::refused_trees`]); a native world's refusal is its driver's.
+    pub(crate) fn refuses_next_tree(&self) -> bool {
+        let Reach::Shared { world, .. } = &self.reach else { return false };
+        let mut world = world.lock();
+        let at = world.trees_opened;
+        world.trees_opened = at.saturating_add(1);
+        at < u64::BITS && world.refused_trees >> at & 1 == 1
     }
 
     /// The target's own driver over `world.root`.
@@ -947,6 +986,10 @@ impl World {
             pending: [crate::out::Pending::new(), crate::out::Pending::new()],
             hosted,
             disk,
+            // alloc: none until a world is made beside this one.
+            besides: Vec::new(),
+            refused_trees: 0,
+            trees_opened: 0,
         }
     }
 }
@@ -1662,13 +1705,49 @@ impl Io {
     /// ([`crate::fs::Fs::home`]): this world's limits, no environment, no arguments, nothing
     /// above its root, one file thread. `None` when this world is not native: the simulation
     /// keeps every tree under its one root, and a hosted guest has no second tree.
+    ///
+    /// Made once a root and handed out again after ([`World::besides`]): each world is a
+    /// driver, and each driver an io_uring ring of kernel memory, so a command that opens its
+    /// home at every step holds one ring for it, made at its first opening. Two first
+    /// openings of one root at once each make a world, and the first kept is handed to both.
     #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
     pub(crate) fn beside(&self, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         let Reach::Shared { world, .. } = &self.reach else { return None };
-        if !matches!(world.lock().driver, Backend::Native(_)) {
-            return None;
+        let key = root.as_os_str().as_encoded_bytes();
+        {
+            let world = world.lock();
+            if !matches!(world.driver, Backend::Native(_)) {
+                return None;
+            }
+            if let Some((_, made)) = world.besides.iter().find(|(at, _)| at.as_slice() == key) {
+                return Some(Ok(made.clone()));
+            }
         }
-        Some(Io::native(NativeWorld {
+        // Made with the world unlocked: a driver's making is system calls.
+        let made = match self.make_beside(root) {
+            Ok(made) => made,
+            Err(error) => return Some(Err(error)),
+        };
+        // A world let go here is dropped after the lock: dropping a driver waits for the
+        // kernel to give back what it lent (blaze-core uring.rs `LETTING_GO`).
+        let (handed, _left) = {
+            let mut world = world.lock();
+            if let Some((_, kept)) = world.besides.iter().find(|(at, _)| at.as_slice() == key) {
+                (kept.clone(), Some(made))
+            } else {
+                let oldest = (world.besides.len() == BESIDES).then(|| world.besides.remove(0).1);
+                // alloc: the root's bytes, once a root.
+                world.besides.push((key.to_vec(), made.clone()));
+                (made, oldest)
+            }
+        };
+        Some(Ok(handed))
+    }
+
+    /// The native world [`Io::beside`] makes over `root`.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    fn make_beside(&self, root: &crate::rt::RootPath) -> Result<Io, OpenError> {
+        Io::native(NativeWorld {
             root,
             above: 0,
             threads: 1,
@@ -1679,7 +1758,7 @@ impl Io {
             host_name: Arc::from(""),
             seed: None,
             limits: self.limits,
-        }))
+        })
     }
 
     /// No native driver on this target: no second tree.

@@ -61,6 +61,9 @@ pub(crate) enum MakeError {
     Module { krate: std::string::String, why: std::string::String },
     /// The lazy caller pack opener could not reserve room on the command heap.
     Trees(&'static str),
+    /// The expansion records' folder ([`ANSWERS_STORE`]) could not be opened through the
+    /// command's world.
+    Records(std::string::String),
 }
 
 impl core::fmt::Display for MakeError {
@@ -72,8 +75,25 @@ impl core::fmt::Display for MakeError {
             MakeError::Runtime(why) => write!(f, "the proc-macro runtime (Wasmtime): {why}"),
             MakeError::Module { krate, why } => write!(f, "the proc-macro module of {krate} could not be read: {why}"),
             MakeError::Trees(why) => write!(f, "the proc-macro runner's lazy pack table: {why}"),
+            MakeError::Records(why) => write!(f, "the proc-macro expansion records at {ANSWERS_STORE}: {why}"),
         }
     }
+}
+
+/// The expansion records' store under the home ([`ANSWERS_STORE`]), opened through the
+/// command's own world as a second tree (`Fs::home`, one world a root), so making the runner
+/// starts no driver of its own: each driver is an io_uring ring of kernel memory, and one made
+/// here, mid-run, was a place the command could fail (and did, as a panic) for want of it.
+#[cfg_attr(not(feature = "sandbox"), expect(dead_code, reason = "only the sandboxed runner keeps expansions"))]
+fn expansion_records(cx: &bstd::cx::Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, home: &str) -> Result<blaze_proc_macro::record::DirStore, MakeError> {
+    let refused = |why: std::string::String| MakeError::Records(why);
+    let fs = root.world().fs().ok_or_else(|| refused("the command's world has no file tree".into()))?;
+    let at = bstd::path::Path::new(".blaze/v2")
+        .and_then(|v2| Ok(v2.join(&bstd::path::Path::new(EXPANSIONS)?)))
+        .map_err(|_| refused(std::format!("`.blaze/v2/{EXPANSIONS}` is no relative path")))?;
+    let dir = fs.home(cx, home, &at).map_err(|error| refused(error.to_string()))?;
+    let io = blaze_own::Share::share(dir.world());
+    Ok(blaze_proc_macro::record::DirStore::expansions(io.spawner(), io.boot().ok(), &dir))
 }
 
 /// Where [`ProcRunner::keep`] writes: the store [`make`] opens under the home.
@@ -322,7 +342,7 @@ mod with_sandbox {
     /// identity, its module read from `<home>/.blaze/v2` (a missing one kept for its calls),
     /// expansion records kept under `<home>/.blaze/v2/proc-macro/expansions`, and each calling
     /// crate's sandbox package built lazily on first proc-macro call in that crate.
-    pub(crate) fn make(names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+    pub(crate) fn make(cx: &bstd::cx::Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         let home = side.place.home.ok_or(MakeError::NoHome)?;
         let modules = std::path::Path::new(home).join(".blaze/v2");
         let locked = LockedPackages::of(side.lock.lock);
@@ -330,7 +350,7 @@ mod with_sandbox {
         // The process's heap, handed from `main` through the side (D102, D120).
         let runtime = blaze_proc_macro::host::Runtime::new(side.heap).map_err(|e| MakeError::Runtime(e.to_string()))?;
         let runtime: &'static blaze_proc_macro::host::Runtime = std::boxed::Box::leak(std::boxed::Box::new_in(runtime, Global));
-        let records = blaze_proc_macro::record::DirStore::new(&modules.join(super::EXPANSIONS));
+        let records = super::expansion_records(cx, root, home)?;
         let records: &'static blaze_proc_macro::record::DirStore = std::boxed::Box::leak(std::boxed::Box::new_in(records, Global));
         let mut procs = ProcMacros::new(runtime, records, blaze_proc_macro::host::Limits::STANDARD);
         let world = names.world();
@@ -417,7 +437,7 @@ mod without_sandbox {
         }
     }
 
-    pub(crate) fn make(_: &crate::names::NamesWorld<'_>, _: blaze_world::crate_list::CrateList<'static>, _: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+    pub(crate) fn make(_: &bstd::cx::Cx, _: &bstd::fs::Dir<bstd::fs::ReadWrite>, _: &crate::names::NamesWorld<'_>, _: blaze_world::crate_list::CrateList<'static>, _: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         Err(MakeError::NoSandbox)
     }
 }

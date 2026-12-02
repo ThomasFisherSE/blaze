@@ -3,10 +3,14 @@
 //! that is not absolute, has `.` or `..` in it, or has a file where the folder should be, is a
 //! typed `HomeError` naming the home.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use super::{path, root, write_synced};
+use blaze_sim::{Config, Tape};
+
+use super::{check, control, path, root, write_synced};
 use crate::{
+    Plant,
+    cx::Cx,
     fs::{FsKind, HomeWhy},
     io::{Io, Limits, NativeWorld, SimWorld},
 };
@@ -67,4 +71,99 @@ fn a_simulated_home_is_a_folder_beneath_the_root() {
     write_synced(&cx, &fs.root(), &path("home/other/.blaze"), b"in the way").expect("a file in the way");
     let refused = fs.home(&cx, "/home/other", &path(".blaze")).expect_err("a file is not a folder");
     assert!(matches!(refused.why, HomeWhy::Fs(ref error) if error.kind == FsKind::NotADirectory), "{refused}");
+}
+
+/// A command's steps, each opening a second tree as it goes (`Fs::home`, the way the
+/// proc-macro runner, the store and the SDK records do mid-run), any opening refused as a
+/// native driver is refused for memory.
+#[derive(Debug)]
+struct Steps {
+    seed: u64,
+    /// Bit `n`: the `n`th opening is refused ([`SimWorld::refused_trees`]).
+    refused: u64,
+    /// Each step: the home it opens (of two), and the record it publishes there, if any.
+    steps: Vec<(usize, Option<(u8, u8)>)>,
+}
+
+const HOMES: [&str; 2] = ["/home/a", "/home/b"];
+
+fn steps(tape: &Tape) -> Steps {
+    let seed = tape.next_u64("sim seed");
+    let refused = tape.next_u64("refused openings") & tape.next_u64("refused openings, thinned");
+    let steps = tape.vec(1..=12, "steps", |tape| {
+        let home = tape.int_in(0..=1u64, "home") as usize;
+        let record = (tape.int_in(0..=3u64, "publishes") > 0)
+            .then(|| (tape.int_in(0..=3u64, "record") as u8, tape.int_in(1..=200u64, "bytes") as u8));
+        (home, record)
+    });
+    Steps { seed, refused, steps }
+}
+
+/// What the files beneath the homes hold: `home/<h>/.blaze/r<n>` each published record.
+fn on_disk(io: &Io, cx: &Cx) -> Result<BTreeMap<(usize, u8), Vec<u8>>, String> {
+    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let mut found = BTreeMap::new();
+    for (home, at) in HOMES.iter().enumerate() {
+        for record in 0..4u8 {
+            let name = std::format!("{}/.blaze/r{record}", &at[1..]);
+            let mut into = cx.bytes();
+            match fs.root().read_all(cx, &path(&name), &mut into) {
+                Ok(_) => {
+                    found.insert((home, record), into.as_slice().to_vec());
+                }
+                Err(error) if error.kind == FsKind::NotFound => {}
+                Err(error) => return Err(std::format!("reading {name}: {error}")),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn run_steps(plan: &Steps, plant: Plant) -> Result<(), String> {
+    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
+    world.refused_trees = plan.refused;
+    let io = Io::planted(world, plant);
+    let cx = root(&io);
+    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let mut model: BTreeMap<(usize, u8), Vec<u8>> = BTreeMap::new();
+    for (at, &(home, record)) in plan.steps.iter().enumerate() {
+        let refused = at < 64 && plan.refused >> at & 1 == 1;
+        match (fs.home(&cx, HOMES[home], &path(".blaze")), refused) {
+            (Ok(dir), false) => {
+                if let Some((record, len)) = record {
+                    let bytes = vec![record ^ len; usize::from(len)];
+                    write_synced(&cx, &dir, &path(&std::format!("r{record}")), &bytes)
+                        .map_err(|e| std::format!("step {at}: publishing r{record}: {e}"))?;
+                    model.insert((home, record), bytes);
+                }
+            }
+            (Err(error), true) => {
+                let said = std::format!("{error}");
+                if !matches!(error.why, HomeWhy::Open(_)) || !said.contains(HOMES[home]) || !said.contains("ENOMEM") {
+                    return Err(std::format!("step {at}: a refused opening of {} said {said:?}", HOMES[home]));
+                }
+            }
+            (Ok(_), true) => return Err(std::format!("step {at}: the opening of {} was refused and handed a folder", HOMES[home])),
+            (Err(error), false) => return Err(std::format!("step {at}: the opening of {} failed unrefused: {error}", HOMES[home])),
+        }
+    }
+    let found = on_disk(&io, &cx)?;
+    if found != model {
+        return Err(std::format!("the homes hold {:?}, and the steps that were not refused published {:?}", found.keys(), model.keys()));
+    }
+    Ok(())
+}
+
+/// The invariant: a second tree whose driver is refused, at any step of a command, is a typed
+/// `HomeError::Open` naming the home and the driver's cause, never a folder handed out and
+/// never a panic; what the steps before and after it published is there whole, and nothing of
+/// a refused step is.
+#[test]
+fn a_refused_second_tree_is_a_typed_error_at_any_step() {
+    blaze_sim::check(Config::cases(200), |tape| check(steps(tape), run_steps));
+}
+
+#[test]
+fn the_oracle_catches_a_refused_tree_taken_anyway() {
+    control(Plant::TreeRefusalIgnored, steps, run_steps);
 }
