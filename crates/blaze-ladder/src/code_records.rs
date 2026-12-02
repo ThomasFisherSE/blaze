@@ -915,7 +915,9 @@ impl<'b> EntryView<'b> {
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
         let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
+        // A64 instructions are words; x86-64's are of many lengths (blaze-emit
+        // record_check.rs `no_address_word` checks each by its own rule).
+        if insts as usize > record.code().len() || (record.arch() == blaze_code::record::Arch::Arm64 && insts % 4 != 0) {
             return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
         }
         let (declared, count) = c.declared_block()?;
