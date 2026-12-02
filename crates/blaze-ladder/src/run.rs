@@ -581,10 +581,11 @@ fn closure_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, gr
 /// The tabled index `called` runs as where the LANGUAGE gives its trait's method and no impl
 /// is selected: an async block's `Future::poll` (its owner's, front2/coroutines.rs), a
 /// closure's `Fn*` method (its owner's, [`closure_owner`]), a fn item's or pointer's `Fn*`
-/// method (its shim, fn_shim.rs; a pointer's at `caller`). One answer for a call's callee and
-/// for a vtable's method word (census g091226: 467 words "NoImpl at a closure" while calls
-/// found the closure's body).
-fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>, caller: usize) -> Option<usize> {
+/// method (its shim, fn_shim.rs; a pointer's at the method's own row). One answer for a call's
+/// callee and for a vtable's method word (census g091226: 467 words "NoImpl at a closure" while
+/// calls found the closure's body). The answer follows from `called` alone, never from the body
+/// that reached it: one instance is one row (body_ids.rs `Walk`).
+fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>) -> Option<usize> {
     let mut shims: [Option<ItemKey>; 8] = [None; 8];
     let mut n = 0usize;
     for slot in &mut shims {
@@ -597,7 +598,7 @@ fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instanc
     }
     crate::front2::coroutines::owner_of(program, adts, called, ground)
         .or_else(|| closure_owner(program, adts, called, ground))
-        .or_else(|| crate::fn_shim::fn_shim_owner(program, adts, called, ground, caller))
+        .or_else(|| crate::fn_shim::fn_shim_owner(program, adts, called, ground))
         .or_else(|| blaze_build::reify_shim_of(called, ground.view()).and_then(|t| program.fn_index(t.item)))
         .or_else(|| crate::clone_shim::language_from(program, called, ground).and_then(|f| program.fn_index(f.from)))
         .or_else(|| crate::clone_shim::language_fn_ptr(program, called, ground).and_then(|f| program.fn_index(f.item)))
@@ -2102,7 +2103,7 @@ fn build_vtable_in_tables<P: FrontEnd>(
                     let f = crate::fn_item_resolve::resolved_shim_self(program, adts, caller_i, f, ground).map_err(|error| {
                         RunError::Resolve { function: caller_name(), callee: f.item, path: program.item_named(f.item), at: crate::callee_shown::self_shown(program, ground.view(), f.args), error }
                     })?;
-                    if let Some(c) = language_owner(program, adts, f, ground, caller_i) {
+                    if let Some(c) = language_owner(program, adts, f, ground) {
                         let inst = match by_value_shim {
                             true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                             false => f,
@@ -2650,7 +2651,10 @@ fn build_from<P: FrontEnd>(
             None
         };
         let i = spec_i.unwrap_or(orig_i);
-        let is_own_instance = spec_i.is_some() || instance.item == program.function(i).key;
+        // A fn pointer's `Fn*` shim is tabled at the method's own bodiless row (fn_shim.rs), and
+        // is the shim, never that row's own instance.
+        let pointer_shim = crate::fn_shim::pointer_shim_at_own_row(&keyer, program.function(i).key, program.function(i).body.is_none(), instance, &ground).is_some();
+        let is_own_instance = spec_i.is_some() || (instance.item == program.function(i).key && !pointer_shim);
         // This step's refusal `e`, filed, and the loop goes on; but an instance question's
         // `Missing` (an answer no check made: a bucket at a shape only this instance's
         // arguments hold) has the front end make what its worlds asked
@@ -3281,7 +3285,7 @@ fn build_from<P: FrontEnd>(
                     }
                     continue;
                 }
-                None => language_owner(program, &adts, called, &ground, i),
+                None => language_owner(program, &adts, called, &ground),
             };
             if let Some(c) = tabled_as {
                 match key_of(program, c, called, &mut ground, &adts) {

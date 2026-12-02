@@ -1083,11 +1083,13 @@ impl MakerCore {
         // A ctor has no body to check: its row is made, and its instance built as a fn
         // ([`build_one`]'s ctor arm).
         // The trait's `Clone::clone` has no body either: the one instance tabled at it is a
-        // builtin clone ([`build_one`]'s arm; clone_shim.rs `language_clone`).
+        // builtin clone ([`build_one`]'s arm; clone_shim.rs `language_clone`). Nor has an `Fn*`
+        // method: the one instance tabled at it is a fn pointer's shim (fn_shim.rs).
         if program.ctor_of(key).is_some()
             || program.lang_trait_fn(LangItem::Clone, "clone") == Some(key)
             || program.lang_trait_fn(LangItem::From, "from") == Some(key)
             || crate::clone_shim::is_language_fn_ptr_item(program, key)
+            || crate::fn_shim::is_fn_trait_method(program, key)
         {
             let at = program.head_row(key)?;
             self.asked.insert(key, at);
@@ -1921,12 +1923,14 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     work.needs.clear();
     let function = program.function(i);
     // A ctor's fn reads no constant: its fields in, its value out. Nor a builtin clone (a copy,
-    // or its fields' own clones), nor a shim of a fn with no body.
+    // or its fields' own clones), nor a shim of a fn with no body, nor a fn pointer's shim at
+    // its `Fn*` method's own row (fn_shim.rs).
     if (function.kind == FnKind::Ctor && function.body.is_none())
         || (function.body.is_none()
             && (instance.item != function.key
                 || crate::clone_shim::language_clone(&*program, instance, &work.ground).is_some()
-                || crate::clone_shim::language_from(&*program, instance, &work.ground).is_some()))
+                || crate::clone_shim::language_from(&*program, instance, &work.ground).is_some()
+                || crate::fn_shim::is_fn_trait_method(&*program, function.key)))
         || (instance.item == function.key && crate::clone_shim::language_fn_ptr(&*program, instance, &work.ground).is_some())
     {
         return Ok(PullStep::Done);
@@ -2718,11 +2722,15 @@ fn build_lir_phase<'f, P: FrontEnd>(
     } else {
         None
     };
-    let is_vtable_shim = instance.item != function.key && blaze_build::vtable_shim_of(instance, work.ground.view()).is_some();
-    let is_reify_shim = instance.item != function.key && blaze_build::reify_shim_of(instance, work.ground.view()).is_some();
-    let is_test_report_shim = instance.item != function.key && blaze_build::test_report_shim_of(instance, work.ground.view()).is_some();
-    let is_fn_shim = instance.item != function.key
-        && crate::fn_shim::fn_shim_of(&FrontAdts(program, i, &[], &work.langs, bodies), instance, &work.ground).is_some();
+    // The row's OWN instance (its body at its arguments). A fn pointer's `Fn*` shim tabled at
+    // the method's own bodiless row (fn_shim.rs) is the shim, never that.
+    let pointer_shim =
+        crate::fn_shim::pointer_shim_at_own_row(&FrontAdts(program, i, &[], &work.langs, bodies), function.key, function.body.is_none(), instance, &work.ground).is_some();
+    let own = instance.item == function.key && !pointer_shim;
+    let is_vtable_shim = !own && blaze_build::vtable_shim_of(instance, work.ground.view()).is_some();
+    let is_reify_shim = !own && blaze_build::reify_shim_of(instance, work.ground.view()).is_some();
+    let is_test_report_shim = !own && blaze_build::test_report_shim_of(instance, work.ground.view()).is_some();
+    let is_fn_shim = !own && crate::fn_shim::fn_shim_of(&FrontAdts(program, i, &[], &work.langs, bodies), instance, &work.ground).is_some();
     let checked = match (function.body, bodies.checked.get(i).and_then(Option::as_ref)) {
         (Some((body, _)), Some(done)) => Some((body, done)),
         _ if ctor_row.is_some()
@@ -2742,28 +2750,28 @@ fn build_lir_phase<'f, P: FrontEnd>(
     work.reads.clear();
     let asking = Asking::new(program, i, &work.langs, bodies, &work.query_cache, &work.reads);
     let adts = asking.world();
-    let vtable_shim = if instance.item == function.key {
+    let vtable_shim = if own {
         None
     } else {
         blaze_build::vtable_shim_of(instance, work.ground.view()).map(|target| super::vtable_shim_plan(&adts, target, &work.ground))
     };
-    let reify = if instance.item == function.key || vtable_shim.is_some() { None } else { blaze_build::reify_shim_of(instance, work.ground.view()) };
-    let test_report = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() {
+    let reify = if own || vtable_shim.is_some() { None } else { blaze_build::reify_shim_of(instance, work.ground.view()) };
+    let test_report = if own || vtable_shim.is_some() || reify.is_some() {
         None
     } else {
         blaze_build::test_report_shim_of(instance, work.ground.view())
     };
-    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
+    let coroutine = if own || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
         None
     } else {
         crate::front2::coroutines::part_of(&adts, instance, &work.ground)
     };
-    let shim = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
+    let shim = if own || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
         None
     } else {
         crate::fn_shim::fn_shim_of(&adts, instance, &work.ground)
     };
-    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
+    let closure = if own || vtable_shim.is_some()|| reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
         None
     } else {
         let first = work.ground.view().list(instance.args).map_err(malformed)?.first().copied();
@@ -3346,7 +3354,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         }
         e => sym(e),
     };
-    if let Some(c) = language_owner(program, adts, called, ground, i) {
+    if let Some(c) = language_owner(program, adts, called, ground) {
         return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
     }
     // A fn item's (or a closure's) `Fn*` method whose item no row tables yet: the fn item was
@@ -4158,7 +4166,7 @@ fn vtable_rows<'f, P: FrontEnd>(
                     return Err(RunError::Resolve { function: name(), callee: f.item, path: program.item_named(f.item), at, error });
                 }
             };
-            if let Some(c) = language_owner(program, adts, f, ground, i) {
+            if let Some(c) = language_owner(program, adts, f, ground) {
                 let inst = match by_value_shim {
                     true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                     false => f,
