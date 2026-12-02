@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, CodeView, SiteKind, TrapSource};
+use blaze_code::record::{Arch, CodeRecord, CodeView, SiteKind, TrapSource};
 use blaze_lir::Verified;
 use blaze_own::Alloc;
 
@@ -94,7 +94,13 @@ pub(crate) fn adr_reaches(code: &[u8], end: usize, at: usize, word: u32) -> i64 
 /// `ldr xD, [xN]` (a load site, `Rn = xN`, zero offset, `Rt = xD`), `ldr x16, [x16]; blr x16`
 /// (a call site), or `add xD, xN, #0` (a relro site, `Rn = xN`, zero offset, `Rd = xD`); and no
 /// site row is left over. The number of sites on success.
+///
+/// An x86-64 record's ([`x64_sites`]) is checked by its sites alone: its instructions are of
+/// many lengths, so no scan of them finds where one begins.
 pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    if view.arch() == Arch::X86_64 {
+        return x64_sites(view, insts);
+    }
     let code = view.code();
     let end = insts as usize;
     if end % 4 != 0 || end > code.len() {
@@ -152,4 +158,38 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
         return Err(AddressWord::UnnamedPage { at });
     }
     Ok(site)
+}
+
+/// The x86-64 form of [`no_address_word`]. x86-64 code reaches every address rip-relative,
+/// and the x86-64 Reference tier (pass_x64.rs) writes no absolute address, only sites: each a
+/// `disp32` field the placement fills. So the record keeps its promise when every site is
+/// inside the instructions, in order, its instruction's head the one its kind names
+/// (blaze-code `x64::head_is`), and its field still zero (no placement's value baked in).
+fn x64_sites(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    let code = view.code();
+    let end = insts as usize;
+    if end > code.len() {
+        return Err(AddressWord::Instructions { insts, code: code.len() as u32 });
+    }
+    let mut after = 0usize;
+    for i in 0..view.sites() {
+        let site = view.site(i);
+        let (at, kind) = (site.at as usize, site.kind);
+        let what = match kind {
+            SiteKind::RipLoad => "mov r64, [rip + 0]",
+            SiteKind::RipRelro => "lea r64, [rip + 0]",
+            SiteKind::RipCall => "call qword [rip + 0]",
+            SiteKind::RipJump => "jmp qword [rip + 0]",
+            SiteKind::Load | SiteKind::Call | SiteKind::Relro => "an x86-64 site (the kind is AArch64's)",
+        };
+        let head = kind.head() as usize;
+        if at < after + head || at + 4 > end {
+            return Err(AddressWord::SiteForm { at: site.at, what: "a whole site inside the instructions, after the last" });
+        }
+        if !blaze_code::x64::head_is(code, site.at.into(), kind) || code[at..at + 4] != [0; 4] {
+            return Err(AddressWord::SiteForm { at: site.at, what });
+        }
+        after = at + 4;
+    }
+    Ok(view.sites())
 }

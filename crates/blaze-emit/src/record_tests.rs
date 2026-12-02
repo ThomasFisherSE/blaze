@@ -82,6 +82,40 @@ fn sealed_of(func: View<'_>, names: &dyn Names, isa: Isa) -> Result<(Sealed<'sta
     Ok((sealed, insts))
 }
 
+/// An x86-64 record keeps the promise by its sites (record_check.rs `x64_sites`): the x86-64
+/// Reference tier's record of a call through an import word passes `no_address_word`; the
+/// same bytes with the call's head changed to a jump, or a value baked into its field, do not.
+#[test]
+fn an_x86_64_record_is_checked_by_its_sites() {
+    let isa = Isa { arch: blaze_code::record::Arch::X86_64, lse: false, os: crate::Os::Linux };
+    let (caller, ()) = caller_of(Ty::I32);
+    let (sealed, insts) = sealed_of(caller.view(), &ByPlace, isa).expect("the x86-64 Reference tier emits a call");
+    let bytes = encode(&sealed);
+    let view = CodeView::read(&bytes).expect("the record reads");
+    let calls = (0..view.sites()).filter(|&i| view.site(i).kind == SiteKind::RipCall).count();
+    assert!(calls >= 1, "the caller calls through a `call qword [rip + word]` site");
+    assert_eq!(crate::no_address_word(&view, insts), Ok(view.sites()));
+
+    let call = (0..view.sites()).map(|i| view.site(i)).find(|s| s.kind == SiteKind::RipCall).expect("a call site");
+    let at = call.at as usize;
+    let code_at = code_offset(&bytes, view.code());
+    for (what, at_byte, value) in [("a jump's head", at - 1, 0x25u8), ("a baked-in field", at, 0x10u8)] {
+        let mut broken = bytes.clone();
+        broken[code_at + at_byte] = value;
+        let view = CodeView::read(&broken).expect("the changed record reads");
+        assert_eq!(
+            crate::no_address_word(&view, insts),
+            Err(crate::AddressWord::SiteForm { at: call.at, what: "call qword [rip + 0]" }),
+            "{what} is refused"
+        );
+    }
+}
+
+/// Where `code` (a slice of `bytes`) begins in `bytes`.
+fn code_offset(bytes: &[u8], code: &[u8]) -> usize {
+    code.as_ptr() as usize - bytes.as_ptr() as usize
+}
+
 fn encode(sealed: &Sealed<'static>) -> AVec<'static, u8> {
     let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
     sealed.encode(&mut out);
