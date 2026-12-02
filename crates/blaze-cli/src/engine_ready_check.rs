@@ -240,10 +240,13 @@ impl<'a> TaskKind<'a, Cx> for FileItemsKind<'_, '_> {
         Err(Refusal::CannotPlan { kind: Kind::FileItems, ask })
     }
 
-    /// Reads nothing: it stands by its key (the file's text and edition, the module form).
+    /// Reads nothing: it stands by its key (the file's text and edition, the module form),
+    /// unless its outline was not made for a cause outside the text (`Tasks::outline_owed`).
     fn run(&self, _cx: &Cx, src: &Recorded<'_, 'a>, task: &Task, out: &mut Out<'a>) -> Ran<'a> {
-        let done = crate::engine_tasks::Tasks { outlined: self.outlined }.outline(task, out.alloc());
-        ran_of(src, done, Standing::As(Stands::ByKey), out)
+        let tasks = crate::engine_tasks::Tasks { outlined: self.outlined };
+        let done = tasks.outline(task, out.alloc());
+        let standing = if tasks.outline_owed(task) { Standing::Owed } else { Standing::As(Stands::ByKey) };
+        ran_of(src, done, standing, out)
     }
 }
 
@@ -311,7 +314,13 @@ impl<'a> TaskKind<'a, Cx> for LintKind<'_, '_, 'a, '_> {
             return self.sink.fail(name, KindError::Host { task: name, what: "a `Lint` task its file's outline lists no unit of" });
         }
         let (done, kept) = self.lints.lint_one(cx, self.root, file, outline, task, out.alloc());
-        let ran = ran_of(src, done, Standing::As(Stands::ByKey), out);
+        // A lint that did not run is no finding of its file: owed, as on the phase path
+        // (engine_tasks.rs `owe_failed`); one that ran stands by its key.
+        let standing = match &kept {
+            UnitKept::Refused(..) => Standing::Owed,
+            UnitKept::Made(_) => Standing::As(Stands::ByKey),
+        };
+        let ran = ran_of(src, done, standing, out);
         if let Ran::Done(_) = &ran {
             self.sink.sunk.lock().lints.push((name, kept));
         }

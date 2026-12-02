@@ -739,7 +739,7 @@ impl<'f> NamesStage<'f> {
                     let name = task.planned.name;
                     self.admissions.admit(name)?;
                     let Some(at) = names.crate_at(name.subject) else {
-                        answered.push((i, Completion { done: crate::engine_tasks::failed(task, alloc), result: Err(refusal(name, "a `CrateScope` task of a crate the world does not hold")), scope_bytes: crate::names::metered::ScopeBytes::default() }));
+                        answered.push((i, Completion { done: crate::engine_tasks::failed_without_reads(task, alloc), result: Err(refusal(name, "a `CrateScope` task of a crate the world does not hold")), scope_bytes: crate::names::metered::ScopeBytes::default(), owed: false }));
                         continue;
                     };
                     #[cfg(test)]
@@ -899,10 +899,12 @@ impl<'f> NamesStage<'f> {
                                     Err(why) => { error.get_or_insert(why.into()); continue; }
                                 };
                                 let reads = failure_reads(&deps, None, script, alloc);
+                                // A panic is no fact of what it read: owed (rule 20).
                                 answered.push((i, Completion {
                                     done: crate::engine_tasks::failed_with(task, reads, alloc),
                                     result: Err(Failure { failure: TaskFailure { name, why: Why::Panicked { used: committed, limit: crate::names::SCOPE_FRAME as u64 } }, words: None }),
                                     scope_bytes: crate::names::metered::ScopeBytes::default(),
+                                    owed: true,
                                 }));
                             }
                         }
@@ -978,7 +980,12 @@ impl<'f> NamesStage<'f> {
         schedule_test::merged(task, &made, &answer.done, key, header.map(|at| self.heads[at].2.as_slice()));
         #[cfg(not(test))]
         let _ = header;
-        buffer.done.push(answer.done);
+        // Owed as its run said (a panic, the machine or the home stopped it), else on its reads.
+        if answer.owed {
+            crate::engine_tasks::push_owed(buffer, answer.done);
+        } else {
+            buffer.done.push(answer.done);
+        }
         self.results.push(Published { name, source: task.planned.source, wave: task.planned.phase.wave, made });
         Ok(())
     }
@@ -2102,10 +2109,15 @@ struct Completion<'a, 'f> {
     done: Done<'a>,
     result: Result<Finished<work::Made<'f>>, Failure<'f>>,
     scope_bytes: crate::names::metered::ScopeBytes,
+    /// `done` is right for this request only (a panic, a resolution the machine or the home
+    /// stopped: names.rs `Resolved::owed`): filed on [`Buffer::owed`] (engine_tasks.rs
+    /// `owe_failed`), so the next request enters it again and no certificate stands on it.
+    owed: bool,
 }
 
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
+        let owed = matches!(&self.result, Ok(finished) if finished.resolved.owed);
         let result = match self.result {
             Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found }) => {
                 // Only the small record columns cross into the coordinator's frame. The
@@ -2116,7 +2128,7 @@ impl<'a> WorkerAnswer<'a> {
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
-        Ok(Completion { done: self.done, result, scope_bytes: self.scope_bytes })
+        Ok(Completion { done: self.done, result, scope_bytes: self.scope_bytes, owed })
     }
 }
 

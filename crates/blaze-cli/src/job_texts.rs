@@ -52,6 +52,10 @@ impl<'n> Packs<'n> {
     /// be opened, which `TreesSeen::refused` / `SyncLazyTrees::refused` (body_types.rs) names for
     /// the caller to stop on (rule 3).
     pub(crate) fn tree(&self, cx: &Cx, frame: &Frame, k: usize) -> Option<PackView<'n>> {
+        #[cfg(test)]
+        if crate::body_types::pack_home_fault::take() {
+            return None;
+        }
         match self {
             Packs::Open(views) => views.get(k.checked_sub(1)?).copied(),
             Packs::OnFirstRead(lazy) => lazy.tree(k),
@@ -60,10 +64,32 @@ impl<'n> Packs<'n> {
         }
     }
 
+    /// The first tree a read asked that could not be opened, or an entry of one that could not
+    /// be read (body_types.rs `SyncLazyTrees::refused`, `TreesSeen::refused`): a text the job
+    /// asked was absent for the machine or the home, never for the program, so whatever the job
+    /// made of it is right for this request only (engine_bodies.rs `run_stretch_with` owes it).
+    /// [`Packs::Open`]: every tree opened before the job, any refusal said at that open.
+    pub(crate) fn refused(&self) -> Option<&'static str> {
+        #[cfg(test)]
+        if crate::body_types::pack_home_fault::refusing() {
+            return Some(crate::body_types::pack_home_fault::WORDS);
+        }
+        match self {
+            Packs::Open(_) => None,
+            Packs::OnFirstRead(lazy) => lazy.refused(),
+            Packs::Shared(shared) => shared.refused(),
+            Packs::SyncLazy(lazy, _) => lazy.refused(),
+        }
+    }
+
     /// Reads UTF-8 text of `inner` in pack `k`. On [`Packs::SyncLazy`] and [`Packs::Shared`],
     /// serves from the shared per-entry decompressed cache with zero `frame` allocation and zero
     /// repeat Zstd decode.
     pub(crate) fn read_str(&self, cx: &Cx, frame: &'n Frame, k: usize, inner: &str) -> Option<&'n str> {
+        #[cfg(test)]
+        if crate::body_types::pack_home_fault::take() {
+            return None;
+        }
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_str(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_str(cx, frame, k, inner),
@@ -75,6 +101,10 @@ impl<'n> Packs<'n> {
     /// serves from the shared per-entry decompressed cache with zero `frame` allocation and zero
     /// repeat Zstd decode.
     pub(crate) fn read_slice(&self, cx: &Cx, frame: &'n Frame, k: usize, inner: &str) -> Option<&'n [u8]> {
+        #[cfg(test)]
+        if crate::body_types::pack_home_fault::take() {
+            return None;
+        }
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_slice(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_slice(cx, frame, k, inner),

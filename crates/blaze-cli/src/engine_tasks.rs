@@ -224,17 +224,31 @@ impl Tasks<'_, '_> {
     /// Runs `task` into `buffer`, its result's lists in `alloc`; a panic is the task's failure.
     pub(crate) fn work<'a>(&self, cx: &Cx, _view: View<'_, 'a>, task: &Task, buffer: &mut Buffer<'a>, alloc: SharedAlloc<'a>) {
         let ran = work::unwinding(|| match task.planned.phase.stage {
-            Stage::Outlines => self.outline_in(task, alloc, cx.frame()),
+            Stage::Outlines => Some(self.outline_in(task, alloc, cx.frame())),
             // Not planned yet (engine_check.rs `plan`): a task entered in a stage with no runner
             // here is a failure row, named, never skipped.
             // The units, scripts and names stages run on the coordinator (engine_units.rs,
             // engine_scripts.rs, engine_names.rs), never through this runner.
-            Stage::Units | Stage::Scripts | Stage::Names | Stage::Heads | Stage::Bodies | Stage::Lints => failed(task, alloc),
+            Stage::Units | Stage::Scripts | Stage::Names | Stage::Heads | Stage::Bodies | Stage::Lints => None,
         });
-        buffer.done.push(match ran {
-            Ok(done) => done,
-            Err(work::Panicked) => failed(task, alloc),
-        });
+        match ran {
+            Ok(Some(done)) if self.outline_owed(task) => push_owed(buffer, done),
+            Ok(Some(done)) => buffer.done.push(done),
+            Ok(None) | Err(work::Panicked) => owe_failed(task, buffer, alloc),
+        }
+    }
+
+    /// Whether the outline of `task`'s file is owed rather than a fact of its key: its outline
+    /// is missing, or was not made for a cause outside the file's text (a panic, a frame the
+    /// machine refused, the file changed under the read). A refusal of the text stands by key.
+    pub(crate) fn outline_owed(&self, task: &Task) -> bool {
+        match self.outlined.binary_search_by(|one| one.name.cmp(&task.planned.name)).ok().and_then(|at| self.outlined.get(at)) {
+            None => true,
+            Some(outlined) => match &outlined.made {
+                Ok(_) | Err(Why::Refused { .. }) => false,
+                Err(Why::NotBuilt | Why::Panicked { .. } | Why::Waited { .. } | Why::Changed) => true,
+            },
+        }
     }
 
     /// The `Outlines` task: the planner's outline of the task's file, published. One code for
@@ -244,14 +258,15 @@ impl Tasks<'_, '_> {
     }
 
     fn outline_in<'a, S: core::alloc::Allocator + Copy>(&self, task: &Task, alloc: SharedAlloc<'a>, scratch: S) -> Done<'a> {
+        // A failure reads nothing; whether it stands by key or is owed is [`Tasks::outline_owed`].
         let Ok(at) = self.outlined.binary_search_by(|one| one.name.cmp(&task.planned.name)) else {
-            return failed(task, alloc);
+            return failed_without_reads(task, alloc);
         };
         let Some(outlined) = self.outlined.get(at) else {
-            return failed(task, alloc);
+            return failed_without_reads(task, alloc);
         };
         let Ok(record) = &outlined.made else {
-            return failed(task, alloc);
+            return failed_without_reads(task, alloc);
         };
         let part_cells = record
             .parts
@@ -319,19 +334,65 @@ impl Tasks<'_, '_> {
     }
 }
 
-/// A failed result: no cell, one finding (the failure itself), the failure's out. It reads
-/// nothing, so it is owed: entered again by every request (a panic, a machine fault, a task with
-/// no runner); a refusal that is a function of cells is [`failed_with`]'s (plan row A8).
-pub(crate) fn failed<'a>(task: &Task, alloc: SharedAlloc<'a>) -> Done<'a> {
+/// A failed result that read nothing: no cell, one finding (the failure itself), the failure's
+/// out. HOW IT STANDS IS NOT ITS READ LIST'S LENGTH (blaze-engine engine.rs invariant 7: the
+/// engine never guesses one from it): put on [`Buffer::done`] alone it stands on the task's key
+/// for as long as the key holds, a fact of the task's text; a failure that is not one (a panic, the
+/// machine or the home refused, a stop, a stage that could not start the work) is
+/// [`owe_failed`]'s, listed on [`Buffer::owed`], or the stored answer keeps it as a fact and the
+/// next request's certificate stands on it (the io_uring ENOMEM answer that stood forever).
+pub(crate) fn failed_without_reads<'a>(task: &Task, alloc: SharedAlloc<'a>) -> Done<'a> {
     failed_with(task, SVec::new_in(alloc), alloc)
+}
+
+/// A failed result right for this request only (blaze-engine kinds.rs `Failure::Owed`: a panic,
+/// the machine or the home refused, a stop, a stage that could not start the work), put on
+/// `buffer` with its name on [`Buffer::owed`]: the next request that reaches the task enters it
+/// again whatever its reads say, and no certificate stands on an answer that holds it (the
+/// answer's owed count, engine_answer.rs `Facts::owed`). It reads nothing: its readers see it
+/// failed this request, and its run next request moves them if it makes something else.
+pub(crate) fn owe_failed<'a>(task: &Task, buffer: &mut Buffer<'a>, alloc: SharedAlloc<'a>) {
+    push_owed(buffer, failed_without_reads(task, alloc));
+}
+
+/// `done` on `buffer`, owed ([`Buffer::owed`]): THE ONE PLACE a blaze-cli stage files a result
+/// right for this request only (the phase path; the ready path's is engine_ready_check.rs
+/// `Standing::Owed`).
+pub(crate) fn push_owed<'a>(buffer: &mut Buffer<'a>, done: Done<'a>) {
+    #[cfg(test)]
+    if owed_plant::filed_standing() {
+        // The planted bug (engine_owed_machine_tests.rs): owed filed as a fact, as before
+        // `owe_failed`, when an empty read list was taken for "owed".
+        buffer.done.push(done);
+        return;
+    }
+    buffer.push(done, blaze_engine::Stands::OwedNextRequest);
+}
+
+/// The tests' control of [`push_owed`] (rule 23): while set on this thread, an owed result is
+/// filed standing, the bug that kept an io_uring ENOMEM answer as a certificate.
+#[cfg(test)]
+pub(crate) mod owed_plant {
+    std::thread_local! {
+        static FILED_STANDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn set(filed_standing: bool) {
+        FILED_STANDING.set(filed_standing);
+    }
+
+    pub(super) fn filed_standing() -> bool {
+        FILED_STANDING.get()
+    }
 }
 
 /// A failed result that stands on what its failure saw (plan row A8): `reads`, each cell with
 /// the digest the view held when the task refused (an absent cell read as ABSENT). They are
 /// sorted by cell id and kept once each here, whatever order the caller gathered them in, so a
 /// read list names each cell once (rules 21, 25). The row stands until one of them moves, and is
-/// then entered again once (invariant 7); with no read it is [`failed`]'s, owed. No cell, one
-/// finding (the failure itself), the failure's out.
+/// then entered again once (invariant 7); with no read it stands on its key alone
+/// ([`failed_without_reads`]): a failure of anything but the task's text and reads is
+/// [`owe_failed`]'s. No cell, one finding (the failure itself), the failure's out.
 pub(crate) fn failed_with<'a>(task: &Task, reads: SVec<'a, (CellId, ContentId)>, alloc: SharedAlloc<'a>) -> Done<'a> {
     let mut reads = reads;
     if reads.len() > 1 {
