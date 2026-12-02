@@ -578,6 +578,9 @@ pub enum SpawnRefusal {
     NotFoundUnasked { program: String, args: Vec<String> },
     /// The host has no pinned base tool set to look a spawned program up in.
     NoToolSet(crate::spawn_route::NoToolSet),
+    /// A try-compile whose output is linked (blaze-build-script probe_link.rs) whose link is not
+    /// decided: its key, arguments and why (script_link_probe.rs).
+    LinkProbe { key: ContentId, args: Vec<String>, why: String },
 }
 
 /// How a spawn request is not the shim's encoding.
@@ -649,6 +652,9 @@ impl std::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::NoToolSet(why) => write!(f, "{why}"),
+            SpawnRefusal::LinkProbe { key, args, why } => {
+                write!(f, "asked the compiler `rustc {}` to compile and link a probe (probe {:02x?}): the compile is accepted; its link is not decided: {why}", args.join(" "), &key.0[..8])
+            }
         }
     }
 }
@@ -1307,6 +1313,11 @@ impl ScriptSandbox {
                     match answered.verdict {
                         Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
                         Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, Alloc::global()).as_bytes().to_vec()),
+                        // script_link_probe.rs: the compile is accepted; the link decides.
+                        Verdict::Links => {
+                            let (key, target) = (answered.key, answered.target.to_owned());
+                            self.link_probe(&compile, key, &target, bytes, &spawned, args)?
+                        }
                         Verdict::Unanswered(_) => {
                             let snippet = String::from_utf8_lossy(bytes).into_owned();
                             let (key, target) = (answered.key, answered.target.to_owned());
