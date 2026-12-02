@@ -1224,7 +1224,8 @@ const SSE: &[Sse] = &[
     s(b"aesdeclast", b"vaesdeclast", 0x66, M0f38, 0xdf, Ari, false),
     s(b"aesimc", b"vaesimc", 0x66, M0f38, 0xdb, Mov, false),
     s(b"aeskeygenassist", b"vaeskeygenassist", 0x66, M0f3a, 0xdf, MovI, false),
-    s(b"pclmulqdq", b"vpclmulqdq", 0x66, M0f3a, 0x44, AriI, false),
+    // VPCLMULQDQ: the VEX form also takes `ymm` (VEX.256.66.0F3A.WIG 44 /r ib).
+    s(b"pclmulqdq", b"vpclmulqdq", 0x66, M0f3a, 0x44, AriI, true),
     // SSE/SSE2 floating point.
     s(b"addps", b"vaddps", 0, M0f, 0x58, Ari, true),
     s(b"addpd", b"vaddpd", 0x66, M0f, 0x58, Ari, true),

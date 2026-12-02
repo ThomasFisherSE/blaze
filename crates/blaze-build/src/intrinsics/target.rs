@@ -89,6 +89,10 @@ pub enum Target {
     /// calls on x86-64; a core without SSE2 runs it as `rep nop`, a `nop`, so it needs no
     /// feature. Built by [`build_pause`], never by [`build`].
     X86Pause,
+    /// An x86-64 intrinsic of blaze-lir target_x86.rs (`llvm.x86.rdtsc`, `llvm.x86.xgetbv`,
+    /// `llvm.x86.sse42.crc32.64.64`, `llvm.x86.avx2.permd` and kin): a `target_intrinsic` the
+    /// x86-64 emitter assembles from the row's instruction text.
+    X86(&'static blaze_lir::target_x86::X86Intrinsic),
     /// `llvm.wasm.memory.grow.i64`: WebAssembly `memory64` `memory.grow` `(mem: u32, pages: usize) -> usize`.
     Wasm64MemoryGrow,
     /// `llvm.wasm.memory.size.i64`: WebAssembly `memory64` `memory.size` `(mem: u32) -> usize`.
@@ -164,6 +168,9 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if link_name == "llvm.x86.sse2.pause" {
         return Ok(Target::X86Pause);
     }
+    if let Some(x) = blaze_lir::target_x86::named(link_name.as_bytes()) {
+        return Ok(Target::X86(x));
+    }
     if link_name == "llvm.wasm.memory.grow.i64" {
         return Ok(Target::Wasm64MemoryGrow);
     }
@@ -182,6 +189,7 @@ impl Target {
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
             Target::X86Pause => "llvm.x86.sse2.pause",
+            Target::X86(x) => x.name,
             Target::Wasm64MemoryGrow => "llvm.wasm.memory.grow.i64",
             Target::Wasm64MemorySize => "llvm.wasm.memory.size.i64",
             Target::Float(call) => call.link_name(),
@@ -221,6 +229,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::X86Pause => {
             return Err(BuildError::Target { target: t, expr: None, why: "the operand-less `pause` built with an immediate (a build bug)" });
         }
+        Target::X86(_) => {
+            return Err(BuildError::Target { target: t, expr: None, why: "an x86-64 intrinsic built as a barrier (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -235,6 +246,44 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[imm]);
     Ok(())
+}
+
+/// The immediate operand of an x86-64 intrinsic from the library's argument `value`: a
+/// constant, as blaze-lir's `arith::constant_int` folds one (stdarch passes a const generic,
+/// often cast or masked: `pclmulqdq(a, b, IMM8 as u8)`, `_mm_prefetch`'s
+/// `prefetch(p, (STRATEGY >> 2) & 1, STRATEGY & 3, 1)`). Answers an `i32` `iconst` of its low
+/// byte, the `imm8` the instruction encodes. Anything else is refused: the instruction encodes
+/// its immediate.
+pub fn x86_imm<A: Allocator + Clone>(b: &mut Builder<A, Full>, value: Value) -> Result<Value, &'static str> {
+    let Some(constant) = blaze_lir::arith::constant_int(&b.func().view(), value) else {
+        return Err("an immediate that is not a constant");
+    };
+    Ok(b.iconst(Ty::I32, constant & 0xff))
+}
+
+/// Builds a call of x86-64 intrinsic `x` (blaze-lir target_x86.rs): `target_intrinsic` of its
+/// name on `operands` in the row's order (each `Arg::Int` its value, each `Arg::Vec` an
+/// address, each `Arg::Imm` from [`x86_imm`], then a `Ret::Vec`'s destination address).
+/// Answers the result (none, the integer, or the pair as a compound). Both builders (the
+/// walk's walk/target_intr.rs and blaze-body-build's term.rs) build through it.
+pub fn build_x86<A: Allocator + Clone>(b: &mut Builder<A, Full>, x: &'static blaze_lir::target_x86::X86Intrinsic, operands: &[Value]) -> Result<Value, &'static str> {
+    use blaze_lir::target_x86::Ret;
+    let (tys, count) = x.operands();
+    if operands.len() != count {
+        return Err("a call with other than its intrinsic's operands");
+    }
+    if operands.iter().zip(&tys[..count]).any(|(&v, &ty)| b.ty(v) != ty) {
+        return Err("an operand not of the type its intrinsic takes");
+    }
+    let params = tys.map(Param::of);
+    let (rets, n_rets) = match x.ret {
+        Ret::Int(ty) => ([Param::of(ty), Param::of(ty)], 1),
+        Ret::Pair(a, c) => ([Param::of(a), Param::of(c)], 2),
+        Ret::None | Ret::Vec(_) => ([Param::of(Ty::I64), Param::of(Ty::I64)], 0),
+    };
+    let sig = b.sig(Conv::C, Variadic::No, &params[..count], &rets[..n_rets]);
+    let id = b.intrinsic(x.name, sig);
+    Ok(b.target_intrinsic(id, operands))
 }
 
 /// Builds a call of [`Target::X86Pause`]: declares `llvm.x86.sse2.pause` once per function as

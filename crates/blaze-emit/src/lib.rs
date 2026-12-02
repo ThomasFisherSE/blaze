@@ -248,6 +248,11 @@ mod sota_x64_run_tests;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod asm_x64_run_tests;
 
+/// x86-64 intrinsics run: blaze-lir target_x86.rs's rows against portable models and the
+/// host's `core::arch` (pass_x64/intrinsic.rs).
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod x86_intrinsic_run_tests;
+
 #[cfg(test)]
 mod record_tests;
 #[cfg(test)]

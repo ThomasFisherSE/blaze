@@ -336,16 +336,21 @@ fn build_with_abi<A: Allocator + Copy>(
     })
 }
 
+/// Row `stmt` is a construct this builder does not translate yet (`None`: in the frame).
+pub(crate) fn unsupported_at(stmt: Option<Stmt>, what: &'static str) -> BuildError {
+    match stmt {
+        Some(stmt) => BuildError::Unsupported { stmt, what },
+        None => BuildError::Malformed { stmt: None, what },
+    }
+}
+
 impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     pub(crate) fn malformed(&self, what: &'static str) -> BuildError {
         BuildError::Malformed { stmt: self.stmt, what }
     }
 
     pub(crate) fn unsupported(&self, what: &'static str) -> BuildError {
-        match self.stmt {
-            Some(stmt) => BuildError::Unsupported { stmt, what },
-            None => BuildError::Malformed { stmt: None, what },
-        }
+        unsupported_at(self.stmt, what)
     }
 
     pub(crate) fn facts(&self, error: blaze_build::BuildError) -> BuildError {
