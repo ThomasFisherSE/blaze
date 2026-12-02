@@ -15,7 +15,7 @@ use blaze_own::{Alloc, String, Vec};
 use blaze_sim::{Broke, Config, Tape};
 use edition::{Edition, PackageEdition};
 
-use crate::input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, Package, Platform, Resolver, Selected, TargetDesc};
+use crate::input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, Package, Platform, Resolver, TargetDesc};
 use crate::{Extra, LeftOutKind, Pass, Plant, Resolution, UnitError, UnitGraph, UnitId, UnitKind, record};
 
 /// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
@@ -310,7 +310,7 @@ struct Opts {
     features: StdVec<StdString>,
     all_features: bool,
     no_default_features: bool,
-    /// The members the flags apply to (`-p`), by name; empty: every root.
+    /// The selected members (`-p`), by name, the graph's roots; empty: every member.
     selected: StdVec<&'static str>,
     tests: bool,
     target: TargetDesc<'static>,
@@ -341,23 +341,14 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
         lock.named(&p.name).find(|id| lock.package(*id).version.to_string() == p.version).expect("every fixture package is locked")
     };
     let mut roots = Vec::new_in(a());
-    for p in world.iter().filter(|p| p.member) {
+    for p in world.iter().filter(|p| p.member && (o.selected.is_empty() || o.selected.contains(&p.name.as_str()))) {
         roots.push(id_of(p));
     }
     let mut features = Vec::new_in(a());
     for f in o.features.iter() {
         features.push(t(f));
     }
-    let selected = match o.selected.is_empty() {
-        true => Selected::Roots,
-        false => {
-            let mut only = Vec::new_in(a());
-            only.extend(world.iter().filter(|p| p.member && o.selected.contains(&p.name.as_str())).map(id_of));
-            only.sort_unstable();
-            Selected::Only(only)
-        }
-    };
-    let ask = Ask { roots, features, all_features: o.all_features, no_default_features: o.no_default_features, selected, tests: o.tests };
+    let ask = Ask { roots, features, all_features: o.all_features, no_default_features: o.no_default_features, tests: o.tests };
     let host = mac();
     let mut res = Resolution::new(lock, &o.target, &host, &ask, o.resolver, a());
     res.plant(o.plant);
@@ -695,7 +686,7 @@ fn integration_tests_examples_and_benches_are_units() {
     let graph_for = |tests: bool| -> StdString {
         let mut roots = Vec::new_in(a());
         roots.push(root);
-        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests };
+        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
         let target = mac();
         let host = mac();
         let mut res = Resolution::new(lock, &target, &host, &ask, Resolver::V2, a());
@@ -766,51 +757,54 @@ fn command_line_flags() {
     assert!(matches!(solve(&world, &none), Err(UnitError::NoRootHasFeature { .. })));
 }
 
-/// Rule 4 under a selection (`-p a`): the three flags apply to the selected root alone; the
-/// other root keeps its `default` and gets no `--features` or `--all-features`; `b/x` reaches
-/// the selected `a`'s dependency `b`, a member `a` depends on; a feature only an unselected root
-/// has is refused. The selection is a part of the graph's source (rule 21). CONTROL: with every
-/// root selected (`Selected::Roots`), `x` and the dropped `default` reach `c` as well.
+/// Rules 4 and 5 under a selection (`-p a`): the roots are the selected packages alone, so the
+/// three flags apply to `a`, and a member not selected (`c`) is no root: it is not in the graph
+/// and adds nothing to the dependency `s` it shares with `a` (cargo builds `s` without
+/// `from_c` for `cargo build -p a`); `b/x` reaches the selected `a`'s dependency `b`, a member
+/// `a` depends on; a feature only an unselected member has is refused. The roots are a part of
+/// the graph's source (rule 21). CONTROL: with every member selected, `c` is a root and `s` gets
+/// its `from_c`.
 #[test]
-fn command_line_flags_apply_to_the_selected_roots() {
+fn a_selection_is_the_graphs_roots() {
     let world = [
-        pkg("a").member().feature("default", &["d"]).feature("d", &[]).feature("x", &[]).dep(dep("b")),
+        pkg("a").member().feature("default", &["d"]).feature("d", &[]).feature("x", &[]).dep(dep("b")).dep(dep("s")),
         pkg("b").member().feature("x", &[]).feature("only_b", &[]),
-        pkg("c").member().feature("default", &["d"]).feature("d", &[]).feature("x", &[]),
+        pkg("c").member().feature("default", &["d"]).feature("d", &[]).feature("x", &[]).dep(dep("s").features(&["from_c"])),
+        pkg("s").feature("from_c", &[]),
     ];
     let mut o = opts(Resolver::V2);
     o.selected = vec!["a"];
     o.no_default_features = true;
     o.features = vec!["x".to_owned(), "b/x".to_owned()];
     let got = ok(&world, &o);
-    assert_eq!(features_of(&got, "a "), vec!["a 1.0.0 lib target [x] -> b=b".to_string()]);
+    assert_eq!(features_of(&got, "a "), vec!["a 1.0.0 lib target [x] -> b=b,s=s".to_string()]);
     assert_eq!(features_of(&got, "b "), vec!["b 1.0.0 lib target [x] -> ".to_string()]);
-    assert_eq!(features_of(&got, "c "), vec!["c 1.0.0 lib target [d,default] -> ".to_string()]);
+    assert_eq!(features_of(&got, "s "), vec!["s 1.0.0 lib target [] -> ".to_string()], "an unselected member adds no feature");
+    assert!(features_of(&got, "c ").is_empty(), "an unselected member is no unit");
     let mut every = o.clone();
     every.selected = vec![];
-    assert_eq!(features_of(&ok(&world, &every), "c "), vec!["c 1.0.0 lib target [x] -> ".to_string()]);
+    let whole = ok(&world, &every);
+    assert_eq!(features_of(&whole, "c "), vec!["c 1.0.0 lib target [x] -> s=s".to_string()]);
+    assert_eq!(features_of(&whole, "s "), vec!["s 1.0.0 lib target [from_c] -> ".to_string()], "CONTROL: every member a root");
     let mut all = opts(Resolver::V2);
     all.selected = vec!["b"];
     all.all_features = true;
     let got = ok(&world, &all);
     assert_eq!(features_of(&got, "b "), vec!["b 1.0.0 lib target [only_b,x] -> ".to_string()]);
-    assert_eq!(features_of(&got, "c "), vec!["c 1.0.0 lib target [d,default] -> ".to_string()]);
+    assert!(features_of(&got, "c ").is_empty() && features_of(&got, "a ").is_empty(), "`-p b` builds `b` alone");
     let mut elsewhere = opts(Resolver::V2);
     elsewhere.selected = vec!["c"];
     elsewhere.features = vec!["only_b".to_owned()];
     assert!(matches!(solve(&world, &elsewhere), Err(UnitError::NoRootHasFeature { .. })));
-    let source = |o: &Opts| {
-        let roots = Vec::new_in(a());
-        let selected = match o.selected.is_empty() {
-            true => Selected::Roots,
-            false => Selected::Only(Vec::new_in(a())),
-        };
-        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected, tests: false };
+    let source = |roots: &[u32]| {
+        let mut ids = Vec::new_in(a());
+        ids.extend(roots.iter().map(|id| LockId(*id)));
+        let ask = Ask { roots: ids, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
         let mut s = record::Source::new();
         s.ask(&ask);
         s.finish()
     };
-    assert_ne!(source(&o), source(&every), "the selection is in the graph's source");
+    assert_ne!(source(&[0]), source(&[0, 2]), "the roots are in the graph's source");
 }
 
 /// Rule 5: a diamond unifies into one unit with both features.
@@ -1380,7 +1374,7 @@ fn graph_record(files: &[(StdString, StdString)]) -> (StdVec<u8>, [u8; 32]) {
         roots.push(id);
         members.push((id, Package::from_member(m, a())));
     }
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: false };
+    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let target = mac();
     source.platform("target", &target).platform("host", &target).ask(&ask);
     let mut res = Resolution::new(lock, &target, &target, &ask, Resolver::V2, a());
@@ -1503,7 +1497,7 @@ version = \"0.1.0\"
 
     let mut roots = Vec::new_in(a());
     roots.push(app_id);
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: true };
+    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: true };
     let target = mac();
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(app_id, app_pkg.clone()).expect("member app");
@@ -1528,7 +1522,7 @@ version = \"0.1.0\"
     // CONTROL: without supplying the patched path package, `Pass::Partial` refuses with `foo 1.0.0` missing.
     let mut roots2 = Vec::new_in(a());
     roots2.push(app_id);
-    let ask2 = Ask { roots: roots2, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: false };
+    let ask2 = Ask { roots: roots2, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let mut missing = Resolution::new(&lock, &target, &target, &ask2, Resolver::V2, a());
     missing.member(app_id, app_pkg).expect("member app");
     match missing.pass().expect("pass missing") {
@@ -1623,7 +1617,7 @@ version = "2.0.0"
     let target = mac();
     let mut roots = Vec::new_in(a());
     roots.push(app_id);
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: false };
+    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(app_id, app_pkg).expect("member app");
     res.package(foo1_id, Some(foo1_pkg)).expect("foo1");
@@ -1654,7 +1648,6 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
         features: Vec::new_in(a()),
         all_features: false,
         no_default_features: false,
-        selected: Selected::Roots,
         tests: true,
     };
     let text = lock_text(&ps);
@@ -1747,7 +1740,7 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
     // 1. Host Linux UnitGraph has ONLY bitflags + linux_raw_sys under rustix_like (NO libc, NO errno).
     let mut ask_roots = Vec::new_in(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: false };
+    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
@@ -1841,7 +1834,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
 
     let mut ask_roots = Vec::new_in(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, selected: Selected::Roots, tests: false };
+    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     host_res.package(LockId(1), Some(ps[1].facts())).expect("shared");

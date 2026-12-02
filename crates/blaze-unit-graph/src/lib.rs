@@ -46,15 +46,17 @@
 //!    on unless `default-features = false` on that dependency entry, or `--no-default-features`
 //!    for a root. One entry anywhere with defaults on turns them on (features are unified).
 //! 4. **Command line** ("Command-line feature options"; "Resolver version 2 command-line
-//!    flags"). The flags apply to the selected roots ([`Selected`]: `-p`, `--workspace`), each
-//!    root else taking its `default`. `--features f` turns on `f` of each selected root that has
-//!    it; `--features p/f` feature `f` of the selected root `p`, or of the dependency `p` of a
-//!    selected root; `--all-features` every feature of each selected root;
-//!    `--no-default-features` drops the selected roots' `default`. A feature no selected root
-//!    has is an error. Resolver 1 applies them to the current directory's package alone (cargo's
+//!    flags"). The roots are the selected packages alone ([`Ask::roots`]: `-p`, a member's
+//!    folder, `--workspace --exclude`; every member under no selection), and the flags apply to
+//!    each. `--features f` turns on `f` of each root that has it; `--features p/f` feature `f` of
+//!    the root `p`, or of the dependency `p` of a root; `--all-features` every feature of each
+//!    root; `--no-default-features` drops the roots' `default`. A feature no root has is an
+//!    error. Resolver 1 applies them to the current directory's package alone (cargo's
 //!    `members_with_features_old`); blaze applies them as 2 and 3 do, under every resolver.
 //! 5. **Unification** ("Feature unification"). A package's features are the union of all that
-//!    ask for it, in one namespace per resolver rule 6 gives.
+//!    ask for it, in one namespace per resolver rule 6 gives, over what the roots build: a
+//!    member that is not selected is no root and asks for nothing, as in cargo, so `-p a` builds
+//!    a shared dependency with `a`'s features alone, not with every member's.
 //! 6. **Resolver versions** ("Dependency Resolution", "Feature resolver version 2"; "Resolver
 //!    versions"). Resolver 1: one namespace; every dependency of every kind and platform counts,
 //!    dev-dependencies of members included. Resolver 2 and 3: build-dependencies and proc macros,
@@ -149,7 +151,7 @@ use edition::PackageEdition;
 pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
-pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, Selected, TargetDesc};
+pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
 pub use resolve::{Resolution, ignores_profile_panic};
 pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
@@ -356,7 +358,7 @@ pub enum UnitError<'a> {
     NoSuchFeature { package: Text<'a>, feature: Text<'a>, asked_by: Text<'a> },
     /// A feature value names a dependency the package lacks.
     NoSuchDependency { package: Text<'a>, dep: Text<'a> },
-    /// A `--features` entry no selected root has.
+    /// A `--features` entry no root (selected package) has.
     NoRootHasFeature { feature: Text<'a> },
     /// The lock lists no package for a dependency entry.
     NotLocked { package: Text<'a>, dep: Text<'a> },
