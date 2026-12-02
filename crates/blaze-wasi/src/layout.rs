@@ -77,7 +77,7 @@ impl fmt::Display for Halt {
 pub(crate) const SUCCESS: i32 = 0;
 
 /// The bytes `len` long at `ptr` of a memory of `size` bytes, or why they are not in it.
-fn range(size: usize, ptr: u64, len: u64) -> Result<Range<usize>, Fault> {
+pub(crate) fn range(size: usize, ptr: u64, len: u64) -> Result<Range<usize>, Fault> {
     match ptr.checked_add(len) {
         Some(end) if end <= size as u64 => Ok(ptr as usize..end as usize),
         _ => Err(Fault::OutsideMemory { ptr, len, size }),

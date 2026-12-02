@@ -24,9 +24,11 @@
 //! - **Two ABIs.** [`link`] defines [`FUNCTIONS`], the WASI p1 calls every guest may import:
 //!   the reads, stdio, clocks and exits a sandboxed macro or build script is served, nothing
 //!   that writes the file system. The seed's own calls ([`seed`], module `blaze_seed`: files
-//!   written, memory decommitted) are blaze's ABI, not WASI's, linked only by an embedder whose
-//!   store implements [`seed::EmbedSeed`]: the seed runner. The macro host does not, so it
-//!   cannot link them, and its import check refuses their module.
+//!   written, memory decommitted) are blaze's ABI, not WASI's, served only by an embedder whose
+//!   store implements [`seed::EmbedSeed`]: the seed runner.
+//! - **The whole surface.** [`surface`] writes down every call of both, with its type. A host
+//!   defines all of it, serving what it grants and refusing the rest at the call
+//!   ([`surface::define_errno`]), because a module whose import is not defined does not load.
 //! - **Descriptors.** Every embedder preopens one directory, `/` ([`ROOT`]), at [`ROOT_FD`];
 //!   0, 1 and 2 are stdio.
 //!
@@ -38,6 +40,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![feature(register_tool, custom_inner_attributes)]
+#![cfg_attr(test, feature(variant_count))]
 #![register_tool(blaze)]
 #![deny(blaze::sans_io_core)]
 
@@ -47,6 +50,7 @@ use alloc::{string::String, string::ToString, vec::Vec};
 mod calls;
 mod layout;
 pub mod seed;
+pub mod surface;
 
 use core::fmt;
 

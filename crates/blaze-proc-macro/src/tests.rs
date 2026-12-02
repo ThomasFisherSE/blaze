@@ -160,15 +160,17 @@ fn wasm_importing(body: &[u8], extra: &[&str]) -> blaze_own::AVec<'static, u8> {
 }
 
 /// [`wasm`] with arbitrary extra imports `(module, field, type_index)` (types: 0 `(i32, i32) -> ()`,
-/// 4 `(i32) -> i32`, 5 `(i32, i32, i32) -> i32`, 6 `(i32, i32) -> i32`, 7 `(i32) -> ()`).
+/// 4 `(i32) -> i32`, 5 `(i32, i32, i32) -> i32`, 6 `(i32, i32) -> i32`, 7 `(i32) -> ()`,
+/// 8 `(i64, i64) -> i32`, 9 `(i64, i64, i64) -> i64`, 10 `(i64, i64) -> ()`).
 fn wasm_importing_typed(body: &[u8], extra: &[(&str, &str, u8)]) -> blaze_own::AVec<'static, u8> {
     const I32: u8 = 0x7f;
     const I64: u8 = 0x7e;
     let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
     out.extend_from_slice(b"\0asm\x01\0\0\0");
     // Types: 0 output (i32 i32), 1 env_var and expand (i32 x4) -> i32, 2 path_open,
-    // 3 () -> (), 4 (i32) -> i32, 5 (i32 x3) -> i32, 6 (i32, i32) -> i32, 7 (i32) -> ().
-    let types: [(&[u8], &[u8]); 8] = [
+    // 3 () -> (), 4 (i32) -> i32, 5 (i32 x3) -> i32, 6 (i32, i32) -> i32, 7 (i32) -> (),
+    // 8 (i64, i64) -> i32, 9 (i64 x3) -> i64, 10 (i64, i64) -> ().
+    let types: [(&[u8], &[u8]); 11] = [
         (&[I32, I32], &[]),
         (&[I32, I32, I32, I32], &[I32]),
         (&[I32, I32, I32, I32, I32, I64, I64, I32, I32], &[I32]),
@@ -177,6 +179,9 @@ fn wasm_importing_typed(body: &[u8], extra: &[(&str, &str, u8)]) -> blaze_own::A
         (&[I32, I32, I32], &[I32]),
         (&[I32, I32], &[I32]),
         (&[I32], &[]),
+        (&[I64, I64], &[I32]),
+        (&[I64, I64, I64], &[I64]),
+        (&[I64, I64], &[]),
     ];
     let mut s = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
     s.push(types.len() as u8);
@@ -710,18 +715,6 @@ fn control_a_reused_instance_is_caught() {
     assert!(expand.call(&mut store, (0, 0, 0, 0)).is_err(), "a reused instance must trap, or the fresh-instance test proves nothing");
 }
 
-/// The whole of WASI preview 1 (`wasi_snapshot_preview1.witx`), by name.
-const PREVIEW1: [&str; 46] = [
-    "args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "clock_res_get", "clock_time_get",
-    "fd_advise", "fd_allocate", "fd_close", "fd_datasync", "fd_fdstat_get", "fd_fdstat_set_flags",
-    "fd_fdstat_set_rights", "fd_filestat_get", "fd_filestat_set_size", "fd_filestat_set_times", "fd_pread",
-    "fd_prestat_get", "fd_prestat_dir_name", "fd_pwrite", "fd_read", "fd_readdir", "fd_renumber", "fd_seek",
-    "fd_sync", "fd_tell", "fd_write", "path_create_directory", "path_filestat_get", "path_filestat_set_times",
-    "path_link", "path_open", "path_readlink", "path_remove_directory", "path_rename", "path_symlink",
-    "path_unlink_file", "poll_oneoff", "proc_exit", "proc_raise", "sched_yield", "random_get", "sock_accept",
-    "sock_recv", "sock_send", "sock_shutdown",
-];
-
 /// Every preview 1 call is defined for a proc macro once: served (blaze-wasi), refused or
 /// unserved (host.rs), so no import of preview 1 fails a module's load.
 #[test]
@@ -730,10 +723,13 @@ fn the_proc_macro_host_defines_all_of_wasi_preview1_once() {
     let (refused, unserved) = (crate::host::REFUSED_WASI, crate::host::UNSERVED_WASI);
     let mut defined: Vec<&str> = served.iter().chain(refused).chain(unserved).copied().collect();
     defined.sort_unstable();
-    let mut all = PREVIEW1.to_vec();
+    let mut all: Vec<&str> = blaze_wasi::surface::PREVIEW1.iter().map(|(name, _)| *name).collect();
     all.sort_unstable();
     assert_eq!(defined, all, "served {served:?}, refused {refused:?}, unserved {unserved:?}");
 }
+
+#[path = "seed_imports_tests.rs"]
+mod seed_imports;
 
 /// What a module of one macro gives, made of `body` with the extra WASI imports `extra`, its
 /// wasm in the folder `name`: its load's error, or its call's.
