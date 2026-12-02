@@ -47,9 +47,10 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// there, and what blaze does instead. The
 /// inputs ([`not_applied`]): the toolchain file ([`TOOLCHAIN_FILES`]: blaze builds with its own
 /// toolchain whatever a project pins, docs/toolchain.md), each cargo config key but `include`
-/// and the two `rustflags` (blaze-manifest rustflags.rs `RustflagsConfig::not_read`), and a
-/// `debug-assertions` blaze does not read (another profile's than `dev` and `release`, a
-/// `package.<spec>` override's, a `build-override`'s: [`told_profiles`]).
+/// and the two `rustflags` (blaze-manifest rustflags.rs `RustflagsConfig::not_read`), and each
+/// profile setting blaze does not read (a `dev` or `release` key but `debug-assertions`,
+/// `overflow-checks` and `panic`, any key of another profile, of a `package.<spec>` override
+/// or of a `build-override`: [`told_profiles`]).
 pub const INPUT_NOT_APPLIED: u16 = 50;
 /// The toolchain files rustup reads in a project's folder, in its order: `rust-toolchain` is
 /// taken over `rust-toolchain.toml` when both are there. Each is a read of the layout, so making,
@@ -352,37 +353,61 @@ fn told_config(config: &blaze_manifest::rustflags::RustflagsConfig<'_>, made: &m
     }
 }
 
-/// [`INPUT_NOT_APPLIED`] for each `debug-assertions` of the root's manifest `text` blaze does not
-/// apply, at its line. Applied, and so not said: `[profile.dev]`'s and `[profile.release]`'s
-/// (graph.rs `target_of`, for the target's units). Said: another profile's (`test`, `bench`, a
-/// custom one: blaze builds with `dev` and `release` alone), a `package.<spec>` override's and a
-/// `build-override`'s (blaze reads a profile's own table alone). A manifest that is no TOML says
-/// nothing here: the layout refuses it by name.
+/// The keys of `[profile.dev]` and `[profile.release]` blaze applies, and where: `panic` (each
+/// unit's `cfg(panic)` and the program's strategy, program.rs `profile_facts`),
+/// `debug-assertions` (`cfg(debug_assertions)`, graph.rs `target_of`) and `overflow-checks`
+/// (program.rs `dev_overflow`, `release_overflow`).
+const PROFILE_KEYS_APPLIED: [&str; 3] = ["debug-assertions", "overflow-checks", "panic"];
+
+/// [`INPUT_NOT_APPLIED`] for each profile setting of the root's manifest `text` blaze does not
+/// apply, at its line, uniformly: every key of `[profile.dev]` and `[profile.release]` but
+/// [`PROFILE_KEYS_APPLIED`] (`opt-level`, `lto`, `debug`, `codegen-units`, `incremental`,
+/// `strip`, ...: blaze's JIT and export choose their own code), every key of another profile
+/// (`test`, `bench`, a custom one: blaze builds with `dev` and `release` alone), and every key of
+/// a `package.<spec>` override or a `build-override` (blaze reads a profile's own table alone).
+/// A manifest that is no TOML says nothing here: the layout refuses it by name.
 fn told_profiles(text: &str, made: &mut Made<'_>, frame: &Frame) {
-    const OTHER: &str = "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone, each `cfg(debug_assertions)` as its own `[profile.<name>]` table sets it";
-    const OVERRIDE: &str = "blaze reads a profile's own `debug-assertions` alone: every unit takes the profile's";
+    const OWN: &str = "blaze applies a profile's `debug-assertions`, `overflow-checks` and `panic` alone; its JIT and `build --release` choose their own code";
+    const OTHER: &str = "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone";
+    const OVERRIDE: &str = "blaze reads a profile's own table alone: every unit takes the profile's settings";
     let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame) else { return };
     let Some(profiles) = doc.root().get("profile") else { return };
     let mut say = |setting: &blaze_toml::Item<'_, '_, &Frame>, written: &str, why: &str| {
         let span = setting.span();
         let at = (u32::try_from(span.start).unwrap_or(0), u32::try_from(span.end).unwrap_or(0));
-        let written = bstd::mem::format_in!(frame, "{written}.debug-assertions = {}", setting.as_bool().map_or("?", |on| if on { "true" } else { "false" }));
+        // As written: a bool, a number, a quoted string, else `?` (a table, an array).
+        let value = match (setting.as_bool(), setting.as_integer(), setting.as_str()) {
+            (Some(on), _, _) => bstd::mem::format_in!(frame, "{on}"),
+            (_, Some(number), _) => bstd::mem::format_in!(frame, "{number}"),
+            (_, _, Some(text)) => bstd::mem::format_in!(frame, "{text:?}"),
+            (None, None, None) => bstd::mem::format_in!(frame, "?"),
+        };
+        let written = bstd::mem::format_in!(frame, "{written}.{} = {}", setting.key(), value.as_str());
         made.find(INPUT_NOT_APPLIED, at, &[MANIFEST_NAME, "\x1f", written.as_str(), "\x1f", why]);
     };
     for profile in profiles.children() {
         let name = profile.key();
-        if let Some(setting) = profile.get("debug-assertions")
-            && !matches!(name, "dev" | "release")
-        {
-            say(&setting, bstd::mem::format_in!(frame, "profile.{name}").as_str(), OTHER);
-        }
-        if let Some(setting) = profile.get("build-override").and_then(|table| table.get("debug-assertions")) {
-            say(&setting, bstd::mem::format_in!(frame, "profile.{name}.build-override").as_str(), OVERRIDE);
-        }
-        let Some(packages) = profile.get("package") else { continue };
-        for package in packages.children() {
-            if let Some(setting) = package.get("debug-assertions") {
-                say(&setting, bstd::mem::format_in!(frame, "profile.{name}.package.{:?}", package.key()).as_str(), OVERRIDE);
+        let own = matches!(name, "dev" | "release");
+        let at = bstd::mem::format_in!(frame, "profile.{name}");
+        for setting in profile.children() {
+            match setting.key() {
+                "build-override" => {
+                    let at = bstd::mem::format_in!(frame, "profile.{name}.build-override");
+                    for one in setting.children() {
+                        say(&one, at.as_str(), OVERRIDE);
+                    }
+                }
+                "package" => {
+                    for package in setting.children() {
+                        let at = bstd::mem::format_in!(frame, "profile.{name}.package.{:?}", package.key());
+                        for one in package.children() {
+                            say(&one, at.as_str(), OVERRIDE);
+                        }
+                    }
+                }
+                key if own && PROFILE_KEYS_APPLIED.contains(&key) => {}
+                _ if own => say(&setting, at.as_str(), OWN),
+                _ => say(&setting, at.as_str(), OTHER),
             }
         }
     }
@@ -1006,6 +1031,52 @@ mod tests {
 
     use super::*;
     use crate::sweep::FromMeta;
+
+    /// EVERY PROFILE SETTING BLAZE DOES NOT APPLY IS SAID, at its line, uniformly: a `dev` or
+    /// `release` key but the three blaze reads (`opt-level`, `lto`, `debug`, `codegen-units`,
+    /// `incremental`, `strip`), every key of another profile, of a `package.<spec>` override
+    /// and of a `build-override`. The three applied are not said. CONTROL: before, only a
+    /// `debug-assertions` outside `dev` and `release`'s own tables was said, and `opt-level = 3`
+    /// was dropped quietly (rule 3).
+    #[test]
+    fn every_profile_key_blaze_does_not_apply_is_said() {
+        let text = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[profile.dev]\nopt-level = 1\ndebug-assertions = false\noverflow-checks = false\npanic = \"abort\"\nincremental = false\n\n[profile.release]\nopt-level = 3\nlto = \"fat\"\ndebug = true\ncodegen-units = 1\nstrip = true\n\n[profile.release.package.dep]\nopt-level = 2\n\n[profile.dev.build-override]\nopt-level = 3\ndebug-assertions = false\n\n[profile.bench]\ndebug-assertions = true\n";
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
+        let mut made = Made::new_in(Name::units(), &frame);
+        told_profiles(text, &mut made, &frame);
+        let mut said: std::vec::Vec<(std::string::String, bool)> = made
+            .findings
+            .iter()
+            .map(|&(rule, start, _, from, to)| {
+                assert_eq!(rule, INPUT_NOT_APPLIED);
+                let words = core::str::from_utf8(&made.messages[from..to]).expect("utf-8");
+                let setting = words.split('\x1f').nth(1).expect("the setting").to_owned();
+                // The line the finding is at holds the setting's own key.
+                let start = start as usize;
+                let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
+                let line_end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+                let key = setting.split(" = ").next().and_then(|dotted| dotted.rsplit('.').next()).expect("a key");
+                let at_line = text[line_start..line_end].starts_with(key);
+                (setting, at_line)
+            })
+            .collect();
+        said.sort();
+        let want = [
+            "profile.bench.debug-assertions = true",
+            "profile.dev.build-override.debug-assertions = false",
+            "profile.dev.build-override.opt-level = 3",
+            "profile.dev.incremental = false",
+            "profile.dev.opt-level = 1",
+            "profile.release.codegen-units = 1",
+            "profile.release.debug = true",
+            "profile.release.lto = \"fat\"",
+            "profile.release.opt-level = 3",
+            "profile.release.package.\"dep\".opt-level = 2",
+            "profile.release.strip = true",
+        ];
+        assert_eq!(said.iter().map(|(setting, _)| setting.as_str()).collect::<std::vec::Vec<_>>(), want, "each setting not applied, said once");
+        assert!(said.iter().all(|&(_, at_line)| at_line), "each said at its own line: {said:?}");
+    }
 
     /// The owner's /Volumes/Projects/tmp/hello-world/Cargo.toml, as written.
     const HELLO: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/crates/blaze-std\" }\n";
