@@ -395,11 +395,13 @@ impl<'r> ProcMacros<'r> {
         }
     }
 
-    /// The macros `key`'s module exports; none when it has no module.
-    pub fn exports(&self, key: CrateItemKey) -> &[Exported] {
+    /// The macros `key`'s module exports (its `macros` list, in the module's order); `None`
+    /// when `key` is no registered crate or its module is not in the store, which is not a
+    /// module that exports nothing.
+    pub fn exports(&self, key: CrateItemKey) -> Option<&[Exported]> {
         match self.crates.iter().find(|it| it.key == key).map(MacroCrate::resolve_module) {
-            Some(Ok(module)) => &module.macros,
-            _ => &[],
+            Some(Ok(module)) => Some(&module.macros),
+            _ => None,
         }
     }
 

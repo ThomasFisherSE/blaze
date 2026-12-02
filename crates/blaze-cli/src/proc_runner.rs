@@ -260,6 +260,14 @@ mod with_sandbox {
             Some(self.keys[at].1)
         }
 
+        /// The macros the module of the proc-macro crate at world index `krate` declares to the
+        /// host (the module record's `macros` list: what the harness listed once its crate's
+        /// macro calls were expanded with its dependencies, wasm64_compile.rs). `None`: no macro
+        /// crate at that index, or its module is not in the store.
+        pub(crate) fn exports(&self, krate: usize) -> Option<&[blaze_proc_macro::module::Exported]> {
+            self.procs.exports(self.key_of(krate)?)
+        }
+
         /// Package name of the proc-macro crate that defines `def` (for live status attribution).
         pub(crate) fn crate_name(&self, def: &MacroDefinition<'_>) -> Option<&str> {
             let blaze_expand::MacroKind::ProcMacro { krate, .. } = def.kind() else {
@@ -381,6 +389,12 @@ mod without_sandbox {
 
     impl ProcRunner<'_> {
         pub(crate) fn key_of(&self, _krate: usize) -> Option<CrateItemKey> {
+            match self {
+                ProcRunner::Never(never, _) => match *never {},
+            }
+        }
+
+        pub(crate) fn exports(&self, _krate: usize) -> Option<&[blaze_proc_macro::module::Exported]> {
             match self {
                 ProcRunner::Never(never, _) => match *never {},
             }
