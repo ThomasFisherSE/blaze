@@ -490,11 +490,23 @@ fn serve(
     heap: &'static blaze_own::Heap,
     why: Option<&str>,
 ) -> Result<Status, CliError> {
-    let flags = crate::flags(args)?;
+    // Every `-p`, in order (`check`'s; `why` takes none).
+    let mut packages: std::vec::Vec<&str> = std::vec::Vec::new();
+    let flags = crate::parse_flags(args, |name| packages.push(name))?;
     let request = request_frame()?;
     let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
-        let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, .. } = edge;
+        let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, .. } = edge;
         let Some(target) = why else {
+            let select = crate::run_package::Select {
+                test_packages: packages.as_slice(),
+                member,
+                workspace: flags.select.workspace,
+                exclude: flags.exclude.as_slice(),
+                ..crate::run_package::Select::NONE
+            };
+            let scope = check_scope(cx, root, select, frame)?;
+            phases.mark_cx(cx, "check selection", frame);
+            let opts = || Opts { scope, ..opts() };
             let checked = match flags.fix {
                 None => {
                     let line = crate::run_line::LineOpts::from_env(
@@ -2461,6 +2473,24 @@ fn all_member_packages_from_graph<'f, D: blaze_core::Driver, S: crate::store::Sh
     Ok(Some(packages.into_bump_slice()))
 }
 
+/// Which units `blaze check` checks and reports, by cargo's words: given no `-p`, no member's
+/// folder and no `--exclude`, the whole workspace (as before: `check` is
+/// `cargo check --workspace` over every target, `default-members` not read). Else the members
+/// `test` would select for the same words (run_package.rs `test_selection`: every `-p`, else the
+/// member's folder; `--workspace` less each `--exclude`), each with what it depends on, the same
+/// scope `blaze test -p` checks ([`CheckScope::Test`], its own stored answer). A selection of
+/// every member is the whole workspace. A name that is no member is refused naming the members.
+pub(crate) fn check_scope<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: crate::run_package::Select<'_>, frame: &'f Frame) -> Result<CheckScope<'f>, CliError> {
+    if select.test_packages.is_empty() && select.member.is_empty() && select.exclude.is_empty() {
+        return Ok(CheckScope::Whole);
+    }
+    let selection = crate::run_package::test_selection(cx, root, select, frame)?;
+    if selection.packages.len() == selection.total_members {
+        return Ok(CheckScope::Whole);
+    }
+    Ok(CheckScope::Test { packages: selection.packages.into_bump_slice(), bin: None, bin_roots: &[] })
+}
+
 /// Warm-store fast path for `blaze test` selection (`RootPackage` workspaces like ripgrep,
 /// explicit `-p <pkg>`, and subdir `blaze test <member>`): resolves `(CheckScope, packages)`
 /// directly from a standing stored answer's `CrateList` after checking manifest stamps, skipping
@@ -2482,7 +2512,8 @@ fn try_test_selection_from_stored<'f>(
 ) -> Result<Option<(CheckScope<'f>, &'f [&'f str])>, CliError> {
     use blaze_world::crate_list::CrateGraph as _;
     use crate::run_package::FastTestSelection;
-    if select.bin.is_some() {
+    // `--workspace` (with `--exclude`) is `test_selection`'s alone: never read as the member's.
+    if select.bin.is_some() || select.workspace || !select.exclude.is_empty() {
         return Ok(None);
     }
     let has_root_pkg = matches!(fast, FastTestSelection::RootPackage(_));
