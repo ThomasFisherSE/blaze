@@ -46,7 +46,7 @@ use super::{
     promises,
 };
 use crate::{
-    IntCond, Op, Ty, Value, View,
+    AtomicRmw, IntCond, Op, Ty, Value, View,
     arith::{compare, mask, sext},
     func::{MemAttrsRec, SlotId},
 };
@@ -264,30 +264,14 @@ impl<A: Allocator + Clone> Run<'_, A> {
         if bits & MemAttrsRec::INVARIANT != 0 && !self.read_only(ptr) {
             return Err(self.refuse(inst, "an `invariant` load of other than read-only data: that memory never changes is not checked"));
         }
-        let span = match self.access(inst, ptr, at, size, align)? {
+        let loaded = match self.read(inst, ptr, at, ty, size, align)? {
             Ok(it) => it,
             Err(why) => return Ok(Err(why)),
         };
-        let bytes = &self.memory.bytes[span];
-        if !bytes.iter().all(|it| it.init) {
-            return Ok(Err("a load of uninitialized bytes"));
-        }
-        let value = bytes.iter().rev().fold(0u128, |it, byte| (it << 8) | u128::from(byte.value));
-        let none = bytes.iter().all(|it| it.prov == Val::NO_SLOT);
-        let loaded = match ty.is_ptr() {
-            true if none => Val::Ptr { slot: Val::NO_SLOT, offset: value as i128 },
-            true => {
-                let prov = bytes[0].prov;
-                let whole = bytes.iter().enumerate().all(|(i, it)| it.prov == prov && usize::from(it.index) == i);
-                if !whole {
-                    return Err(self.refuse(inst, "a pointer loaded from parts of pointers"));
-                }
-                Val::Ptr { slot: prov, offset: sext(value, width) }
-            }
-            false if none => Val::Int(value),
-            false => {
-                return Err(self.refuse(inst, "an integer or float load of a pointer's bytes: a slot has no address"));
-            }
+        let value = match loaded {
+            Val::Int(it) => it,
+            Val::Ptr { offset, .. } => offset as u128 & mask(width),
+            _ => 0,
         };
         if range != 0 {
             let Some(rec) = self.view.range(range) else {
@@ -336,6 +320,43 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let size = self.scalar_bytes(inst, self.view.ty(stored))?;
         let (align, _) = self.plain_attrs(inst)?;
         let value = self.get(inst, stored)?;
+        self.write(inst, ptr, at, value, size, align)
+    }
+
+    /// The scalar of `ty` (`size` bytes) at `ptr` plus `at`, which says it is aligned to
+    /// `1 << align`: `load`'s reading, before its promises.
+    fn read(&self, inst: usize, ptr: Val, at: i128, ty: Ty, size: u64, align: u8) -> Result<Result<Val, &'static str>, EvalError> {
+        let width = ty.bits(self.view.head.ptr_bits);
+        let span = match self.access(inst, ptr, at, size, align)? {
+            Ok(it) => it,
+            Err(why) => return Ok(Err(why)),
+        };
+        let bytes = &self.memory.bytes[span];
+        if !bytes.iter().all(|it| it.init) {
+            return Ok(Err("a load of uninitialized bytes"));
+        }
+        let value = bytes.iter().rev().fold(0u128, |it, byte| (it << 8) | u128::from(byte.value));
+        let none = bytes.iter().all(|it| it.prov == Val::NO_SLOT);
+        Ok(Ok(match ty.is_ptr() {
+            true if none => Val::Ptr { slot: Val::NO_SLOT, offset: value as i128 },
+            true => {
+                let prov = bytes[0].prov;
+                let whole = bytes.iter().enumerate().all(|(i, it)| it.prov == prov && usize::from(it.index) == i);
+                if !whole {
+                    return Err(self.refuse(inst, "a pointer loaded from parts of pointers"));
+                }
+                Val::Ptr { slot: prov, offset: sext(value, width) }
+            }
+            false if none => Val::Int(value),
+            false => {
+                return Err(self.refuse(inst, "an integer or float load of a pointer's bytes: a slot has no address"));
+            }
+        }))
+    }
+
+    /// `value`'s `size` bytes at `ptr` plus `at`, which says it is aligned to `1 << align`: a
+    /// pointer's with its provenance, `uninit`'s uninitialized (`store`'s writing).
+    fn write(&mut self, inst: usize, ptr: Val, at: i128, value: Val, size: u64, align: u8) -> Result<Result<(), &'static str>, EvalError> {
         let span = match self.access(inst, ptr, at, size, align)? {
             Ok(it) => it,
             Err(why) => return Ok(Err(why)),
@@ -357,6 +378,91 @@ impl<A: Allocator + Clone> Run<'_, A> {
             self.memory.bytes[at] = Byte { value: (bits >> (8 * i)) as u8, init: true, index, prov };
         }
         Ok(Ok(()))
+    }
+
+    /// The atomics, on the evaluator's one thread: each is its access done at once, and its
+    /// ordering orders nothing another thread could see, as no other thread runs. `atomic_load`
+    /// and `atomic_store` read and write as `load` and `store` do; `atomic_rmw` writes its
+    /// operation of the integer there and its operand, giving the integer it read; `cmpxchg`
+    /// writes the new value where the one there equals the expected one, giving `{there,
+    /// equal}`; `fence` does nothing. A read-modify-write or exchange of a pointer is refused.
+    fn atomic(&mut self, inst: usize, op: Op) -> Result<Result<Option<Val>, &'static str>, EvalError> {
+        let mut o = self.view.operands(inst);
+        let (align, _) = self.plain_attrs(inst)?;
+        let ptr_bits = self.view.head.ptr_bits;
+        match op {
+            Op::Fence => Ok(Ok(None)),
+            Op::AtomicLoad => {
+                let ptr = self.get(inst, o.value())?;
+                let ty = self.view.ty(Value(inst as u32));
+                let size = self.scalar_bytes(inst, ty)?;
+                Ok(self.read(inst, ptr, 0, ty, size, align)?.map(Some))
+            }
+            Op::AtomicStore => {
+                let stored = o.value();
+                let ptr = self.get(inst, o.value())?;
+                let size = self.scalar_bytes(inst, self.view.ty(stored))?;
+                let value = self.get(inst, stored)?;
+                Ok(self.write(inst, ptr, 0, value, size, align)?.map(|()| None))
+            }
+            Op::AtomicRmw | Op::Cmpxchg => {
+                let kind = match op {
+                    Op::AtomicRmw => match AtomicRmw::from_word(o.word()) {
+                        Some(it) => Some(it),
+                        None => return Err(self.refuse(inst, "an `atomic_rmw` of no kind")),
+                    },
+                    _ => None,
+                };
+                let ptr = self.get(inst, o.value())?;
+                let operand = o.value();
+                let ty = self.view.ty(operand);
+                if !ty.is_int() {
+                    return Err(self.refuse(inst, "an atomic read-modify-write or exchange of a pointer"));
+                }
+                let width = ty.bits(ptr_bits);
+                let size = self.scalar_bytes(inst, ty)?;
+                let there = match self.read(inst, ptr, 0, ty, size, align)? {
+                    Ok(Val::Int(it)) => it,
+                    Ok(_) => return Err(self.refuse(inst, "an atomic of an integer reading no integer")),
+                    Err(why) => return Ok(Err(why)),
+                };
+                let Val::Int(b) = self.get(inst, operand)? else {
+                    return Err(self.refuse(inst, "an atomic's integer operand that holds no integer"));
+                };
+                let (new, result) = match kind {
+                    Some(kind) => {
+                        let new = match kind {
+                            AtomicRmw::Xchg => b,
+                            AtomicRmw::Add => there.wrapping_add(b),
+                            AtomicRmw::Sub => there.wrapping_sub(b),
+                            AtomicRmw::And => there & b,
+                            AtomicRmw::Nand => !(there & b),
+                            AtomicRmw::Or => there | b,
+                            AtomicRmw::Xor => there ^ b,
+                            AtomicRmw::Max => if compare(IntCond::Sgt, there, b, width) { there } else { b },
+                            AtomicRmw::Min => if compare(IntCond::Slt, there, b, width) { there } else { b },
+                            AtomicRmw::Umax => if compare(IntCond::Ugt, there, b, width) { there } else { b },
+                            AtomicRmw::Umin => if compare(IntCond::Ult, there, b, width) { there } else { b },
+                        };
+                        (Some(new & mask(width)), Val::Int(there))
+                    }
+                    None => {
+                        let Val::Int(new) = self.get(inst, o.value())? else {
+                            return Err(self.refuse(inst, "a `cmpxchg`'s new value that holds no integer"));
+                        };
+                        let equal = there == b & mask(width);
+                        (equal.then_some(new & mask(width)), Val::Pair(there, equal))
+                    }
+                };
+                if let Some(new) = new
+                    && let Err(why) = self.write(inst, ptr, 0, Val::Int(new), size, align)?
+                {
+                    return Ok(Err(why));
+                }
+                Ok(Ok(Some(result)))
+            }
+            _ => Err(self.refuse(inst, "this operation")),
+        }
     }
 
     /// `memcpy`, `memmove` or `memset` (lir.md's operations: "The destination, the source and the
@@ -498,6 +604,11 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     Err(why) => undefined(why),
                 };
             }
+            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => match self.atomic(inst, op)? {
+                Ok(Some(it)) => it,
+                Ok(None) => return Ok(Ok(None)),
+                Err(why) => return undefined(why),
+            },
             Op::Memcmp => match self.memcmp(inst)? {
                 Ok(it) => it,
                 Err(why) => return undefined(why),
