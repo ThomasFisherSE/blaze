@@ -1019,6 +1019,9 @@ impl core::error::Error for Stopped {}
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
 pub(crate) enum Plant {
     None,
+    /// `Fs::home` takes a second tree the simulation refused, as if its driver had been made:
+    /// a quiet way past a refused driver (rule no-fallback).
+    TreeRefusalIgnored,
     /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
     SubdirKeepsParent,
     /// `Dir::open` of a missing file makes it, through a read-only directory too.

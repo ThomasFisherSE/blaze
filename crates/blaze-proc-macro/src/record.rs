@@ -400,15 +400,16 @@ impl DirStore {
         DirStore::on(OnDir { cx, boot, dir: store.subdir(&at) }, RecordPlant::None)
     }
 
-    /// The expansion records under `<store>/proc-macro/records`, over a world opened here.
-    /// DEBT, for removal: kept only for the names lane's examples (blaze-real
-    /// examples/names_load, blaze-world examples/names.rs), which hand no world; every other
-    /// caller makes [`DirStore::expansions`] from its own.
-    pub fn new(store: &Path) -> DirStore {
-        match native_world(store) {
-            Ok((io, root)) => DirStore::expansions(io.spawner(), io.boot().ok(), &root),
-            Err(error) => panic!("the expansion records at {}: {error}", store.display()),
-        }
+    /// The expansion records under `<store>/proc-macro/records`, over a world opened here, or
+    /// why that world could not be made (its driver: on Linux an io_uring ring the kernel may
+    /// refuse), named by the folder. DEBT, for removal: each call is a driver of its own; kept
+    /// for the names lane's examples (blaze-real examples/names_load, blaze-world
+    /// examples/names.rs) and the wasm64 self-compile of a crate with dependency proc macros
+    /// (blaze-cli wasm64_compile.rs), which hand no world; every other caller makes
+    /// [`DirStore::expansions`] from its own.
+    pub fn try_new(store: &Path) -> Result<DirStore, FilesError> {
+        let (io, root) = native_world(store)?;
+        Ok(DirStore::expansions(io.spawner(), io.boot().ok(), &root))
     }
 
     /// The store over `files`; `plant` is [`RecordPlant::None`] but in the simulation.

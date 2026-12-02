@@ -398,3 +398,23 @@ fn a_lent_append_is_torn_by_a_crash_as_the_model_says() {
     }
     println!("lent append through 64 crashes: each the durable bytes then a torn prefix");
 }
+
+/// A root opened beside a native world twice is one world, one driver: each driver is an
+/// io_uring ring of kernel memory, and a command opens its home at many steps. Another root
+/// is another world.
+#[test]
+fn a_root_opened_beside_twice_is_one_world() {
+    let dir = blaze_core::temp::TempDir::for_test("bstd-beside-");
+    let home = blaze_core::temp::TempDir::for_test("bstd-beside-home-");
+    let other = blaze_core::temp::TempDir::for_test("bstd-beside-other-");
+    let io = native(&dir);
+    let world_of = |io: &Io| match &io.reach {
+        Reach::Shared { world, .. } => alloc::sync::Arc::as_ptr(world),
+        Reach::Hosted => panic!("a native world is shared"),
+    };
+    let first = io.beside(home.path()).expect("a native world has a second tree").expect("the home's world");
+    let again = io.beside(home.path()).expect("a native world has a second tree").expect("the home's world");
+    let elsewhere = io.beside(other.path()).expect("a native world has a second tree").expect("the other world");
+    assert_eq!(world_of(&first), world_of(&again), "the home opened twice is two worlds");
+    assert_ne!(world_of(&first), world_of(&elsewhere), "two roots share a world");
+}

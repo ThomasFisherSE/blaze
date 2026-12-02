@@ -1767,9 +1767,15 @@ fn compile_unit_to_wasm64(
                 .map_err(|e| std::format!("creating wasm64 dep proc-macro runtime: {e}"))?,
         )
     };
-    let pm_dir_store = pm_rt.as_ref().map(|_| {
-        blaze_proc_macro::record::DirStore::new(&store.join(crate::proc_runner::EXPANSIONS))
-    });
+    let pm_dir_store = match pm_rt.as_ref() {
+        Some(_) => {
+            let records = store.join(crate::proc_runner::EXPANSIONS);
+            Some(blaze_proc_macro::record::DirStore::try_new(&records).map_err(|error| {
+                SelfCompileError::Failed(std::format!("the dependency proc macros' expansion records at {}: {error}", records.display()))
+            })?)
+        }
+        None => None,
+    };
     let mut pm_hook = match (pm_rt.as_ref(), pm_dir_store.as_ref()) {
         (Some(rt), Some(ds)) => Some(blaze_proc_macro::hook::ProcMacros::new(
             rt,

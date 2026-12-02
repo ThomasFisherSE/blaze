@@ -380,7 +380,8 @@ fn procs_of(
     use blaze_world::procs::files::{PackageAt, sandbox_files};
     let runtime: &'static blaze_proc_macro::host::Runtime =
         leak(blaze_proc_macro::host::Runtime::new(heap).map_err(|e| LoadError::Procs(format!("the proc-macro runtime: {e}")))?);
-    let records: &'static blaze_proc_macro::record::DirStore = leak(blaze_proc_macro::record::DirStore::new(out));
+    let records = blaze_proc_macro::record::DirStore::try_new(out).map_err(|e| LoadError::Procs(format!("the expansion records at {}: {e}", out.display())))?;
+    let records: &'static blaze_proc_macro::record::DirStore = leak(records);
     let mut procs = ProcMacros::new(runtime, records, blaze_proc_macro::host::Limits::STANDARD);
     let mut macro_units = Vec::new();
     let mut keys = vec![None; crates.crates.len()];
