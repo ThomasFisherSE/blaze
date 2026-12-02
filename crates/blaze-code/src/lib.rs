@@ -48,4 +48,6 @@ mod record_trap_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tls_tests;
+#[cfg(test)]
 mod x64_tests;
