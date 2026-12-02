@@ -84,6 +84,9 @@ pub enum Refusal<'a> {
     InvalidBool { value: u128 },
     InvalidChar { value: u128 },
     InvalidTag { bits: u128 },
+    /// A SIMD mask's lane `lane` neither all zeroes nor all ones (the pinned core,
+    /// intrinsics/simd/mod.rs `simd_bitmask`: "each element must be all-zeroes or all-ones").
+    InvalidMask { lane: u64 },
     /// `transmute` between types of different sizes.
     TransmuteSize { from: u64, to: u64 },
     /// `unreachable_unchecked` or an uninhabited value reached.
@@ -171,6 +174,7 @@ impl fmt::Display for ConstError<'_> {
             Refusal::InvalidBool { value } => write!(f, "{value} is not a valid `bool`"),
             Refusal::InvalidChar { value } => write!(f, "{value:#x} is not a valid `char`"),
             Refusal::InvalidTag { bits } => write!(f, "{bits:#x} is the tag of no variant"),
+            Refusal::InvalidMask { lane } => write!(f, "lane {lane} of a SIMD mask is neither all zeroes nor all ones"),
             Refusal::TransmuteSize { from, to } => write!(f, "`transmute` from {from} bytes to {to} bytes"),
             Refusal::Unreachable => write!(f, "entered unreachable code"),
             Refusal::NonzeroOnZero { name } => write!(f, "`{name}` called on 0"),

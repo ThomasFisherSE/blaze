@@ -667,6 +667,7 @@ impl Refusal<'_> {
             Refusal::InvalidBool { value } => Refusal::InvalidBool { value },
             Refusal::InvalidChar { value } => Refusal::InvalidChar { value },
             Refusal::InvalidTag { bits } => Refusal::InvalidTag { bits },
+            Refusal::InvalidMask { lane } => Refusal::InvalidMask { lane },
             Refusal::TransmuteSize { from, to } => Refusal::TransmuteSize { from, to },
             Refusal::Unreachable => Refusal::Unreachable,
             Refusal::NonzeroOnZero { name } => Refusal::NonzeroOnZero { name },

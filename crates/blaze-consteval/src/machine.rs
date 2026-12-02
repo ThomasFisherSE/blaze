@@ -10,6 +10,7 @@ mod late_tests;
 
 use core::alloc::Allocator;
 
+use blaze_build::intrinsics::simd::SimdOp;
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{InstanceKey, instance_key};
 use blaze_ids::ContentId;
@@ -1453,6 +1454,38 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(TyInfo { repr, size, align, valid })
     }
 
+    /// Vector type `t`'s lanes, as the `simd_*` intrinsics read them: the lane type, its facts
+    /// and how many. A `repr(simd)` vector is a one-field struct over `[T; N]` (blaze-build
+    /// layout/simd.rs), lane `k` at byte `k * size_of::<T>()`; an array `[T; N]` is read the
+    /// same way.
+    fn simd_lanes(&mut self, t: PTy) -> R<'a, (PTy, TyInfo, u64)> {
+        let array = match self.node(t)? {
+            PNode::Array(..) => t,
+            PNode::Adt(..) => self.field_ty(t, 0, 0)?,
+            _ => return Err(malformed("a SIMD intrinsic's vector that is neither a `repr(simd)` struct nor an array")),
+        };
+        let PNode::Array(elem, _) = self.node(array)? else { return Err(malformed("a `repr(simd)` vector whose field is not an array")) };
+        let lane = self.tyinfo(elem)?;
+        let whole = self.tyinfo(array)?;
+        if lane.size == 0 || !whole.size.is_multiple_of(lane.size) {
+            return Err(malformed("a vector that is not a whole number of its lanes"));
+        }
+        Ok((elem, lane, whole.size / lane.size))
+    }
+
+    /// Vector `v` of type `t` in a temporary of its own, its lanes read and written in place.
+    fn simd_in_memory(&mut self, v: Val, t: PTy) -> R<'a, Pointer> {
+        let info = self.tyinfo(t)?;
+        let p = self.temp_i(info)?;
+        self.store_i(Place::of(p), info, v)?;
+        Ok(p)
+    }
+
+    /// The bits of the lane at `p`: a pointer lane, as an integer, is refused.
+    fn simd_lane_bits(&mut self, p: Pointer, lane: TyInfo) -> R<'a, u128> {
+        self.load_i(Place::of(p), lane)?.as_int().ok_or(Stop::Refused(Refusal::PointerAsInt))
+    }
+
     /// The ground type of field `field` (of the variant's own numbering) of ADT, tuple, record or
     /// structural union `t`.
     fn field_ty(&mut self, t: PTy, variant: u32, field: u32) -> R<'a, PTy> {
@@ -2696,6 +2729,139 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     self.store_i(Place::of(p.at(k * lane.size)), lane, x)?;
                 }
                 self.load_i(Place::of(p), vector)
+            }
+            // `simd_extract::<V, T>(x, i)` ("Extracts an element from a vector") and
+            // `simd_insert::<V, T>(x, i, val)` ("Inserts an element into a vector, returning the
+            // updated vector"): lane `i` read, or `x` with lane `i` written. An index past the
+            // lanes is undefined ("`idx` must be in-bounds of the vector"), refused.
+            Intrinsic::Simd(op @ (SimdOp::Extract | SimdOp::Insert)) => {
+                let (x, vt) = *vals.first().ok_or(malformed("a lane intrinsic with no vector"))?;
+                let (_, lane, count) = self.simd_lanes(vt)?;
+                let idx = int(1)?;
+                if idx >= u128::from(count) {
+                    return Err(Stop::Refused(Refusal::IndexOutOfBounds { index: u64::try_from(idx).unwrap_or(u64::MAX), len: count }));
+                }
+                let p = self.simd_in_memory(x, vt)?;
+                let at = Place::of(p.at(idx as u64 * lane.size));
+                if op == SimdOp::Extract {
+                    return self.load_i(at, lane);
+                }
+                let (v, _) = *vals.get(2).ok_or(malformed("`simd_insert` with no lane value"))?;
+                self.store_i(at, lane, v)?;
+                let vector = self.tyinfo(vt)?;
+                self.load_i(Place::of(p), vector)
+            }
+            // The lane-wise arithmetic and bit operations (`simd_add`, `simd_sub`, `simd_mul`,
+            // `simd_and`, `simd_or`, `simd_xor`): lane `k` of the result is the operation on lane
+            // `k` of each operand; an integer lane wraps ("Adds two simd vectors elementwise",
+            // integer overflow wrapping as `wrapping_add`), a float lane is IEEE arithmetic.
+            Intrinsic::Simd(op @ (SimdOp::Add | SimdOp::Sub | SimdOp::Mul | SimdOp::And | SimdOp::Or | SimdOp::Xor)) => {
+                let ((x, vt), (y, _)) = (*vals.first().ok_or(malformed("a lane-wise operation's operands"))?, *vals.get(1).ok_or(malformed("a lane-wise operation's operands"))?);
+                let (lt, lane, count) = self.simd_lanes(vt)?;
+                let num = code::num(self.node(lt)?);
+                let (px, py) = (self.simd_in_memory(x, vt)?, self.simd_in_memory(y, vt)?);
+                let vector = self.tyinfo(vt)?;
+                let out = self.temp_i(vector)?;
+                for k in 0..count {
+                    let at = k * lane.size;
+                    let a = self.simd_lane_bits(px.at(at), lane)?;
+                    let b = self.simd_lane_bits(py.at(at), lane)?;
+                    let r = match (num.float(), num.int()) {
+                        (Some(f), _) => match op {
+                            SimdOp::Add => crate::arith::float_binop(BinOp::Add, f, a, b)?,
+                            SimdOp::Sub => crate::arith::float_binop(BinOp::Sub, f, a, b)?,
+                            SimdOp::Mul => crate::arith::float_binop(BinOp::Mul, f, a, b)?,
+                            _ => return Err(malformed("a bit operation on a float vector")),
+                        },
+                        (None, Some((bits, _))) => mask(
+                            match op {
+                                SimdOp::Add => a.wrapping_add(b),
+                                SimdOp::Sub => a.wrapping_sub(b),
+                                SimdOp::Mul => a.wrapping_mul(b),
+                                SimdOp::And => a & b,
+                                SimdOp::Or => a | b,
+                                _ => a ^ b,
+                            },
+                            bits,
+                        ),
+                        _ => return Err(unsupported("a lane-wise operation on lanes that are not numbers")),
+                    };
+                    self.store_i(Place::of(out.at(at)), lane, Val::int(r))?;
+                }
+                self.load_i(Place::of(out), vector)
+            }
+            // The lane-wise comparisons (`simd_eq` .. `simd_ge`, "Tests elementwise .. of two
+            // vectors"): the result `U` is a mask vector of as many integer lanes, each all ones
+            // where the comparison holds and 0 where it does not; a float lane compares as IEEE
+            // (a NaN equals nothing), an integer lane by its type's sign.
+            Intrinsic::Simd(op @ (SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge)) => {
+                let ((x, vt), (y, _)) = (*vals.first().ok_or(malformed("a lane-wise comparison's operands"))?, *vals.get(1).ok_or(malformed("a lane-wise comparison's operands"))?);
+                let (lt, lane, count) = self.simd_lanes(vt)?;
+                let (mt, mlane, mcount) = self.simd_lanes(rt)?;
+                let (mbits, _) = int_info(self.node(mt)?).ok_or(malformed("a comparison's mask vector whose lanes are not integers"))?;
+                if mcount != count {
+                    return Err(malformed("a comparison's mask vector of another lane count"));
+                }
+                let bin = match op {
+                    SimdOp::Eq => BinOp::Eq,
+                    SimdOp::Ne => BinOp::Ne,
+                    SimdOp::Lt => BinOp::Lt,
+                    SimdOp::Le => BinOp::Le,
+                    SimdOp::Gt => BinOp::Gt,
+                    _ => BinOp::Ge,
+                };
+                let num = code::num(self.node(lt)?);
+                let (px, py) = (self.simd_in_memory(x, vt)?, self.simd_in_memory(y, vt)?);
+                let masks = self.tyinfo(rt)?;
+                let out = self.temp_i(masks)?;
+                for k in 0..count {
+                    let a = self.simd_lane_bits(px.at(k * lane.size), lane)?;
+                    let b = self.simd_lane_bits(py.at(k * lane.size), lane)?;
+                    let holds = match (num.float(), num.int()) {
+                        (Some(f), _) => crate::arith::float_binop(bin, f, a, b)? != 0,
+                        (None, Some((bits, signed))) => {
+                            let order = if signed { sext(a, bits).cmp(&sext(b, bits)) } else { a.cmp(&b) };
+                            match bin {
+                                BinOp::Eq => order.is_eq(),
+                                BinOp::Ne => order.is_ne(),
+                                BinOp::Lt => order.is_lt(),
+                                BinOp::Le => order.is_le(),
+                                BinOp::Gt => order.is_gt(),
+                                _ => order.is_ge(),
+                            }
+                        }
+                        _ => return Err(unsupported("a lane-wise comparison of lanes that are not numbers")),
+                    };
+                    self.store_i(Place::of(out.at(k * mlane.size)), mlane, Val::int(if holds { mask(u128::MAX, mbits) } else { 0 }))?;
+                }
+                self.load_i(Place::of(out), masks)
+            }
+            // `simd_bitmask::<V, U>(x)` ("Truncates an integer vector to a bitmask"): bit `k` of
+            // the result is lane `k` (on a little-endian target, lane 0 the lowest bit), `U` an
+            // unsigned integer or an array of bytes holding at least one bit a lane. "Each
+            // element must be all-zeroes or all-ones": any other lane is undefined, refused.
+            Intrinsic::Simd(SimdOp::Bitmask) => {
+                let (x, vt) = *vals.first().ok_or(malformed("`simd_bitmask` with no vector"))?;
+                let (lt, lane, count) = self.simd_lanes(vt)?;
+                let (bits, _) = int_info(self.node(lt)?).ok_or(malformed("`simd_bitmask` of lanes that are not integers"))?;
+                let p = self.simd_in_memory(x, vt)?;
+                let mut set: u128 = 0;
+                for k in 0..count {
+                    match self.simd_lane_bits(p.at(k * lane.size), lane)? {
+                        0 => {}
+                        a if a == mask(u128::MAX, bits) => set |= 1 << k,
+                        _ => return Err(Stop::Refused(Refusal::InvalidMask { lane: k })),
+                    }
+                }
+                let out = self.tyinfo(rt)?;
+                if out.size.saturating_mul(8) < count || out.size > 16 {
+                    return Err(malformed("a `simd_bitmask` result of too few bits"));
+                }
+                let q = self.temp_i(out)?;
+                for byte in 0..out.size {
+                    self.work.mem.write(q.at(byte), 1, Scalar::Int(set >> (8 * byte) & 0xff))?;
+                }
+                self.load_i(Place::of(q), out)
             }
             // A row of the table the evaluator does not compute: refused by its name.
             other => Err(unsupported(other.entry().name)),

@@ -22,6 +22,7 @@ mod needs_drop;
 mod pointer_values;
 mod read_via_copy;
 mod records_unions;
+mod simd_lanes;
 mod simd_splat;
 mod transmute_unchecked;
 mod type_id;
