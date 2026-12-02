@@ -776,7 +776,25 @@ fn resolve_metered(
         Some(blaze_scope::waits_on::FailedDep { called: Some(*called), name, key })
     }));
     let has_surface = !texts.read.borrow().is_empty() || !texts.unread.borrow().is_empty();
+    // A dependency with a refused macro call is refused whole (names/failed_call.rs
+    // `dependency_refusal`): its dependents wait on it, each named, rather than being checked
+    // against names that silently lack what the call writes. A member's refused call is its
+    // own error finding at the call (`failed_calls`), and its names still go on.
+    let refused_call = match (job.member, &done) {
+        (false, Ok(done)) => crate::names::failed_call::dependency_refusal(done.names, bump),
+        _ => None,
+    };
     let (out, payload, findings, failed, ok, unresolved, test_marks, expansions) = match done {
+        Ok(_) if let Some(words) = refused_call.as_deref() => (
+            None,
+            sections::write(0, [&[][..]; sections::SECTIONS]),
+            blaze_own::Vec::new_in(job.kept),
+            Some(std::format!("crate `{crate_name}`: {words}")),
+            false,
+            0,
+            blaze_own::Vec::new_in(Global),
+            crate::work::Extras::none(),
+        ),
         Ok(done) => match scope_record(&cx, job.workers, &done, crate_name, job.member, has_surface, &blaze_scope::waits_on::WaitsOn::of(done.names, &failed_deps, alloc), metered, job.kept) {
             Ok(record) => {
                 // Exports + Section 2 (`names_record`) + Section 3 (`items_record`) + expansion

@@ -428,6 +428,34 @@ fn a_changed_archive_checksum_enters_the_body_through_the_graph() {
     println!("ARCHIVE: checksum changed, graph entered caller, 1 {MISMATCH}");
 }
 
+/// A DEPENDENCY'S REFUSED MACRO CALL REFUSES THE DEPENDENCY (names/failed_call.rs
+/// `dependency_refusal`). `dep`'s `make!` writes `impl Tr for u8`, which the member's `caller`
+/// needs; an impl is found by its trait, never by a name, so no name lookup waits on the call.
+/// Before, with the call refused (here no rule matches; on bevy_ecs, `all_tuples!` of a proc-macro
+/// crate that did not self-compile), `dep`'s names went on without the impl and `caller` was
+/// checked against them: a false type error, nothing naming the call, and a check that said it
+/// was complete. Now `dep` is refused naming the macro, its file and line and why, and `caller`
+/// is not checked under it. CONTROL (rule 23): the call that matches checks clean.
+#[test]
+fn a_dependencys_refused_macro_call_refuses_its_dependents() {
+    const TRAIT: &str = "pub trait Tr {\n    fn get(&self) -> u8;\n}\nmacro_rules! make {\n    (impl $t:ty) => { impl Tr for $t { fn get(&self) -> u8 { 1 } } };\n}\n";
+    const USES_IMPL: &str = "use dep::Tr;\npub fn caller() -> u8 {\n    1u8.get()\n}\n";
+    let io = Io::simulated(SimWorld::new(63, Limits::USUAL));
+    write(&io, "Cargo.toml", &format!("{MANIFEST}\n[dependencies]\ndep = \"1\"\n"));
+    write(&io, "src/lib.rs", USES_IMPL);
+    registry(&io, &format!("{TRAIT}make!(impl u8);\n"));
+    let written = dependency_answer(&io, false);
+    assert_eq!((written.errors(), written.checked.status.0), (0, 0), "control: the impl is written\n{}", written.said);
+    registry(&io, &format!("{TRAIT}make!(for u8);\n"));
+    let refused = dependency_answer(&io, false);
+    let said = &refused.said;
+    assert_ne!(refused.checked.status.0, 0, "a refused dependency is no clean check\n{said}");
+    assert!(!said.contains("error[types]"), "no type error against names that lack the impl\n{said}");
+    assert!(said.contains("crate `dep`") && said.contains("the call of `make` at src/lib.rs:7 was refused"), "the dependency's refusal names the call and its place\n{said}");
+    assert!(said.contains("caller"), "the member's body is named as not checked under it\n{said}");
+    println!("DEPENDENCY CALL: refused, `make` at src/lib.rs:7 named, caller not checked");
+}
+
 /// `name` 1.0.0's `.crate` archive with `source` as its lib.rs, and its SHA-256.
 fn crate_archive(name: &str, source: &str) -> ([u8; 32], blaze_own::Vec<u8, blaze_own::Alloc<'static>>) {
     use blaze_tar::{Make, Writer};

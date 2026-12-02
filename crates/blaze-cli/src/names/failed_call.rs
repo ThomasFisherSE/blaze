@@ -15,9 +15,14 @@
 //! blaze-scope's note ("no rule of the macro's 1 matched; the closest, rule 1 of 1, expected ..
 //! and found .. (token N of the call's input)").
 //!
-//! A dependency's failed calls are not the project's to fix and are not listed (as with
-//! unresolved paths); the crate's names record still carries every one (blaze-scope
-//! names_record.rs, the failed-calls section) for a reader that looks a name up behind it.
+//! A dependency's failed calls are not the project's to fix and are not listed as findings.
+//! They refuse the dependency's names instead ([`dependency_refusal`]): what such a call would
+//! have written is missing, and not every missing item is one a name waits on (an impl is
+//! found by its trait, never by a name), so a member read against those names was checked as
+//! if the call wrote nothing. bevy_ecs's `variadics_please::all_tuples!` writes `impl Bundle`
+//! for each tuple; while variadics_please's module did not self-compile, a member's
+//! `world.spawn((A(1), B(2)))` was "`(A, B)` is not a `Component`", and the check said it was
+//! complete.
 
 use std::alloc::Global;
 
@@ -95,4 +100,35 @@ where
     // The record holds them sorted by their words (rule 25).
     own.sort_unstable_by(|a, b| (&a.message[..], a.at).cmp(&(&b.message[..], b.at)));
     own
+}
+
+/// Why the names of DEPENDENCY `c` cannot be handed to its dependents: a call of its code that
+/// the solve stored refused (its macro crate's module absent or not self-compiled, a read the
+/// host refused, an expansion that failed), named by the macro's path, its file and line, and
+/// the refusal's own words, with how many more there are. `None`: no call of `c` was refused.
+/// The first is the least call key (rule 25), so the words are a function of the solve alone.
+pub(super) fn dependency_refusal<'n, 'b>(c: &CrateNames<'n>, bump: blaze_own::Bump<'b>) -> Option<std::string::String>
+where
+    'n: 'b,
+{
+    let first = c.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(call, _)| *call).min()?;
+    let count = c.expansions.iter().filter(|(_, e)| e.refused().is_some()).count();
+    let row = blaze_scope::names_record::refused_row(c, first, bump)?;
+    let line = c.tables.calls.get(&first).and_then(|src| {
+        let file = c.files.get(src.loc.file as usize)?;
+        let before = file.text.get(..src.loc.offset as usize)?;
+        Some(before.bytes().filter(|&b| b == b'\n').count() + 1)
+    });
+    let at = match line {
+        Some(line) => std::format!("{}:{line}", row.file),
+        None => std::format!("{} (its place is not known)", row.file),
+    };
+    let more = match count - 1 {
+        0 => std::string::String::new(),
+        n => std::format!(" (and {n} more refused macro calls)"),
+    };
+    Some(std::format!(
+        "its names lack what a refused macro call would write, which its dependents need and cannot be checked without: the call of `{}` at {at} was refused: {}{more}",
+        row.path, row.why
+    ))
 }
