@@ -307,9 +307,126 @@ pub unsafe extern "C" fn resolver() {
     )
 }
 
+/// The x86-64 resolver's save area, measured once by the first resolver to run: 0 until then;
+/// bit 31 set for an XSAVE area of the bytes below it (CPUID leaf 0xD, sub-leaf 0, EBX: what
+/// the state XCR0 enables needs), else FXSAVE's 512 bytes (an OS that did not turn XSAVE on
+/// has no AVX state to keep). Every thread that measures it stores the same value.
+#[cfg(target_arch = "x86_64")]
+static XSTATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The x86-64 resolver's body over `$resolve` (`extern "C" fn(stub: usize, context: *const
+/// c_void) -> *const usize`, the address of the word to jump through): [`resolver`] over
+/// `table::resolve`, and the tests' over their own.
+///
+/// A vector argument is in xmm0 to xmm7, and a 256- or 512-bit one in the whole ymm or zmm
+/// register: the resolver keeps all of the processor's vector state across `$resolve`
+/// (XSAVE of every component XCR0 enables), not the low 128 bits alone, which anything
+/// `$resolve` reaches may change (glibc's AVX `memcpy` ends in `vzeroupper`, which clears
+/// every ymm register's upper half).
+#[cfg(target_arch = "x86_64")]
+macro_rules! x86_resolver {
+    ($resolve:path) => {
+        core::arch::naked_asm!(
+            // The stack is 16-aligned here: the call pushed 8, the head pushed 8. rax is the
+            // count of vector arguments of a variadic call; r10 is the static chain; rbx,
+            // callee-saved, holds the stack across the call (the save area below is aligned
+            // down to 64 bytes, by as much as the stack happens to need).
+            "push rdi",
+            "push rsi",
+            "push rdx",
+            "push rcx",
+            "push r8",
+            "push r9",
+            "push rax",
+            "push r10",
+            "push rbx",
+            // The save area's form (`XSTATE`), measured once; `cpuid` writes eax, ebx, ecx and
+            // edx, all pushed above.
+            "mov r10d, dword ptr [rip + {xstate}]",
+            "test r10d, r10d",
+            "jnz 3f",
+            "mov eax, 1",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov r10d, 512",
+            // CPUID.1:ECX.OSXSAVE (bit 27): the OS turned XSAVE on.
+            "bt ecx, 27",
+            "jnc 2f",
+            "mov eax, 0xd",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov r10d, ebx",
+            "or r10d, 0x80000000",
+            "2:",
+            "mov dword ptr [rip + {xstate}], r10d",
+            "3:",
+            "mov rbx, rsp",
+            "mov eax, r10d",
+            "and eax, 0x7fffffff",
+            "sub rsp, rax",
+            // XSAVE's area is 64-aligned (FXSAVE's 16); the call below needs 16.
+            "and rsp, -64",
+            "bt r10d, 31",
+            "jnc 4f",
+            // The XSAVE header (bytes 512 to 575): XSAVE writes only its XSTATE_BV, and XRSTOR
+            // refuses a header whose XCOMP_BV or reserved bytes are not zero.
+            "xor eax, eax",
+            "mov qword ptr [rsp + 512], rax",
+            "mov qword ptr [rsp + 520], rax",
+            "mov qword ptr [rsp + 528], rax",
+            "mov qword ptr [rsp + 536], rax",
+            "mov qword ptr [rsp + 544], rax",
+            "mov qword ptr [rsp + 552], rax",
+            "mov qword ptr [rsp + 560], rax",
+            "mov qword ptr [rsp + 568], rax",
+            // Every component (edx:eax all ones), as far as XCR0 enables it.
+            "mov eax, -1",
+            "mov edx, -1",
+            "xsave64 [rsp]",
+            "jmp 5f",
+            "4:",
+            "fxsave64 [rsp]",
+            "5:",
+            "mov rdi, r11",
+            // The context: above the nine pushes.
+            "mov rsi, qword ptr [rbx + 72]",
+            "call {resolve}",
+            // The address of the slot's word, kept where no argument is.
+            "mov r11, rax",
+            // `XSTATE` is measured by now; r10 did not survive the call.
+            "mov r10d, dword ptr [rip + {xstate}]",
+            "bt r10d, 31",
+            "jnc 6f",
+            "mov eax, -1",
+            "mov edx, -1",
+            "xrstor64 [rsp]",
+            "jmp 7f",
+            "6:",
+            "fxrstor64 [rsp]",
+            "7:",
+            "mov rsp, rbx",
+            "pop rbx",
+            "pop r10",
+            "pop rax",
+            "pop r9",
+            "pop r8",
+            "pop rcx",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            // The context goes; the caller's return address is on top again.
+            "add rsp, 8",
+            // The call again, as every call is made: jump through the word.
+            "jmp qword ptr [r11]",
+            resolve = sym $resolve,
+            xstate = sym $crate::arch::XSTATE,
+        )
+    };
+}
+
 /// Where a stub's jump arrives, through the head: r11 is the stub's address, the launcher's
 /// context is on the stack above the caller's return address. Every register an argument can
-/// be in is as the caller left it.
+/// be in is as the caller left it, the vector registers whole ([`x86_resolver`]).
 ///
 /// It has no unwind entry yet (launcher.md, step 3), so a panic cannot unwind through a stub
 /// that is resolving, and it keeps no frame record: a walk that meets it does not finish,
@@ -323,54 +440,8 @@ pub unsafe extern "C" fn resolver() {
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
-    core::arch::naked_asm!(
-        // The stack is 16-aligned here: the call pushed 8, the head pushed 8. Eight pushes
-        // and 128 bytes keep it so for the call below. rax is the count of vector arguments
-        // of a variadic call; r10 is the static chain.
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push r8",
-        "push r9",
-        "push rax",
-        "push r10",
-        "sub rsp, 128",
-        "movups xmmword ptr [rsp], xmm0",
-        "movups xmmword ptr [rsp + 16], xmm1",
-        "movups xmmword ptr [rsp + 32], xmm2",
-        "movups xmmword ptr [rsp + 48], xmm3",
-        "movups xmmword ptr [rsp + 64], xmm4",
-        "movups xmmword ptr [rsp + 80], xmm5",
-        "movups xmmword ptr [rsp + 96], xmm6",
-        "movups xmmword ptr [rsp + 112], xmm7",
-        "mov rdi, r11",
-        // The context: above the 128 bytes and the eight pushes.
-        "mov rsi, qword ptr [rsp + 192]",
-        "call {resolve}",
-        // The address of the slot's word, kept where no argument is.
-        "mov r11, rax",
-        "movups xmm7, xmmword ptr [rsp + 112]",
-        "movups xmm6, xmmword ptr [rsp + 96]",
-        "movups xmm5, xmmword ptr [rsp + 80]",
-        "movups xmm4, xmmword ptr [rsp + 64]",
-        "movups xmm3, xmmword ptr [rsp + 48]",
-        "movups xmm2, xmmword ptr [rsp + 32]",
-        "movups xmm1, xmmword ptr [rsp + 16]",
-        "movups xmm0, xmmword ptr [rsp]",
-        "add rsp, 128",
-        "pop r10",
-        "pop rax",
-        "pop r9",
-        "pop r8",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        // The context goes; the caller's return address is on top again.
-        "add rsp, 8",
-        // The call again, as every call is made: jump through the word.
-        "jmp qword ptr [r11]",
-        resolve = sym crate::table::resolve,
-    )
+    x86_resolver!(crate::table::resolve)
 }
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod resolver_x86_tests;
