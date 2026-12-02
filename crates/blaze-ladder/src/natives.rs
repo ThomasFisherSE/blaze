@@ -192,9 +192,9 @@ fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], alloc: Alloc<'a>) -> R
     for one in asked {
         let library = match one.source {
             Source::Linked(library) => library,
-            Source::Stub(at) => match installs.iter().find(|l| l.library() == at.library()) {
+            Source::Stub(_) | Source::Shared(_) => match installs.iter().find(|l| l.library() == one.source.library()) {
                 Some(&library) => library,
-                None => return Err(NativeError::Unread { package: one.package, library: at.library() }),
+                None => return Err(NativeError::Unread { package: one.package, library: one.source.library() }),
             },
         };
         if !linked.iter().any(|l| l.install() == library.install()) {

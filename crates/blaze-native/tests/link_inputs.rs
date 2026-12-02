@@ -166,3 +166,44 @@ fn an_archive_index_lists_what_a_linker_pulls() {
     short.member(b"/", &9u32.to_be_bytes());
     assert!(matches!(ar::symbol_index(&short.bytes, alloc), Err(ArError::Header { .. })));
 }
+
+/// `ld -l<N>` on Linux for a name outside glibc's table (GNU ld "Options", `-l`; gABI
+/// `DT_SONAME`): the name is searched as the file `lib<N>.so`, and the library is linked by the
+/// soname that file states, never one made from the name. A file of another machine is skipped
+/// (ld's "skipping incompatible"); a linker script in its place names the one file to read; a
+/// shared library without `DT_SONAME` is linked by its file's name (lld `SharedFile::soName`).
+/// TWINS: a script of two inputs or of a `-l` is refused, as is a file of neither form; a name
+/// that is no one file's is refused before any search.
+#[test]
+fn a_library_outside_glibcs_table_is_linked_by_its_soname() {
+    use blaze_native::Platform;
+    use blaze_native::libraries::{Library, LibraryError, LibraryKind, SharedError, SharedRead, Source, source};
+    let alloc = Alloc::global();
+    let udev = Library { kind: LibraryKind::Dylib, name: "udev" };
+    let Ok(Source::Shared(at)) = source(Platform::LinuxX86_64, udev) else { panic!("`udev` is not read from its shared library") };
+    assert_eq!(std::format!("{}", at.file()), "libudev.so");
+    assert_eq!(at.library(), udev);
+    let file = shared_library();
+    match at.read(b"libudev.so", &file, alloc) {
+        Ok(SharedRead::Linked(linked)) => assert_eq!((linked.install(), linked.library(), linked.platform()), ("libudev.so.1", udev, Platform::LinuxX86_64)),
+        other => panic!("the soname was not read: {other:?}"),
+    }
+    let Ok(Source::Shared(on_arm)) = source(Platform::LinuxArm64, udev) else { panic!("`udev` on arm64") };
+    assert!(matches!(on_arm.read(b"libudev.so", &file, alloc), Ok(SharedRead::OtherMachine { machine: EM_X86_64 })));
+    // No `DT_SONAME`: the tag of the first dynamic entry made `DT_NEEDED` (1).
+    let mut unnamed = shared_library();
+    let dynamic = unnamed.windows(8).position(|w| w == 14u64.to_le_bytes()).expect("the DT_SONAME entry");
+    unnamed[dynamic..dynamic + 8].copy_from_slice(&1u64.to_le_bytes());
+    match at.read(b"libudev.so", &unnamed, alloc) {
+        Ok(SharedRead::Linked(linked)) => assert_eq!(linked.install(), "libudev.so"),
+        other => panic!("a library without a soname is not linked by its file's name: {other:?}"),
+    }
+    let script = b"/* GNU ld script */\nGROUP ( /lib/x86_64-linux-gnu/libudev.so.1 AS_NEEDED ( /lib/libx.so.2 ) )\n";
+    assert_eq!(at.read(b"libudev.so", script, alloc), Ok(SharedRead::Names(ScriptInput::Path("/lib/x86_64-linux-gnu/libudev.so.1"))));
+    assert_eq!(at.read(b"libudev.so", b"INPUT(libudev.so.1)", alloc), Ok(SharedRead::Names(ScriptInput::Name("libudev.so.1"))));
+    assert!(matches!(at.read(b"libudev.so", b"INPUT(liba.so.1 libb.so.1)", alloc), Err(SharedError::ScriptInputs { inputs: 2 })));
+    assert!(matches!(at.read(b"libudev.so", b"INPUT(-lfoo)", alloc), Err(SharedError::ScriptInputs { inputs: 1 })));
+    assert!(matches!(at.read(b"libudev.so", b"\x00\x01binary", alloc), Err(SharedError::Script(_))));
+    let bad = Library { kind: LibraryKind::Dylib, name: "../x" };
+    assert_eq!(source(Platform::LinuxX86_64, bad), Err(LibraryError::Name { kind: LibraryKind::Dylib, name: "../x" }));
+}

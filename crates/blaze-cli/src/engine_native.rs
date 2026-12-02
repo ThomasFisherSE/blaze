@@ -65,11 +65,12 @@ use crate::store::Store;
 /// The rule a refusal here names.
 const RULE: &str = "engine_native.rs";
 
-/// The domain of [`image_key`]. 4: content-addressed by native link inputs only (excludes
+/// The domain of [`image_key`]. 5: Linux libraries outside glibc's table by the sonames their
+/// shared libraries state. 4: content-addressed by native link inputs only (excludes
 /// `program` and pure-Rust crates with an empty link table and no build script, so binaries/tests
 /// sharing a native closure share one store record and one dylib file). 3 hashed `program` and
 /// every closure crate; 2 held the SDK version alone; 1 had no SDK identity.
-const KEY_FORM: &str = "blaze-cli engine native image key 4";
+const KEY_FORM: &str = "blaze-cli engine native image key 5";
 
 /// Canonical 20-byte encoding of an empty valid state-0 link table (`native_links::write_table`
 /// with 0 decls, 0 foreign names, 0 exports). A crate with no build script and this exact table
@@ -141,6 +142,33 @@ pub(crate) enum StubWhy<'w> {
     Form(TbdError),
 }
 
+/// Why a Linux `-l<N>` gave no soname ([`shared_read`]).
+#[derive(Debug)]
+pub(crate) enum SharedWhy<'w> {
+    /// No file `file` of the platform's machine in any of `folders` (under the sysroot's root).
+    Missing { file: &'w str, folders: &'static [&'static str] },
+    /// A file could not be read (the file system's words, its path first).
+    Unread { words: &'w str },
+    /// A file found is no shared library or linker script blaze-native takes.
+    Form(blaze_native::libraries::SharedError),
+}
+
+impl fmt::Display for SharedWhy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SharedWhy::Missing { file, folders } => {
+                write!(f, "has no `{file}` of this machine in")?;
+                for folder in folders.iter() {
+                    write!(f, " {LINUX_SYSROOT}{folder}")?;
+                }
+                f.write_str(" (install the library's development files; a build script's `rustc-link-search` folders are not searched for shared libraries)")
+            }
+            SharedWhy::Unread { words } => write!(f, "could not be read: {words}"),
+            SharedWhy::Form(why) => write!(f, "is refused: {why:?}"),
+        }
+    }
+}
+
 impl fmt::Display for StubWhy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -196,6 +224,9 @@ pub(crate) enum NativeError<'w> {
     /// macOS: `package` links `library` (`-l<N>` or `-framework <N>`), whose stub at `path` (the
     /// SDK's folder, then the stub's path under it) gave no install name.
     Stub { package: &'w str, library: &'w str, path: &'w str, why: StubWhy<'w> },
+    /// A Linux library outside glibc's table whose soname could not be read from its shared
+    /// library (blaze-native libraries.rs `SharedPath`).
+    Shared { package: &'w str, library: &'w str, why: SharedWhy<'w> },
     /// A record at the image's key that is not this program's image.
     Damaged { key: Key, why: &'static str },
     /// `package`'s build script deferred C requests (its compiles were answered and kept), and
@@ -664,6 +695,9 @@ impl fmt::Display for NativeError<'_> {
             NativeError::Stub { package, library, path, why } => {
                 write!(f, "`{package}` links {library}, whose SDK stub {path} {why}; its install name is read from that stub, never made from the name (blaze-native libraries.rs, rule 3; {RULE})")
             }
+            NativeError::Shared { package, library, why } => {
+                write!(f, "`{package}` links {library}, whose shared library {why}; its soname is read from that library, never made from the name (blaze-native libraries.rs, rule 3; {RULE})")
+            }
             NativeError::Damaged { key, why } => write!(f, "the record at the native image's key {key:?} is {why} ({RULE})"),
             NativeError::CTasks { package, words } => write!(f, "the build script of `{package}` deferred its C compiles to the program's image: {words} (native_runner_c.rs, {RULE})"),
             NativeError::Send { words } => write!(f, "the program's native image could not be handed to its start: {words} ({RULE} `send_of`, blaze-launch wire/run.rs `Down::Native`)"),
@@ -709,8 +743,11 @@ pub(crate) struct ScriptIn<'a> {
 /// alone, before the work): excludes the program's identity and pure-Rust crates with empty link
 /// tables and no build script so binaries/tests sharing a native closure share one store record
 /// and one dylib file (`v2/run/records/<key>`). `sdk`: the macOS SDK's identity (`None` on Linux),
-/// whose stubs state the libraries' install names.
-pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
+/// whose stubs state the libraries' install names. `shared`: on Linux, each library outside
+/// glibc's table as its shared library states it ([`shared_read`], in link order): the soname
+/// is a fact of the machine's library, not of any text the key reads, so it is read before
+/// the key and folded in (rule 21), as the SDK's identity is on macOS.
+pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>, shared: &[Linked<'_>]) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
     h.update(&[platform.key_byte()]).update(&producer.id().0);
     let contributing = crates.iter().filter(|c| contributes_native(c)).count();
@@ -739,6 +776,12 @@ pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates
         Some(id) => {
             h.update(&[1]).update(&id.key());
         }
+    }
+    h.update(&u64::try_from(shared.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for linked in shared {
+        let (name, install) = (linked.library().name, linked.install());
+        h.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
+        h.update(&(install.len() as u64).to_le_bytes()).update(install.as_bytes());
     }
     Key(h.finish())
 }
@@ -1025,7 +1068,10 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
     let producer: &'s ProducerId<Whole> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
     let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
-        Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?,
+        Ok(asked) => match prepared.platform {
+            Platform::MacosArm64 => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => shared_read(&cx, &asked, prepared.platform, ask, out_frame, alloc)?,
+        },
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
     let installs: &'s [Linked<'s>] = installs.into_bump_slice();
@@ -1111,28 +1157,9 @@ pub(crate) fn image_in<'w>(
         (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
         (Platform::LinuxArm64 | Platform::LinuxX86_64, _) => None,
     };
-    let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
-    let record_name = Name::new(Kind::Native, key.0);
-    if let Some(bytes) = store.get(&cx, key).map_err(NativeError::Store)? {
-        let view = match blaze_drive::record::open(bytes) {
-            Ok(Stored::Whole(view)) => view,
-            Ok(Stored::Shape(_)) => return Err(NativeError::Damaged { key, why: "a shape record, which holds no image" }),
-            Err(_) => return Err(NativeError::Damaged { key, why: "bytes that are no drive record" }),
-        };
-        if view.name != record_name || view.source != key.0 {
-            return Err(NativeError::Damaged { key, why: "the record of another native image or of other inputs" });
-        }
-        if view.payload.is_empty() {
-            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
-        }
-        let decoded = decode_image_payload(key, view.payload, scratch)?;
-        if decoded.as_slice().is_empty() {
-            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
-        }
-        return Ok(Image { key, made: false, bytes: decoded.as_slice().len() });
-    }
-
-    // Made now: each crate's table and its script's outputs opened, in the scratch frame.
+    // Each crate's table and its script's outputs opened, in the scratch frame: the libraries
+    // they ask for are known before the key, since on Linux a library's soname is one of its
+    // inputs (read from the library, never made from its name).
     let erased = blaze_own::Erased::new(scratch);
     let alloc = erased.handle();
     let mut tables = Vec::with_capacity_in(crates.len(), scratch);
@@ -1159,9 +1186,40 @@ pub(crate) fn image_in<'w>(
     for (at, c) in crates.iter().enumerate() {
         linked.push(ProgramCrate { package: c.package, outputs: outputs[at], links: &tables[at] });
     }
-    let installs = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
-        Ok(asked) => stubs_read(&cx, &asked, sdk, ask, scratch)?,
+    let asked = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
+        Ok(asked) => asked,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
+    };
+    let shared = match platform {
+        Platform::MacosArm64 => Vec::new_in(scratch),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => shared_read(&cx, &asked, platform, ask, scratch, alloc)?,
+    };
+    let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()), &shared);
+    let record_name = Name::new(Kind::Native, key.0);
+    if let Some(bytes) = store.get(&cx, key).map_err(NativeError::Store)? {
+        let view = match blaze_drive::record::open(bytes) {
+            Ok(Stored::Whole(view)) => view,
+            Ok(Stored::Shape(_)) => return Err(NativeError::Damaged { key, why: "a shape record, which holds no image" }),
+            Err(_) => return Err(NativeError::Damaged { key, why: "bytes that are no drive record" }),
+        };
+        if view.name != record_name || view.source != key.0 {
+            return Err(NativeError::Damaged { key, why: "the record of another native image or of other inputs" });
+        }
+        if view.payload.is_empty() {
+            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+        }
+        let decoded = decode_image_payload(key, view.payload, scratch)?;
+        if decoded.as_slice().is_empty() {
+            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+        }
+        return Ok(Image { key, made: false, bytes: decoded.as_slice().len() });
+    }
+
+    // Made now. macOS's libraries are linked as their SDK stubs state (the SDK's identity is
+    // in the key); Linux's as their shared libraries state, read above.
+    let installs = match platform {
+        Platform::MacosArm64 => stubs_read(&cx, &asked, sdk, ask, scratch)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => shared,
     };
     let out = match native_links::program_key(&linked, &installs, platform, &ask.producer, alloc) {
         Ok(out) => out,
@@ -1220,6 +1278,104 @@ fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk:
         // Held in the scratch frame for as long as the link reads the install name.
         let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, scratch));
         installs.push(at.linked(bytes.as_slice()).map_err(|why| refused(StubWhy::Form(why)))?);
+    }
+    Ok(installs)
+}
+
+/// The Linux sysroot's root a `-l<N>` outside glibc's table is searched under: the host's own
+/// (pins/clang.json `sysroots`: Linux takes the host `/usr`, `linux-host`).
+const LINUX_SYSROOT: &str = "/";
+/// The most files one `-l<N>` may read: `lib<N>.so`, then each file a linker script names.
+const SHARED_HOPS: usize = 4;
+
+/// Each library `asked` names by its shared library (Linux, blaze-native libraries.rs
+/// `SharedPath`), linked as that file states: `lib<N>.so` searched for in
+/// [`blaze_native::libraries::linux_library_folders`] under [`LINUX_SYSROOT`] through
+/// `ask.fs`, a file of another machine skipped (as `ld` skips "incompatible" ones), a linker
+/// script followed to the one file it names (at most [`SHARED_HOPS`] files). Not found, unread
+/// or of no form taken: refused by name ([`NativeError::Shared`]), never guessed (rule 3).
+fn shared_read<'s, 'w>(
+    cx: &Cx,
+    asked: &[Asked<'s>],
+    platform: Platform,
+    ask: &NativeAsk<'w>,
+    scratch: &'s Frame,
+    alloc: blaze_own::Alloc<'s>,
+) -> Result<Vec<Linked<'s>, &'s Frame>, NativeError<'w>> {
+    use blaze_native::ld_script::ScriptInput;
+    use blaze_native::libraries::{SharedRead, linux_library_folders};
+    let mut installs = Vec::with_capacity_in(asked.len(), scratch);
+    for one in asked {
+        let Source::Shared(at) = one.source else { continue };
+        let library = at.library();
+        let refused = |why: SharedWhy<'w>| NativeError::Shared { package: held(one.package, ask), library: held(bstd::mem::format_in!(scratch, "`-l{}`", library.name).as_str(), ask), why };
+        let unread = |words: &str| refused(SharedWhy::Unread { words: held(words, ask) });
+        // The file to find: by name through the folders, or in the one folder of an absolute
+        // path a linker script gave.
+        let mut wanted: (Option<&'s str>, &'s str) = (None, crate::work::held_str(bstd::mem::format_in!(scratch, "{}", at.file()).as_str(), scratch));
+        let mut found = None;
+        let mut hops = 0;
+        'hops: for _ in 0..SHARED_HOPS {
+            let one_folder = [wanted.0.unwrap_or("")];
+            let candidates: &[&str] = match wanted.0 {
+                Some(_) => &one_folder,
+                None => linux_library_folders(platform),
+            };
+            let mut next = None;
+            for &folder in candidates {
+                let place = bstd::path::Path::new(folder).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
+                let file = bstd::path::Path::new(wanted.1).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
+                // A folder this system lacks is no folder to search (as `ld` skips it); any
+                // other refusal stops the link by name.
+                let dir = match ask.fs.home(cx, LINUX_SYSROOT, &place) {
+                    Ok(dir) => dir,
+                    Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(error), .. }) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::NotADirectory) => continue,
+                    Err(error) => return Err(unread(bstd::mem::format_in!(scratch, "/{folder}: {error:?}").as_str())),
+                };
+                let mut bytes = bstd::mem::Bytes::new_in(scratch, "a shared library -l names");
+                match dir.read_all(cx, &file, &mut bytes) {
+                    Ok(_) => {}
+                    Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::NotADirectory) => continue,
+                    Err(error) => return Err(unread(bstd::mem::format_in!(scratch, "/{folder}/{}: {error}", wanted.1).as_str())),
+                }
+                // Held in the scratch frame for as long as the link reads the soname.
+                let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, scratch));
+                match at.read(wanted.1.as_bytes(), bytes.as_slice(), alloc) {
+                    Ok(SharedRead::Linked(linked)) => {
+                        found = Some(linked);
+                        break 'hops;
+                    }
+                    Ok(SharedRead::OtherMachine { .. }) => continue,
+                    // An absolute path is read in its one folder; a bare file name is searched
+                    // for through the folders, as `ld` does for a script's input.
+                    Ok(SharedRead::Names(ScriptInput::Path(path))) => {
+                        next = Some(match path.trim_start_matches('/').rsplit_once('/') {
+                            Some((dir, name)) => (Some(dir), name),
+                            None => (None, path),
+                        });
+                        break;
+                    }
+                    Ok(SharedRead::Names(ScriptInput::Name(name))) => {
+                        next = Some((None, name));
+                        break;
+                    }
+                    Ok(SharedRead::Names(ScriptInput::Library(_))) => return Err(refused(SharedWhy::Form(blaze_native::libraries::SharedError::ScriptInputs { inputs: 1 }))),
+                    Err(why) => return Err(refused(SharedWhy::Form(why))),
+                }
+            }
+            match next {
+                Some(n) => wanted = n,
+                None => break,
+            }
+            hops += 1;
+        }
+        if found.is_none() && hops == SHARED_HOPS {
+            return Err(unread(bstd::mem::format_in!(scratch, "linker scripts name one another past {SHARED_HOPS} files, the last `{}`", wanted.1).as_str()));
+        }
+        let Some(linked) = found else {
+            return Err(refused(SharedWhy::Missing { file: held(wanted.1, ask), folders: linux_library_folders(platform) }));
+        };
+        installs.push(linked);
     }
     Ok(installs)
 }
@@ -1359,6 +1515,11 @@ mod tests {
 
     /// `text` written at `path` beneath the sim's root, each folder made as a folder.
     fn put(io: &Io, path: &str, text: &str) {
+        put_bytes(io, path, text.as_bytes());
+    }
+
+    /// `bytes` written at `path` beneath the sim's root, each folder made as a folder.
+    fn put_bytes(io: &Io, path: &str, bytes: &[u8]) {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let root = io.need_fs().expect("files").root();
         for (at, _) in path.match_indices('/') {
@@ -1367,7 +1528,52 @@ mod tests {
                 root.make_dir(&cx, &folder, bstd::fs::Durable::No).expect("a folder");
             }
         }
-        root.publish(&cx, &bstd::path::Path::new(path).expect("a path"), bstd::fs::Content::bytes(text.as_bytes()), bstd::fs::Durable::No).expect("write");
+        root.publish(&cx, &bstd::path::Path::new(path).expect("a path"), bstd::fs::Content::bytes(bytes), bstd::fs::Durable::No).expect("write");
+    }
+
+    /// A shared library of `machine` (`EM_X86_64` 62, `EM_AARCH64` 183) whose `DT_SONAME` is
+    /// `soname`, field by field (gABI "ELF Header", "Sections", "Dynamic Section"): the header,
+    /// `.dynstr`, `.dynamic` (`DT_SONAME` 14, `DT_NULL`), then three section headers (null,
+    /// `.dynstr` `SHT_STRTAB` 3, `.dynamic` `SHT_DYNAMIC` 6 linking it).
+    fn shared_library(machine: u16, soname: &str) -> std::vec::Vec<u8> {
+        let mut dynstr = std::vec![0u8];
+        dynstr.extend_from_slice(soname.as_bytes());
+        dynstr.push(0);
+        while dynstr.len() % 8 != 0 {
+            dynstr.push(0);
+        }
+        let dynamic_at = 64 + dynstr.len();
+        let shoff = dynamic_at + 32;
+        let mut file = std::vec![0u8; 64];
+        file[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        file[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        file[18..20].copy_from_slice(&machine.to_le_bytes());
+        file[20..24].copy_from_slice(&1u32.to_le_bytes());
+        file[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        file[52..54].copy_from_slice(&64u16.to_le_bytes());
+        file[58..60].copy_from_slice(&64u16.to_le_bytes());
+        file[60..62].copy_from_slice(&3u16.to_le_bytes());
+        file.extend_from_slice(&dynstr);
+        for (tag, value) in [(14u64, 1u64), (0, 0)] {
+            file.extend_from_slice(&tag.to_le_bytes());
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+        let header = |file: &mut std::vec::Vec<u8>, kind: u32, offset: usize, size: usize, link: u32, align: u64, entsize: u64| {
+            file.extend_from_slice(&0u32.to_le_bytes());
+            file.extend_from_slice(&kind.to_le_bytes());
+            file.extend_from_slice(&0u64.to_le_bytes());
+            file.extend_from_slice(&0u64.to_le_bytes());
+            file.extend_from_slice(&(offset as u64).to_le_bytes());
+            file.extend_from_slice(&(size as u64).to_le_bytes());
+            file.extend_from_slice(&link.to_le_bytes());
+            file.extend_from_slice(&0u32.to_le_bytes());
+            file.extend_from_slice(&align.to_le_bytes());
+            file.extend_from_slice(&entsize.to_le_bytes());
+        };
+        header(&mut file, 0, 0, 0, 0, 0, 0);
+        header(&mut file, 3, 64, dynstr.len(), 0, 1, 0);
+        header(&mut file, 6, dynamic_at, 32, 1, 8, 16);
+        file
     }
 
     /// The SDK at `folder` whose settings name a version and whose build file names `build`, as
@@ -1519,7 +1725,7 @@ mod tests {
         let hit = image(&f, &mut two, &crates);
         assert!(!hit.made && hit.key == a.key && two.image(hit.key) == one.image(a.key), "the hit's image is not the fresh one");
         let other = fixture(b"engine_native restore: another producer");
-        assert_ne!(image_key(other.platform, &other.producer, &crates, sdk_key(&other)), a.key, "control: the producer is not in the key");
+        assert_ne!(image_key(other.platform, &other.producer, &crates, sdk_key(&other), &[]), a.key, "control: the producer is not in the key");
         std::println!("engine_native: two homes, one key, equal bytes ({})", a.bytes);
     }
 
@@ -1529,7 +1735,7 @@ mod tests {
     fn a_damaged_record_is_refused_by_its_key() {
         let f = fixture(b"engine_native damaged");
         let crates = [CrateIn { package: "app", links: links(1), table: leak(table(&[])), script: None }];
-        let key = image_key(f.platform, &f.producer, &crates, sdk_key(&f));
+        let key = image_key(f.platform, &f.producer, &crates, sdk_key(&f), &[]);
         let mut store = Model::default();
         store.held.push((key, &b"not a record"[..]));
         match try_image(&f, &mut store, &crates) {
@@ -1603,7 +1809,7 @@ mod tests {
             Err(NativeError::Stub { package: "app", library: "`-lz`", why: StubWhy::Form(_), .. }) => {}
             other => panic!("a stub of no form was not refused: {:?}", other.map(|image| image.key)),
         }
-        let key = |sdk: blaze_apple_sdk::Sdk<'static>| image_key(f.platform, &f.producer, &crates, Some(sdk.identity()));
+        let key = |sdk: blaze_apple_sdk::Sdk<'static>| image_key(f.platform, &f.producer, &crates, Some(sdk.identity()), &[]);
         let tools = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", r#"{"Version":"27.2"}"#, BUILD_26B118);
         let older = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk", r#"{"Version":"26.5"}"#, "<key>ProductBuildVersion</key><string>25F70</string>");
         let beta = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", r#"{"Version":"27.2"}"#, "<key>ProductBuildVersion</key><string>26B5044k</string>");
@@ -1611,6 +1817,44 @@ mod tests {
         assert_ne!(key(f.sdk), key(older), "two SDK versions keyed one image");
         assert_ne!(key(f.sdk), key(beta), "two builds of one SDK version keyed one image");
         std::println!("engine_native: a stub's install name moves the image's own key; the SDK's version and build move its key, its folder does not");
+    }
+
+    /// Linux: a library outside glibc's table is linked by the soname its shared library states,
+    /// read through the file system as `ld -l<N>` finds it: `lib<N>.so` of the platform's machine
+    /// in the first folder holding one (an arm64 one ahead of it skipped), or the one file a
+    /// linker script in its place names (searched for again by name). The soname is in the
+    /// image's key: a library whose soname moved makes another image. TWIN (rule 3): a name no
+    /// folder holds is refused naming the crate, the library, the file and the folders, and
+    /// nothing is put.
+    ///
+    /// Prints `engine_native: -lq is libq.so.3 (an arm64 libq.so skipped), -lr libr.so.2 through its script; a moved soname moves the key; -lnope refused: <refusal>`.
+    #[test]
+    fn a_linux_librarys_soname_is_read_from_the_library() {
+        let mut f = fixture(b"engine_native linux sonames");
+        f.platform = Platform::LinuxX86_64;
+        put_bytes(&f.io, "usr/lib64/libq.so", &shared_library(183, "libq.so.9"));
+        put_bytes(&f.io, "usr/lib/libq.so", &shared_library(62, "libq.so.3"));
+        put(&f.io, "lib/libr.so", "/* GNU ld script */\nINPUT(libr.so.2)\n");
+        put_bytes(&f.io, "lib/libr.so.2", &shared_library(62, "libr.so.2"));
+        let crates = [CrateIn { package: "app", links: links(1), table: leak(table(&["q", "r"])), script: None }];
+        let mut store = Model::default();
+        let first = image(&f, &mut store, &crates);
+        let bytes = store.image(first.key);
+        assert!(contains(bytes, b"libq.so.3\0"), "the image does not need libq.so.3");
+        assert!(!contains(bytes, b"libq.so.9"), "the arm64 libq.so was not skipped");
+        assert!(contains(bytes, b"libr.so.2\0"), "the image does not need the file libr.so's script names");
+        put_bytes(&f.io, "usr/lib/libq.so", &shared_library(62, "libq.so.4"));
+        let moved = image(&f, &mut store, &crates);
+        assert!(moved.made && moved.key != first.key, "a library whose soname moved is the same key");
+        assert!(contains(store.image(moved.key), b"libq.so.4\0"), "the new image does not need libq.so.4");
+        let mut empty = Model::default();
+        let refused = try_image(&f, &mut empty, &over_script(b"cargo::rustc-link-lib=nope\n"));
+        let words = match refused {
+            Err(error @ NativeError::Shared { package: "ksys", library: "`-lnope`", why: SharedWhy::Missing { file: "libnope.so", .. } }) => std::format!("{error}"),
+            other => panic!("a library no folder holds was not refused by name: {:?}", other.map(|image| image.key)),
+        };
+        assert_eq!(empty.puts, 0, "nothing was put for a refused image");
+        std::println!("engine_native: -lq is libq.so.3 (an arm64 libq.so skipped), -lr libr.so.2 through its script; a moved soname moves the key; -lnope refused: {words}");
     }
 
     /// Linux ELF shared objects: `elf_holds_native` reports `false` for a bare
@@ -1786,8 +2030,8 @@ mod tests {
             CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
         ];
 
-        let key_a = image_key(f.platform, &f.producer, &crates_a, sdk_key(&f));
-        let key_b = image_key(f.platform, &f.producer, &crates_b, sdk_key(&f));
+        let key_a = image_key(f.platform, &f.producer, &crates_a, sdk_key(&f), &[]);
+        let key_b = image_key(f.platform, &f.producer, &crates_b, sdk_key(&f), &[]);
         assert_eq!(key_a, key_b, "two programs with identical native link closure must share one image_key");
 
         // Shared store: second program hits the first program's record with 0 new puts.
@@ -1810,7 +2054,7 @@ mod tests {
             CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
         ];
         assert_ne!(
-            image_key(f.platform, &f.producer, &crates_native_prog, sdk_key(&f)),
+            image_key(f.platform, &f.producer, &crates_native_prog, sdk_key(&f), &[]),
             key_a,
             "control: a program crate with its own native link table must produce a distinct image_key"
         );
