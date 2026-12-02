@@ -117,6 +117,13 @@ name = "native_fact_shim"
 harness = false
 required-features = ["runtime"]
 
+# `BLAZE_SANDBOX=off:pkg-config` in the native runner's fact shim; the test binary is also the
+# shim (argv[0]), so it has its own main.
+[[test]]
+name = "native_fact_shim_pkg_config"
+harness = false
+required-features = ["runtime"]
+
 # N8 (D112): a native script reads a wasm producer's header through its laid, read-only tree;
 # the test binary is also the script, so it has its own main.
 [[test]]

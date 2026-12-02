@@ -9,6 +9,47 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use blaze_build_script::facts::{self, Fact, Pins};
+use blaze_build_script::sandbox_off;
+use blaze_own::{AString, Alloc};
+
+/// A script's `pkg-config` question answered ([`pkg_config`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct PkgConfigReply<'a> {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The read's subject: the host's ([`sandbox_off::host_subject`]) or the pinned fact's
+    /// ([`facts::subject`]); its digest is the reply's (`spawn_route::reply_digest`).
+    pub subject: AString<'a>,
+    /// Words for the script's own standard error beside the reply, never part of it: the
+    /// opt-out ([`sandbox_off::PINNED_PKG_CONFIG_HINT`]) when the pinned database found nothing.
+    pub hint: Option<&'static str>,
+}
+
+/// A build script's `pkg-config` (or `pkgconf`) question, `args`, answered: the ONE decision of
+/// what answers it, taken by both runners (the wasm sandbox's spawn, spawn_route.rs
+/// `spawn_fact`, and the native runner's fact shim, native_facts.rs `shim_main`). `host` is
+/// `BLAZE_SANDBOX=off:pkg-config`'s program (`FactPins::host_pkg_config`): when set, this
+/// machine's pkg-config answers, given only the `PKG_CONFIG_*` variables of `env` (the spawn's
+/// whole environment), and the read is the whole question ([`sandbox_off::host_subject`]).
+/// Otherwise the pinned database answers; a question it does not answer is refused naming the
+/// opt-out, and a reply that found nothing carries the opt-out as its [`PkgConfigReply::hint`].
+/// `Err` is the refusal's words (the host's failure, named; rule 3).
+pub fn pkg_config<'a>(args: &[&str], env: &[(&str, &str)], pins: &Pins<'_>, host: Option<&str>, alloc: Alloc<'a>) -> Result<PkgConfigReply<'a>, String> {
+    if let Some(host) = host {
+        let mut given: Vec<(&str, &str)> = env.iter().copied().filter(|(name, _)| sandbox_off::pkg_config_env(name)).collect();
+        given.sort_by(|a, b| a.0.cmp(b.0));
+        let (code, stdout, stderr) = ask(host, &given, args)?;
+        let subject = sandbox_off::host_subject(&given, args, alloc);
+        return Ok(PkgConfigReply { code, stdout, stderr, subject, hint: None });
+    }
+    let fact = Fact::PkgConfig { args };
+    let answer = facts::answer(&fact, pins, alloc).map_err(|why| format!("{why}; {}", sandbox_off::PKG_CONFIG_OPT_OUT))?;
+    let hint = (answer.code != 0).then_some(sandbox_off::PINNED_PKG_CONFIG_HINT);
+    Ok(PkgConfigReply { code: answer.code, stdout: answer.stdout.as_bytes().to_vec(), stderr: answer.stderr.as_bytes().to_vec(), subject: facts::subject(&fact, alloc), hint })
+}
+
 /// The longest one host `pkg-config` may run (rule 18): it reads small `.pc` files.
 pub const DEADLINE: Duration = Duration::from_secs(60);
 

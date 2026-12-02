@@ -18,7 +18,6 @@ use blaze_build_script::c_tasks_probe;
 use blaze_build_script::facts::{self, Fact};
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe;
-use blaze_build_script::sandbox_off;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
@@ -658,40 +657,32 @@ impl ScriptSandbox {
         let Some(pins) = &script.spawn_setting.pins else {
             return Err(self.refuse(Refusal::Spawn(refused("the command gave no pins for derived facts".to_owned()))));
         };
-        // `BLAZE_SANDBOX=off:pkg-config`: this machine's pkg-config answers, unsandboxed, given
-        // only the `PKG_CONFIG_*` variables the script set; the read is the whole question and
-        // the reply's digest (blaze-build-script sandbox_off.rs).
-        if let (Fact::PkgConfig { args: asked }, Some(host)) = (fact, &pins.host_pkg_config) {
+        // `pkg-config`: the one decision both runners take (host_pkg_config.rs `pkg_config`):
+        // the pinned database, or with `BLAZE_SANDBOX=off:pkg-config` this machine's, given
+        // only the `PKG_CONFIG_*` variables the script set. The read is its subject with the
+        // reply's digest; a pinned reply that found nothing names the opt-out on the script's
+        // own stderr (what a failure of it shows), whatever the script does with the reply.
+        if let Fact::PkgConfig { args: asked } = fact {
             let owned_env = child_env(&script.env, spawned);
-            let env: Vec<(&str, &str)> = owned_env.iter().filter(|(name, _)| sandbox_off::pkg_config_env(name)).map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let (code, stdout, stderr) = match crate::host_pkg_config::ask(host, &env, asked) {
+            let env: Vec<(&str, &str)> = owned_env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+            let reply = match crate::host_pkg_config::pkg_config(asked, &env, &pins.as_pins(), pins.host_pkg_config.as_deref(), alloc) {
                 Ok(reply) => reply,
                 Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why)))),
             };
-            let subject = sandbox_off::host_subject(&env, asked, alloc);
-            self.record(subject.as_str().to_owned(), Some(reply_digest(code, &stdout, &stderr)));
-            return self.deliver(program, spawned.modes, code, &stdout, &stderr);
+            self.record(reply.subject.as_str().to_owned(), Some(reply_digest(reply.code, &reply.stdout, &reply.stderr)));
+            if let Some(hint) = reply.hint {
+                self.stderr_push(hint.as_bytes());
+            }
+            return self.deliver(program, spawned.modes, reply.code, &reply.stdout, &reply.stderr);
         }
-        let pins = facts::Pins {
-            clang_version_text: &pins.clang_version_text,
-            macos_product_version: &pins.macos_product_version,
-            macos_build_version: &pins.macos_build_version,
-        };
+        let pins = pins.as_pins();
         let answer = match facts::answer(fact, &pins, alloc) {
             Ok(answer) => answer,
-            Err(why) if matches!(fact, Fact::PkgConfig { .. }) => {
-                return Err(self.refuse(Refusal::Spawn(refused(format!("{why}; {}", sandbox_off::PKG_CONFIG_OPT_OUT)))));
-            }
             Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
         };
         let subject = facts::subject(fact, alloc);
         let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
         self.record(subject.as_str().to_owned(), Some(digest));
-        // The pinned database found nothing: the script's own stderr (what a failure of it
-        // shows) names the opt-out, whatever the script does with the reply.
-        if matches!(fact, Fact::PkgConfig { .. }) && answer.code != 0 {
-            self.stderr_push(sandbox_off::PINNED_PKG_CONFIG_HINT.as_bytes());
-        }
         self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
     }
 

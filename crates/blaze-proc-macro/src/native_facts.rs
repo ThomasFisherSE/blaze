@@ -23,7 +23,9 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use blaze_build_script::fact_shim::{self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME};
+use blaze_build_script::fact_shim::{self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME, ShimPins};
+use blaze_build_script::facts::{self, Fact};
+use blaze_build_script::sandbox_off;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Heap, String, Vec};
 
@@ -44,7 +46,7 @@ pub const IMAGE_SUBJECT: &str = "native-shim-image";
 /// question from its writable log. This coarse witness covers such questions as well.
 pub fn pins_digest(pins: Option<&FactPins>, alloc: Alloc<'_>) -> ContentId {
     let mut text = String::new_in(alloc);
-    let borrowed = pins.map(FactPins::as_pins);
+    let borrowed = pins.map(FactPins::as_shim_pins);
     fact_shim::encode_pins(borrowed.as_ref(), &mut text);
     file_answer(text.as_bytes())
 }
@@ -181,7 +183,7 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, a
         std::os::unix::fs::symlink(snapshot.as_str(), &link).map_err(files(&link))?;
     }
     let mut text = String::new_in(alloc);
-    let borrowed = pins.map(FactPins::as_pins);
+    let borrowed = pins.map(FactPins::as_shim_pins);
     fact_shim::encode_pins(borrowed.as_ref(), &mut text);
     let pins_path = format!("{folder}/{PINS_FILE}");
     std::fs::write(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
@@ -197,8 +199,10 @@ pub struct Asked {
     pub refused: std::vec::Vec<std::string::String>,
 }
 
+/// Whether `subject` is a `pkg-config` read, the pinned database's or the host's
+/// (`BLAZE_SANDBOX=off:pkg-config`): its receipt carries the digest of the reply delivered.
 fn pkg_config(subject: &str) -> bool {
-    subject.split('\n').next() == Some("pkg-config")
+    matches!(subject.split('\n').next(), Some("pkg-config" | sandbox_off::HOST_PKG_CONFIG_HEAD))
 }
 
 fn receipt(text: &str) -> Option<(&str, ContentId)> {
@@ -260,7 +264,9 @@ pub fn reads(run: &ShimRun, pins: Option<&FactPins>, alloc: Alloc<'_>) -> Result
 
 /// The shim binary's body: answer `argv` from the run's pins file (the folder in
 /// [`FOLDER_VAR`]), log the question, print, and return the exit code. Every failure is a
-/// refusal with [`REFUSED_CODE`] naming the program and why; it never runs the machine's tool.
+/// refusal with [`REFUSED_CODE`] naming the program and why. It runs the machine's tool only
+/// where the user chose it: `pkg-config` under `BLAZE_SANDBOX=off:pkg-config`, which the pins
+/// file names, decided as the wasm path decides it ([`crate::host_pkg_config::pkg_config`]).
 pub fn shim_main(heap: &Heap) -> i32 {
     let alloc = heap.alloc();
     let argv: std::vec::Vec<std::string::String> = match std::env::args_os().map(|a| a.into_string()).collect::<Result<_, _>>() {
@@ -281,13 +287,22 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Ok(pins) => pins,
         Err(e) => return say_refused(&format!("`{argv0}`: {e}")),
     };
-    let mut reply = fact_shim::ask(argv0, &args, pins.as_ref(), alloc);
+    let name = fact_shim::program_name(argv0);
+    let (mut reply, hint) = match (facts::question(name, &args), pins.as_ref()) {
+        (Some(Fact::PkgConfig { args: asked }), Some(shim_pins)) if PROGRAMS.contains(&name) => pkg_config_reply(argv0, asked, shim_pins, alloc),
+        _ => (fact_shim::ask(argv0, &args, pins.as_ref().map(|shim_pins| &shim_pins.pins), alloc), None),
+    };
     let printed = (|| -> std::io::Result<()> {
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(reply.stdout.as_bytes())?;
         stdout.flush()?;
         let mut stderr = std::io::stderr().lock();
         stderr.write_all(reply.stderr.as_bytes())?;
+        // Beside the reply, not of it (its digest is the reply's): a function of the reply's
+        // code and the opt-out, both keyed, as the wasm path pushes it to the script's stderr.
+        if let Some(hint) = hint {
+            stderr.write_all(hint.as_bytes())?;
+        }
         stderr.flush()
     })();
     if printed.is_err() {
@@ -311,6 +326,34 @@ pub fn shim_main(heap: &Heap) -> i32 {
         return REFUSED_CODE;
     }
     reply.code
+}
+
+/// The shim's `pkg-config` reply: the one decision both runners take
+/// ([`crate::host_pkg_config::pkg_config`]), given the script's environment as this process has
+/// it, and the hint for its standard error. Refused by name on that decision's error, a
+/// `PKG_CONFIG_*` variable that is not UTF-8, or a reply that is not (the log's form is text).
+fn pkg_config_reply<'a>(argv0: &str, args: &[&str], pins: &ShimPins<'_>, alloc: Alloc<'a>) -> (fact_shim::Reply<'a>, Option<&'static str>) {
+    let subject = facts::subject(&Fact::PkgConfig { args }, alloc);
+    let mut env: std::vec::Vec<(std::string::String, std::string::String)> = std::vec::Vec::new();
+    for (name, value) in std::env::vars_os() {
+        match (name.into_string(), value.into_string()) {
+            (Ok(name), Ok(value)) => env.push((name, value)),
+            (Ok(name), Err(_)) if sandbox_off::pkg_config_env(&name) => {
+                return (fact_shim::refusal(argv0, args, format_args!("the variable {name} is not UTF-8"), subject, alloc), None);
+            }
+            _ => {}
+        }
+    }
+    let env: std::vec::Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    let reply = match crate::host_pkg_config::pkg_config(args, &env, &pins.pins, pins.host_pkg_config, alloc) {
+        Ok(reply) => reply,
+        Err(why) => return (fact_shim::refusal(argv0, args, format_args!("{why}"), subject, alloc), None),
+    };
+    let (Ok(stdout), Ok(stderr)) = (core::str::from_utf8(&reply.stdout), core::str::from_utf8(&reply.stderr)) else {
+        return (fact_shim::refusal(argv0, args, format_args!("its reply is not UTF-8"), subject, alloc), None);
+    };
+    let answered = fact_shim::Reply { code: reply.code, stdout: String::from_str_in(stdout, alloc), stderr: String::from_str_in(stderr, alloc), answered: true, subject: reply.subject };
+    (answered, reply.hint)
 }
 
 fn say_refused(why: &str) -> i32 {
