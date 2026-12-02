@@ -365,6 +365,11 @@ pub(crate) struct Resolved {
     /// names could not be resolved or a section written (the out is then
     /// [`crate::work::failed_out`]), or its tests section is empty though it is a test unit.
     failed: Option<std::string::String>,
+    /// `failed` is no fact of the crate's text or reads (a pack the machine or the home
+    /// refused, a frame the machine had no room for, a record the store did not open): the
+    /// task's row is owed (engine_tasks.rs `owe_failed`), entered again by the next request,
+    /// and no certificate stands on it (scope.rs `owed_scope`).
+    pub(crate) owed: bool,
     /// Each failed macro call of the crate's own code, as its record's error finding
     /// ([`failed_call::findings`]).
     failed_calls: blaze_own::Vec<Unresolved, Global>,

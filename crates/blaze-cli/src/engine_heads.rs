@@ -923,19 +923,19 @@ impl HeadsStage {
         // each refused and owed (no read), and the driver stops before the merge.
         if handles.board.stopping().is_some() {
             handles.board.refused(Stage::Heads, tasks.len() as u64);
-            buffer.done.extend(tasks.iter().map(|task| crate::engine_tasks::failed(task, alloc)));
+            for task in tasks.iter() {
+                crate::engine_tasks::owe_failed(task, buffer, alloc);
+            }
             return Ok(());
         }
         let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, listings_plant, Some(snapshot_owner.clone()), handles.tool));
         let refused = &mut self.refused;
         // A refusal with the cells it is a function of, each read as the view holds it today
         // (ABSENT where no task defines it: a crate whose names task failed or did not run), so
-        // its row stands until one moves (plan row A8). None: owed, entered again each request,
-        // said at each such call.
-        let mut refuse = |task: &Task, why: &'static str, cells: &[CellId], buffer: &mut Buffer<'a>| {
-            let mut reads: SVec<'a, (CellId, ContentId)> = SVec::with_capacity_in(cells.len(), alloc);
-            reads.extend(cells.iter().map(|id| (*id, view.cell(id))));
-            buffer.done.push(crate::engine_tasks::failed_with(task, reads, alloc));
+        // its row stands until one moves (plan row A8), or owed ([`RefusedOn::Owed`]), entered
+        // again each request, said at each such call.
+        let mut refuse = |task: &Task, why: &'static str, on: RefusedOn<'_>, buffer: &mut Buffer<'a>| {
+            push_refused(task, on, view, buffer, alloc);
             refused.push(crate::engine_head_notes::Refused::whole(task.planned.name, "its crate's impl tables", why));
         };
         // 1. Each task's scope, on this thread.
@@ -943,7 +943,7 @@ impl HeadsStage {
             // No `UnitGraph` task planned, or no names stage: no cell of this command says so,
             // so owed until the plan's inputs are cells (plan row D2).
             for task in tasks.iter() {
-                refuse(task, "this command has no unit graph or no crate's names, so no crate's impl tables", &[], buffer);
+                refuse(task, "this command has no unit graph or no crate's names, so no crate's impl tables", RefusedOn::Owed, buffer);
             }
             return Ok(());
         };
@@ -951,7 +951,7 @@ impl HeadsStage {
         let graph_cell = CellId { of: graph.name, cell: WHOLE };
         let Some(list) = kept.list(&cx, store, &graph, frame)? else {
             for task in tasks.iter() {
-                refuse(task, "the crates' inputs could not be made (names.rs `world`; the `UnitGraph` record's finding says why)", &[graph_cell], buffer);
+                refuse(task, "the crates' inputs could not be made (names.rs `world`; the `UnitGraph` record's finding says why)", RefusedOn::Cells(&[graph_cell]), buffer);
             }
             return Ok(());
         };
@@ -960,7 +960,7 @@ impl HeadsStage {
             Err(why) => {
                 // The heap refused room for the tree table (body_types.rs `lazy_trees`): owed.
                 for task in tasks.iter() {
-                    refuse(task, why, &[], buffer);
+                    refuse(task, why, RefusedOn::Owed, buffer);
                 }
                 return Ok(());
             }
@@ -981,16 +981,16 @@ impl HeadsStage {
             }
             if let Some(&(_, why, ref cells)) = pre_refused.get(pre_refused_cursor).filter(|(at, _, _)| *at == idx) {
                 pre_refused_cursor += 1;
-                refuse(task, why, cells, buffer);
+                refuse(task, why, RefusedOn::Cells(cells), buffer);
                 continue;
             }
             let Ok(found) = by_name.binary_search_by_key(&task.planned.name, |(name, _)| *name) else {
                 // The list is the graph's: a new graph record moves it.
-                refuse(task, "an `ImplBucket` task of a crate the crate list does not hold", &[graph_cell], buffer);
+                refuse(task, "an `ImplBucket` task of a crate the crate list does not hold", RefusedOn::Cells(&[graph_cell]), buffer);
                 continue;
             };
             let Some(&(_, at)) = by_name.get(found) else {
-                refuse(task, "an `ImplBucket` task of a crate the crate list does not hold", &[graph_cell], buffer);
+                refuse(task, "an `ImplBucket` task of a crate the crate list does not hold", RefusedOn::Cells(&[graph_cell]), buffer);
                 continue;
             };
             match scope_by_need_heads(cache, read, &cx, store, snapshot, names, &list, at, at_phase, frame, heap)? {
@@ -998,7 +998,7 @@ impl HeadsStage {
                     let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
                     let own = names.input_of(blaze_drive::key::crate_scope_name(&list.key(at))).map(|input| input.name);
                     let Some(own) = own else {
-                        refuse(task, "its crate has no names record this command (its `Names` task failed)", &cells, buffer);
+                        refuse(task, "its crate has no names record this command (its `Names` task failed)", RefusedOn::Cells(&cells), buffer);
                         continue;
                     };
                     jobs.push(Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells });
@@ -1013,11 +1013,11 @@ impl HeadsStage {
                         Some(cause) => crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's {cause}")),
                         None => "its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)",
                     };
-                    refuse(task, why, &scope_cells(graph.name, &list, at, Some(&scope), at_phase), buffer);
+                    refuse(task, why, RefusedOn::Cells(&scope_cells(graph.name, &list, at, Some(&scope), at_phase)), buffer);
                 }
                 // `scope_by_need_heads` reads the crate's own names record (ABSENT when its task failed)
                 // and the check scope the graph makes: both cells. Its cause printed, typed.
-                Err(cause) => refuse(task, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), &scope_cells(graph.name, &list, at, None, at_phase), buffer),
+                Err(cause) => refuse(task, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), RefusedOn::Cells(&scope_cells(graph.name, &list, at, None, at_phase)), buffer),
             }
         }
         // Source text belongs to its outline under either names-read strategy; only member crates
@@ -1118,24 +1118,24 @@ impl HeadsStage {
                 Ok(Ok(one)) => one,
                 // A pack missing from the shelf or sources store is a machine failure: owed.
                 Ok(Err(why)) if packs.refused().is_some() => {
-                    refuse(task, why, &[], buffer);
+                    refuse(task, why, RefusedOn::Owed, buffer);
                     continue;
                 }
                 // `tables_of` over the scope's records: a refusal of them is a function of the
                 // graph's cell (the packs) and each scope crate's names cell.
                 Ok(Err(why)) => {
-                    refuse(task, why, &job.cells, buffer);
+                    refuse(task, why, RefusedOn::Cells(&job.cells), buffer);
                     continue;
                 }
                 // A panic is not a function of reads: owed, entered again each request (rule 20).
                 Err(work::Panicked) => {
-                    refuse(task, "its impl tables' task panicked; that crate's tables alone failed", &[], buffer);
+                    refuse(task, "its impl tables' task panicked; that crate's tables alone failed", RefusedOn::Owed, buffer);
                     continue;
                 }
             };
             if shelf.put_framed(job.krate, &one.payload).is_err() {
                 // The request's shelf, filled this request (its cap, its order): no cell, so owed.
-                refuse(task, "its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)", &[], buffer);
+                refuse(task, "its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)", RefusedOn::Owed, buffer);
                 continue;
             }
             let mut defines: SVec<'a, (Cell, ContentId)> = SVec::with_capacity_in(one.defines.len() + 1, alloc);
@@ -3640,6 +3640,38 @@ struct WorkedHead<'p> {
 /// moves when the reason does, and when the head is frozen at last.
 const HEAD_FAILED_DOMAIN: &str = "blaze-cli engine heads: a head not frozen";
 
+/// How a head task's refusal stands, as its cause says (blaze-engine engine.rs invariant 7: the
+/// stage says it, the engine never guesses one from a read list's length).
+#[derive(Clone, Copy)]
+enum RefusedOn<'c> {
+    /// A function of these cells (an empty list: of the task's key alone): the row stands until
+    /// one moves (plan row A8).
+    Cells(&'c [CellId]),
+    /// Not a function of anything read: a pack the machine or the home refused, a panic, a stop,
+    /// a table the request had no room for, no unit graph this command. Owed (engine_tasks.rs
+    /// `owe_failed`): entered again by the next request, and no certificate stands on it.
+    Owed,
+}
+
+impl<'c> RefusedOn<'c> {
+    /// `cells`, or owed when `owed`.
+    fn of(cells: &'c [CellId], owed: bool) -> RefusedOn<'c> {
+        if owed { RefusedOn::Owed } else { RefusedOn::Cells(cells) }
+    }
+}
+
+/// A head task's refusal as its row: on `on`'s cells, each as `view` holds it today, or owed.
+fn push_refused<'a>(task: &Task, on: RefusedOn<'_>, view: View<'_, '_>, buffer: &mut Buffer<'a>, alloc: SharedAlloc<'a>) {
+    match on {
+        RefusedOn::Cells(cells) => {
+            let mut reads: SVec<'a, (CellId, ContentId)> = SVec::with_capacity_in(cells.len(), alloc);
+            reads.extend(cells.iter().map(|id| (*id, view.cell(id))));
+            buffer.done.push(crate::engine_tasks::failed_with(task, reads, alloc));
+        }
+        RefusedOn::Owed => crate::engine_tasks::owe_failed(task, buffer, alloc),
+    }
+}
+
 /// A head task that could not freeze a head: why (rule 19), and what it read until then.
 struct HeadFailed<'p> {
     why: &'static str,
@@ -3836,11 +3868,9 @@ impl HeadsStage {
         let refused = &mut self.refused;
         // A refusal with the cells it is a function of, each as the view holds it today (ABSENT
         // where no task defines it), through `failed_with` (sorted, once each): its row stands
-        // until one moves (plan row A8). None: owed, said at each such call.
-        let mut refuse = |task: &Task, why: &'static str, cells: &[CellId], buffer: &mut Buffer<'a>| {
-            let mut reads: SVec<'a, (CellId, ContentId)> = SVec::with_capacity_in(cells.len(), alloc);
-            reads.extend(cells.iter().map(|id| (*id, view.cell(id))));
-            buffer.done.push(crate::engine_tasks::failed_with(task, reads, alloc));
+        // until one moves (plan row A8), or owed ([`RefusedOn::Owed`]), said at each such call.
+        let mut refuse = |task: &Task, why: &'static str, on: RefusedOn<'_>, buffer: &mut Buffer<'a>| {
+            push_refused(task, on, view, buffer, alloc);
             // The whole task failed: named by the file its entry is in.
             let file = handles
                 .outlined
@@ -3858,7 +3888,7 @@ impl HeadsStage {
             // No `UnitGraph` task planned, or no names stage: no cell of this command says so,
             // so owed until the plan's inputs are cells (plan row D2).
             for task in tasks.iter() {
-                refuse(task, "this command has no unit graph or no crate's names, so no head", &[], buffer);
+                refuse(task, "this command has no unit graph or no crate's names, so no head", RefusedOn::Owed, buffer);
             }
             return Ok(SVec::new_in(at_phase));
         };
@@ -3866,7 +3896,7 @@ impl HeadsStage {
         let graph_cell = CellId { of: graph.name, cell: WHOLE };
         let Some(list) = kept.list(cx, store, &graph, frame)? else {
             for task in tasks.iter() {
-                refuse(task, "the crates' inputs could not be made (names.rs `world`; the `UnitGraph` record's finding says why)", &[graph_cell], buffer);
+                refuse(task, "the crates' inputs could not be made (names.rs `world`; the `UnitGraph` record's finding says why)", RefusedOn::Cells(&[graph_cell]), buffer);
             }
             return Ok(SVec::new_in(at_phase));
         };
@@ -3875,7 +3905,7 @@ impl HeadsStage {
             Err(why) => {
                 // The heap refused room for the tree table (body_types.rs `lazy_trees`): owed.
                 for task in tasks.iter() {
-                    refuse(task, why, &[], buffer);
+                    refuse(task, why, RefusedOn::Owed, buffer);
                 }
                 return Ok(SVec::new_in(at_phase));
             }
@@ -4234,7 +4264,7 @@ impl HeadsStage {
                             unread.unwrap_or("of no cause kept (engine_heads.rs `run_items` keeps the first)")
                         ),
                     );
-                    refuse(task, why, no_member, buffer);
+                    refuse(task, why, RefusedOn::Cells(no_member), buffer);
                 }
                 // Its member's names cell, each scope crate's that had records, and the one the
                 // scope was cut at, read ABSENT: its task that comes, or its fix, moves the row.
@@ -4242,7 +4272,7 @@ impl HeadsStage {
                 (Some(at), None) => {
                     if let Some(job) = jobs.get(at) {
                         let why = job.cut_words.unwrap_or("its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)");
-                        refuse(task, why, &job.cells, buffer);
+                        refuse(task, why, RefusedOn::Cells(&job.cells), buffer);
                     }
                 }
                 // Frozen under each whole unit; a unit whose scope lacks a names record defines
@@ -4680,20 +4710,19 @@ impl HeadsStage {
             // One unit's failure fails the task whole: its row is refused on the union of what
             // each failing unit read (owed when one panicked).
             if let Some((why, cells, owed)) = made.failed {
-                let cells: &[CellId] = if owed { &[] } else { &cells };
-                refuse(&task, why, cells, buffer);
+                refuse(&task, why, RefusedOn::of(&cells, owed), buffer);
                 continue;
             }
             // Each whole holding unit ran it and none failed, so one froze it (`heads_of` makes
             // one result a task); none is a bug of this function, said by name (rule 3).
             let Some(one) = made.first else {
-                refuse(&task, "no unit that holds its file froze it, and none failed (engine_heads.rs `run_items`)", &made.reads, buffer);
+                refuse(&task, "no unit that holds its file froze it, and none failed (engine_heads.rs `run_items`)", RefusedOn::Cells(&made.reads), buffer);
                 continue;
             };
             // Its record's payload: the runs, then the run facts ([`ctor_facts`]).
             let mut payload = one.payload;
             if let Err(why) = ctor_facts(one.ctors, one.adt_failed, &mut payload, at_phase) {
-                refuse(&task, why, &made.reads, buffer);
+                refuse(&task, why, RefusedOn::Cells(&made.reads), buffer);
                 continue;
             }
             let mut defines: SVec<'a, (Cell, ContentId)> = SVec::with_capacity_in(one.defines.len(), alloc);

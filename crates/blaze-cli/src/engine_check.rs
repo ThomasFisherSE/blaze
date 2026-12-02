@@ -6622,12 +6622,23 @@ where
         // the lines record.
         (None, Stage::Names) => match rq.names.as_mut() {
             Some(stage) => stage.run_phase(cx, &mut *store, &mut *read, engine.view(), rq.handles, &entered[..], &mut rq.buffers[0], &mut *rq.times, alloc, frame)?,
-            None => rq.buffers[0].done.extend(entered.iter().map(|task| crate::engine_tasks::failed(task, alloc))),
+            // No names stage (no unit graph this command): no stage ran the work, so no fact of
+            // it is kept; owed (engine_tasks.rs `owe_failed`).
+            None => {
+                for task in entered.iter() {
+                    crate::engine_tasks::owe_failed(task, &mut rq.buffers[0], alloc);
+                }
+            }
         },
         (None, Stage::Bodies) => return bodies_phase(rq, engine, store, read, records, last_lines, stored, files, &entered[..], at_phase).map(Some),
         // PHASE-MEM-DEBT(Scripts): as Names': `ScriptsStage::results` on the request frame and
         // the process heap, kept to the command's end; to take `at_phase`.
-        (None, Stage::Scripts) => rq.buffers[0].done.extend(entered.iter().map(|task| crate::engine_tasks::failed(task, alloc))),
+        // Scripts run only pipelined with names (`mixed`): entered here, none ran; owed.
+        (None, Stage::Scripts) => {
+            for task in entered.iter() {
+                crate::engine_tasks::owe_failed(task, &mut rq.buffers[0], alloc);
+            }
+        }
         (None, Stage::Heads) => heads_phase(rq, engine, store, read, &entered[..], at_phase, heads_snap, heads_lazy, heads_once)?,
         // PHASE-MEM-DEBT(Lints): `LintsStage::made` on the process heap, kept to the command's
         // end for the put and the print; to take `at_phase`.
@@ -8643,7 +8654,7 @@ fn profile_text<'f>(ran: &[(Phase, u32, u32)], report: &blaze_engine::Report, be
 /// each a cell of an earlier wave), or its failure.
 fn publish<'a>(discovered: &crate::engine_units::Discovered<'_>, task: &Task, alloc: SharedAlloc<'a>) -> Done<'a> {
     let Some(Ok(record)) = discovered.get(task.planned.name).map(|one| one.made.as_ref()) else {
-        return crate::engine_tasks::failed(task, alloc);
+        return crate::engine_tasks::failed_without_reads(task, alloc);
     };
     let mut defines = SVec::new_in(alloc);
     defines.push((WHOLE, record.out));
@@ -8653,7 +8664,7 @@ fn publish<'a>(discovered: &crate::engine_units::Discovered<'_>, task: &Task, al
     if task.planned.name == Name::unit_graph() {
         let cells = record.payload_bytes().ok().map(|payload| crate::engine_units::crate_cells(payload, record.out, &mut defines));
         if !matches!(cells, Some(Ok(()))) {
-            return crate::engine_tasks::failed(task, alloc);
+            return crate::engine_tasks::failed_without_reads(task, alloc);
         }
         defines.sort_unstable_by_key(|(cell, _)| *cell);
     }

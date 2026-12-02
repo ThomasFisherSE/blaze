@@ -7394,7 +7394,7 @@ impl Outcome {
     /// any read): a failed row on no read would stand on nothing (rule 3).
     pub(crate) fn failed<'a>(task: &Task, reads: SVec<'a, (CellId, ContentId)>, alloc: SharedAlloc<'a>) -> (Done<'a>, Stands) {
         let stands = if reads.is_empty() { Stands::OwedNextRequest } else { Stands::ByReads };
-        (Done { reads, ..crate::engine_tasks::failed(task, alloc) }, stands)
+        (Done { reads, ..crate::engine_tasks::failed_without_reads(task, alloc) }, stands)
     }
 
     /// A failed row on no read: owed to the next request (a panic, a frame's limit).

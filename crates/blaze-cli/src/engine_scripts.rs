@@ -1413,7 +1413,7 @@ impl<'f> ScriptsStage<'f> {
                     }
                     if owed {
                         buffer.owed.push(name);
-                        crate::engine_tasks::failed(task, alloc)
+                        crate::engine_tasks::failed_without_reads(task, alloc)
                     } else {
                         // What its failure saw (plan row A8): every record its plan handed it,
                         // with the out it had, and each of its plan's reads that failed this

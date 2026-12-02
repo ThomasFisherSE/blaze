@@ -598,7 +598,9 @@ impl LintsStage {
                         made.push(one);
                     }
                     Err(why) => {
-                        buffer.done.push(crate::engine_tasks::failed(task, alloc));
+                        // A lint task that did not run is no finding of its file (a read that
+                        // failed, a file changed under it, a panic, no frame): owed, entered again.
+                        crate::engine_tasks::owe_failed(task, buffer, alloc);
                         refused.push((task.planned.name, why));
                     }
                 }
@@ -622,7 +624,7 @@ impl LintsStage {
                             made.push(one);
                         }
                         Err(why) => {
-                            buffer.done.push(crate::engine_tasks::failed(task, alloc));
+                            crate::engine_tasks::owe_failed(task, buffer, alloc);
                             refused.push((task.planned.name, why));
                         }
                     }
@@ -703,7 +705,7 @@ impl LintsStage {
                             made.push(one);
                         }
                         Err(why) => {
-                            buffer.done.push(crate::engine_tasks::failed(task, alloc));
+                            crate::engine_tasks::owe_failed(task, buffer, alloc);
                             refused.push((task.planned.name, why));
                         }
                     }
@@ -862,6 +864,7 @@ pub(crate) enum UnitKept {
 impl LintsStage {
     /// One file's entered `Lint` task for the `Ready` driver (D187), run directly on a `Ready`
     /// worker concurrently with `BodyCheck`: returns the engine row and what the request keeps.
+    /// A [`UnitKept::Refused`] row is owed, as on the phase path (engine_ready_check.rs `LintKind`).
     pub(crate) fn lint_one<'a>(&self, cx: &Cx, root: &Dir<ReadWrite>, file: usize, one: &Outlined<'_>, task: &Task, alloc: SharedAlloc<'a>) -> (Done<'a>, UnitKept) {
         let outlined = core::slice::from_ref(one);
         let mut local_counts = LintCounts::default();
@@ -883,7 +886,7 @@ impl LintsStage {
         self.counts.add(&local_counts);
         match ran {
             Ok((done, kept)) => (done, UnitKept::Made(kept)),
-            Err(why) => (crate::engine_tasks::failed(task, alloc), UnitKept::Refused(task.planned.name, why)),
+            Err(why) => (crate::engine_tasks::failed_without_reads(task, alloc), UnitKept::Refused(task.planned.name, why)),
         }
     }
 

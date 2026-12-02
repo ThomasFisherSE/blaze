@@ -279,7 +279,7 @@ pub(crate) fn resolve_with_prepares(
     prepares: Option<&SharedPrepares>,
     frame: &Frame,
 ) -> (Resolution, super::metered::ScopeBytes) {
-    let failed_with = |words| failed_scope(words, job.kept);
+    let failed_with = |words| owed_scope(words, job.kept);
     // Each macro call's working memory, beside the crate's frame (blaze-scope task/fill.rs
     // `Par::call_scratch`): reserved here, committed as used, rolled back after each call and
     // dropped with this resolve (its blocks back to the chunk cache). A frame that cannot be
@@ -480,8 +480,11 @@ impl Par for FilePar<'_> {
 /// reserved, committed as used. Past it the call's allocation fails as a crate frame's does.
 pub(crate) const CALL_SCRATCH: usize = 4 << 30;
 
-/// A crate whose resolution failed before or around its solve, `words` saying why.
-fn failed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolution {
+/// A crate whose resolution the machine or the home stopped before or around its solve (a pack
+/// not opened, a frame not reserved, a record the store did not open again), `words` saying
+/// why: no fact of its text or reads, so owed (`Resolved::owed`), entered again by the next
+/// request and never certified. A failure of what it read is the solve's own, in its findings.
+fn owed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolution {
     Resolution::Made {
         resolved: Resolved {
             out: crate::work::failed_out(),
@@ -492,6 +495,7 @@ fn failed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolut
             findings: blaze_own::Vec::new_in(kept),
             left_package: blaze_own::Vec::new_in(Global),
             failed: Some(words),
+            owed: true,
             failed_calls: blaze_own::Vec::new_in(Global),
             module_missing: blaze_own::Vec::new_in(kept),
             test_marks: blaze_own::Vec::new_in(Global),
@@ -641,7 +645,7 @@ fn resolve_metered(
     frame: &Frame,
     metered: &super::metered::Metered<'_>,
 ) -> Resolution {
-    let failed_with = |words| failed_scope(words, job.kept);
+    let failed_with = |words| owed_scope(words, job.kept);
     let cx = cx.span("crate scope: resolve one crate's names");
     let par_workers = usize::try_from(job.workers.get().min(cx.workers())).unwrap_or(1);
     // Declared BEFORE `erased` and `texts` so its backing `Root` outlives `'a` (every
@@ -860,7 +864,7 @@ fn resolve_metered(
         }
         None => crate::work::failed_out(),
     };
-    Resolution::Made { resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, failed_calls, module_missing, test_marks, expansions }, ok, unresolved, oracle }
+    Resolution::Made { resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, owed: false, failed_calls, module_missing, test_marks, expansions }, ok, unresolved, oracle }
 }
 
 /// The crate's comparison, owned on `kept`: its counts, and a line for each disagreement its
@@ -1095,6 +1099,7 @@ mod tests {
             findings: blaze_own::Vec::new_in(blaze_own::testing::heap().shared()),
             left_package: blaze_own::Vec::new_in(Global),
             failed: None,
+            owed: false,
             failed_calls: blaze_own::Vec::new_in(Global),
             module_missing: blaze_own::Vec::new_in(blaze_own::testing::heap().shared()),
             test_marks: blaze_own::Vec::new_in(Global),

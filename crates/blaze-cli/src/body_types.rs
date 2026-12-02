@@ -615,6 +615,10 @@ impl<'f> SyncLazyTrees<'f> {
     }
 
     pub(crate) fn refused(&self) -> Option<&'static str> {
+        #[cfg(test)]
+        if pack_home_fault::take() {
+            return Some("tree 0 of the crate list, `<home>/.blaze/v2/toolchain`: no driver over the home: io_uring_setup failed with ENOMEM (planted: body_types.rs `pack_home_fault`)");
+        }
         self.refused.get().copied()
     }
 
@@ -727,6 +731,38 @@ fn map_pack_in_dir(
         return Err(kept(bstd::mem::format_in!(scratch, "{at} holds other files than the ones the crate list's world read (its listing's BLAKE3 differs)").as_str()));
     }
     Ok(view)
+}
+
+/// The tests' machine fault (engine_owed_machine_tests.rs): while `refuse` is set, the command's
+/// packs answer refused ([`SyncLazyTrees::refused`]), as when a pack folder of the home was not
+/// opened on a host where the second driver over the home cannot start (`io_uring_setup`
+/// failing with ENOMEM under memory fragmentation: bstd fs.rs `HomeWhy::Open`), and each task
+/// that asks after its run fails for it. The simulation's home shares the checkout's one driver
+/// and its checks open no pack of the home, so only a plant can refuse it here.
+#[cfg(test)]
+pub(crate) mod pack_home_fault {
+    std::thread_local! {
+        static REFUSE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static REFUSED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Refuse (or open again) the home's pack folder from now on, on this thread.
+    pub(crate) fn set(refuse: bool) {
+        REFUSE.set(refuse);
+    }
+
+    /// How many opens were refused on this thread so far.
+    pub(crate) fn refused() -> u32 {
+        REFUSED.get()
+    }
+
+    pub(super) fn take() -> bool {
+        let refuse = REFUSE.get();
+        if refuse {
+            REFUSED.set(REFUSED.get().saturating_add(1));
+        }
+        refuse
+    }
 }
 
 fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, folder: &str, at: &str, scratch: &Frame) -> Result<Dir<ReadOnly>, PackRefusal> {
