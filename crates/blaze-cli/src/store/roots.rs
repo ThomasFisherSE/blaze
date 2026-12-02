@@ -16,7 +16,10 @@
 //!   [`ProgramRoot`] (made from the list's name), so a program that reached 100,000 code
 //!   records costs a root of one key; renewed by a run of that program from any checkout, let
 //!   go of when no checkout runs it for blaze-cas `ROOT_LIFE_NS`. It names the certificate's
-//!   run tables too (`run_ids`, `run_names`: [`start_list::Today::tables`]).
+//!   run tables too (`run_ids`, `run_names`: [`start_list::Today::tables`]). The index a run
+//!   replaces moves to one of [`PROGRAM_GENERATIONS`]` - 1` earlier-generation roots
+//!   ([`RootName::program_generation`]), so an edit reverted (or a branch switched back to)
+//!   within that many runs finds its code by key, as the check finds its answers.
 //! - [`Toolchain`]: the toolchain's records for every project on it, by the root `tool.<id>`
 //!   ([`keep_toolchain`]): std's compiled code (`CodeClass::Toolchain` writes), and from the
 //!   engine's answer std's names records with the expansion records beside them; renewed by
@@ -132,6 +135,17 @@ impl RootName {
         RootName::of(b"code.", &list.id().0)
     }
 
+    /// Earlier-generation root `slot` (`1..PROGRAM_GENERATIONS`) of the program root of `list`:
+    /// `back.` and the 64 hex of the list name's key and the slot, hashed. It names an index a
+    /// later run of the program replaced ([`keep_program`]); a slot is reused for the next
+    /// replaced index once it is the slot set longest ago.
+    pub(crate) fn program_generation(list: &start_list::ListName, slot: u8) -> RootName {
+        let mut parts = [0u8; 33];
+        parts[..32].copy_from_slice(&list.id().0);
+        parts[32] = slot;
+        RootName::of(b"back.", &blaze_ids::ContentId::of(PROGRAM_GENERATION_DOMAIN, &parts).0)
+    }
+
     /// The toolchain root of `toolchain`: `tool.` and the 64 hex of its id. Every project on one
     /// toolchain shares it, so std's compiled code made for one is found by the next.
     pub(crate) fn toolchain(toolchain: ToolchainId) -> RootName {
@@ -209,7 +223,34 @@ pub(crate) struct ProgramKept {
 /// `today.name` ([`RootName::program`]) for blaze-cas `ROOT_LIFE_NS` (renewed by each run that
 /// names it again). Called once a run, after the list is written and before the commit after
 /// the answer: the index, the root and the run's records ride that one flip.
+///
+/// The index the program root named before, when it is another, is moved to an
+/// earlier-generation root ([`keep_earlier_generation`]): a code record is keyed from text, so
+/// the text of an earlier run (an edit undone, a branch switched back to) keys the records that
+/// run made, and they are found again rather than made again while one of the
+/// [`PROGRAM_GENERATIONS`] roots still names them.
 pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_list::Today, list: Option<&[u8]>, walked: &[CasKey]) -> Result<(Rooted<Program>, ProgramKept), RootError> {
+    keep_program_planted(lent, today, list, walked, Plant::None)
+}
+
+/// A planted bug of [`keep_program`], for the reach tests' controls (rule 23).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plant {
+    None,
+    /// The program root's index is replaced and no earlier-generation root names it: a run
+    /// after an edit undone makes its code again once a cleanup swept it.
+    #[cfg(test)]
+    NoEarlierGenerations,
+}
+
+/// [`keep_program`] with `plant`.
+pub(crate) fn keep_program_planted<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    today: &start_list::Today,
+    list: Option<&[u8]>,
+    walked: &[CasKey],
+    plant: Plant,
+) -> Result<(Rooted<Program>, ProgramKept), RootError> {
     let root = RootName::program(&today.name);
     let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(walked.len() + 64, *lent.alloc());
     keys.extend_from_slice(walked);
@@ -221,8 +262,66 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
     // The index sorts and dedups (blaze-cas `Plain::index`); its cap is the store's refusal.
     let store = |why| RootError::Store { class: Program::WHAT, root, why };
     let index = lent.index(&keys).map_err(store)?;
+    if plant == Plant::None
+        && let Some(held) = lent.root_named(root.as_str())
+    {
+        let not_indexed = |key| RootError::NotIndexed { class: Program::WHAT, root, key };
+        let Some(record) = lent.get(&held).map_err(store)? else { return Err(not_indexed(held)) };
+        if reach_of(record.tag) != TagReach::Indexes {
+            return Err(not_indexed(held));
+        }
+        let mut replaced: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+        replaced.extend(record.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))).filter(|&it| it != index));
+        for earlier in replaced {
+            keep_earlier_generation(lent, &today.name, earlier)?;
+        }
+    }
     let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
     Ok((Rooted::new(at), kept))
+}
+
+/// How many generations of a program's code are kept: the program root's (this run's) and
+/// `PROGRAM_GENERATIONS - 1` earlier-generation roots, each naming one index a later run
+/// replaced ([`keep_program`]). Eight runs back is past an edit undone, a few edits tried and
+/// reverted, or a branch switched away from and back. Each costs its index (32 bytes a key the
+/// run reached) and the records only it names; a whole store's records stay under its byte cap
+/// (blaze-cas `Liveness::Reached`) whatever this is.
+pub(crate) const PROGRAM_GENERATIONS: u8 = 8;
+
+const PROGRAM_GENERATION_DOMAIN: &str = "blaze program root generation";
+
+/// `earlier`, an index the program root of `list` named before this run, named by one of its
+/// earlier-generation roots for [`ROOT_LIFE_NS`]: nothing when a slot names it already, else
+/// the first slot naming nothing or, when every slot names something, the one set longest ago
+/// (the soonest to expire: every slot is set for the same life and never renewed).
+fn keep_earlier_generation<D: Driver>(lent: &Lent<D, StoreAlloc>, list: &start_list::ListName, earlier: CasKey) -> Result<(), RootError> {
+    const { assert!(PROGRAM_GENERATIONS > 1, "a program keeps at least one earlier generation") };
+    let roots = lent.roots_expiring();
+    let (mut empty, mut oldest): (Option<RootName>, Option<(RootName, u64)>) = (None, None);
+    for slot in 1..PROGRAM_GENERATIONS {
+        let name = RootName::program_generation(list, slot);
+        let Some(&(_, key, expires)) = roots.iter().find(|(it, _, _)| it.as_str() == name.as_str()) else {
+            empty.get_or_insert(name);
+            continue;
+        };
+        let store = |why| RootError::Store { class: Program::WHAT, root: name, why };
+        let not_indexed = |key| RootError::NotIndexed { class: Program::WHAT, root: name, key };
+        let Some(record) = lent.get(&key).map_err(store)? else { return Err(not_indexed(key)) };
+        if reach_of(record.tag) != TagReach::Indexes {
+            return Err(not_indexed(key));
+        }
+        if record.bytes.chunks_exact(32).any(|it| it == earlier.0.0.as_slice()) {
+            return Ok(());
+        }
+        if oldest.is_none_or(|(_, at)| expires < at) {
+            oldest = Some((name, expires));
+        }
+    }
+    // Every slot was looked at: one names nothing, or the oldest of the full set is taken.
+    let Some(name) = empty.or(oldest.map(|(it, _)| it)) else { return Ok(()) };
+    let store = |why| RootError::Store { class: Program::WHAT, root: name, why };
+    lent.root_through(name.as_str(), &[earlier], ROOT_LIFE_NS).map_err(store)?;
+    Ok(())
 }
 
 /// Renews an existing program root's lease in O(1) without overwriting or unrooting any of its
