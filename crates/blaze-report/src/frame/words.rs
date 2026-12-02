@@ -572,9 +572,9 @@ pub const WORDINGS: &[Wording] = &[
         kind: Kind::Error,
     },
     // An input of the checkout that changes what cargo does and that blaze does not apply: the
-    // toolchain file, a cargo config key but the two `rustflags`, a profile's
-    // `debug-assertions = false` (blaze-cli units.rs `INPUT_NOT_APPLIED`): the file, the setting
-    // as written, and what blaze does instead.
+    // toolchain file, a cargo config key but the two `rustflags`, a `debug-assertions` of a
+    // profile other than `dev` and `release` or of an override (blaze-cli units.rs
+    // `INPUT_NOT_APPLIED`): the file, the setting as written, and what blaze does instead.
     Wording {
         area: Area::Cli,
         number: 50,

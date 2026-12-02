@@ -209,9 +209,6 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
             return false;
         }
     }
-    if !has_unit_atom("debug_assertions", None) {
-        return false;
-    }
     if test && !has_unit_atom("test", None) {
         return false;
     }
@@ -223,8 +220,7 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
     for atom in unit.cfg.iter() {
         let name = atom.name.as_str();
         let val = atom.value.as_deref();
-        let expected = (name == "debug_assertions" && val.is_none())
-            || (test && name == "test" && val.is_none())
+        let expected = (test && name == "test" && val.is_none())
             || (proc_macro && name == "proc_macro" && val.is_none())
             || (unwinds && name == crate::resolve::PANIC_KEY && val == Some("unwind"))
             || (name == "feature"

@@ -284,8 +284,10 @@ fn lock_text(world: &[P]) -> StdString {
     out
 }
 
+/// The target of the `dev` profile: `debug_assertions` is the profile's atom (rule 13).
 fn mac() -> TargetDesc<'static> {
     let mut cfg = Vec::new_in(a());
+    cfg.push(CfgAtom::flag("debug_assertions", a()));
     cfg.push(CfgAtom::flag("unix", a()));
     cfg.push(CfgAtom::pair("target_os", "macos", a()));
     cfg.push(CfgAtom::pair("target_arch", "aarch64", a()));
@@ -294,6 +296,7 @@ fn mac() -> TargetDesc<'static> {
 
 fn windows() -> TargetDesc<'static> {
     let mut cfg = Vec::new_in(a());
+    cfg.push(CfgAtom::flag("debug_assertions", a()));
     cfg.push(CfgAtom::flag("windows", a()));
     cfg.push(CfgAtom::pair("target_os", "windows", a()));
     cfg.push(CfgAtom::pair("target_arch", "x86_64", a()));
@@ -1088,6 +1091,23 @@ fn unit_cfgs() {
     // The library unit is not a test. It keeps what the profile's desc says: no `test`, and no
     // panic atom, since `mac()` lists none.
     assert!(!text(0).contains(&"test".to_owned()));
+    // `debug_assertions` is the profile's: a desc of a profile with `debug-assertions = false`
+    // (`release`) gives no unit the atom, the test harness included, and the record of that
+    // graph reads back (record.rs `cfg_is`). CONTROL: under `mac()` (`dev`) both have it, above.
+    // Before, `unit_cfg` put it in every unit, `build --release` included.
+    let mut release = mac();
+    release.cfg.retain(|atom| atom.name.as_str() != "debug_assertions");
+    let released = match solve(&world, &Opts { tests: true, target: release.clone(), ..opts(Resolver::V2) }) {
+        Ok(g) => g,
+        Err(e) => panic!("{e}"),
+    };
+    for unit in released.units.iter() {
+        assert!(!unit.cfg.iter().any(|atom| atom.name.as_str() == "debug_assertions"), "{:?}: {:?}", unit.kind, unit.cfg);
+    }
+    let bytes = record::encode(&released, &release, &mac(), a()).expect("the release graph's cfg is its desc's");
+    let decoded = record::decode(&bytes, a()).expect("the release graph's record reads back");
+    assert_eq!(decoded.graph.units.len(), released.units.len());
+    assert!(text(0).contains(&"debug_assertions".to_owned()), "the dev graph's library has it");
     assert!(!text(0).iter().any(|atom| atom.starts_with("panic")), "a non-test unit's panic is the profile's: {:?}", text(0));
 }
 
