@@ -142,3 +142,10 @@ Format for new entries:
 - **Kind**: `strictness/lint`
 - **Friction / Bug**: The x86-64 Sota tier emits `lzcnt`, `tzcnt` and `popcnt` when `Machine::BMI2` is set, but those are the LZCNT, BMI1 and POPCNT features, not BMI2; no machine sets the bit today, so the mismatch is latent until one does.
 - **Request**: A feature bit per CPUID feature the emitters test (or one `X86Level` type, v1 to v4, that names what each level implies), and each instruction's encoder takes the proof of its own feature.
+
+### 2026-12-02 — An emitter reads an operand from the raw `data` column of the wrong layout
+
+- **Area**: `crates/blaze-emit/src/sota/x86_64.rs` (and the other Sota emitters reading `view.data`/`view.extra` raw)
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: A unary op's `data` word is its operand; a binary op's is where its operands are in `extra`. The x86-64 Sota tier's i128 classification read an overflow op's operand type from `data`, so an `i8` `uadd_overflow` was made as an `i128` one whenever that index named an `i128` value: a miscompile only a random program found (blaze-emit `sim-kept.tapes`). blaze-lir already has the typed reader, `View::operands(inst)`, which the Reference tiers use and the Sota emitters bypass.
+- **Request**: A lint refuses `view.data`/`view.extra` indexing outside blaze-lir's own layout code, so an emitter reads operands through `View::operands` (whose accessors are per layout), never by hand.
