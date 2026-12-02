@@ -72,8 +72,9 @@ pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut CodeRecord<
     unwind::fill(record, Frame::PLAIN, &rows.rows).map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })
 }
 
-/// Calls `f` with each block `at`, a terminator, leads to by an ordinary edge.
-fn successors(view: &blaze_lir::View<'_>, at: usize, mut f: impl FnMut(Block)) {
+/// Calls `f` with each block `at`, a terminator, leads to by an ordinary edge (both Reference
+/// passes' cleanup code, pass_x64.rs too).
+pub(crate) fn successors(view: &blaze_lir::View<'_>, at: usize, mut f: impl FnMut(Block)) {
     let mut o = view.operands(at);
     match view.op(at) {
         Op::Jump => f(o.target().block),
