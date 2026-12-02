@@ -2680,6 +2680,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.work.mem.copy(ps, pd, total)?;
                 Ok(Val::Zst)
             }
+            // `simd_splat::<V, T>(x)`: every lane of the vector `V` holds `x` (`Simd::splat`,
+            // `Simd::ZERO`; x86-64's SSE2 group of hashbrown reads one in a constant). The lanes
+            // are `x`'s size; a vector whose lane count is not a power of two is padded to one,
+            // and the padding lanes take `x` too (padding is any bytes).
+            Intrinsic::Simd(blaze_build::intrinsics::simd::SimdOp::Splat) => {
+                let (x, lane_ty) = *vals.first().ok_or(malformed("`simd_splat` with no lane value"))?;
+                let lane = self.tyinfo(lane_ty)?;
+                let vector = self.tyinfo(rt)?;
+                if lane.size == 0 || !vector.size.is_multiple_of(lane.size) {
+                    return Err(malformed("a `simd_splat` vector that is not a whole number of its lanes"));
+                }
+                let p = self.temp_i(vector)?;
+                for k in 0..vector.size / lane.size {
+                    self.store_i(Place::of(p.at(k * lane.size)), lane, x)?;
+                }
+                self.load_i(Place::of(p), vector)
+            }
             // A row of the table the evaluator does not compute: refused by its name.
             other => Err(unsupported(other.entry().name)),
         }
