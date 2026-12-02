@@ -177,9 +177,11 @@ Each is a known stop between today and a large Bevy workspace building and runni
 2. **Proc-macro span positions.** `bsn!` asks `Span::call_site()` for its file, line and column,
    and blaze refuses. Since `patch/macro-module-failure-blocks-callers`, one refused macro call
    in a dependency blocks everything downstream of it.
-3. **Native objects in an x86-64 program.** An x86-64 native image holds shared libraries only;
-   an object with text, fixups or TLS is refused by name. `blake3`, `ring` and `aws-lc-sys` need
-   it.
+3. **Native objects in a real program.** C and assembly objects link and run in small
+   fixtures (constructors, `__thread`, archives, `-lz`, `dlopen`). Not yet shown on a real
+   crate: `blake3` waits on x86-64 `asm!`, and `ring` and `aws-lc` were not re-run after the
+   last fixes. Missing: gc-sections, `__start_`/`__stop_` symbols, RUNPATH, versioned imports,
+   IFUNC, and a build script's `rustc-link-search` folders for shared libraries.
 4. **Speed.** The x86-64 Sota tier is wired in, but `blaze run` emits every body at the Fast
    profile with no mid-end and no inlining, and nothing promotes hot code: a warm numeric loop
    ran about 50x slower than `cargo --release` (measured 2026-12-02). `build --release`
@@ -251,6 +253,10 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/lir-eval-atomics` (on `linux-libm`) | The LIR evaluator runs atomics (single-threaded), so differential tests cover them. | yes | `blaze-lir` 386 |
 | `patch/lir-add-self-i1` (on `lir-eval-atomics`) | **A mid-end miscompile shared with arm64:** `add x, x` was rewritten to `shl x, 1`, which is wrong at `i1`. | yes | `blaze-lir` 387 |
 | `patch/x86-sota-records` (on `lir-add-self-i1`) | The x86-64 Sota tier makes records: about 93% of reached bodies (1,286 of 19,652 still go to the Reference tier, 90% of those for `i128`). Sota first, Reference per function when it refuses, as on arm64. | yes | `blaze-emit` 334; `sota_x64_run_tests` 20/20 incl. 1,878 random programs against the evaluator |
+| `patch/x86-native-objects` (on `linux-libm`) | An x86-64 native image held shared libraries only. x86-64 objects are now read, laid out and exported: the `R_X86_64_*` relocations real C and assembly use, the TLS models, `.init_array` priority order. Local-exec TLS, 32-bit absolute relocations and IFUNC are refused by name. | yes | `blaze-native` `layout_x86_64`; `blaze-export` `x86_64_native_run` |
+| `patch/native-fini-array` (on `x86-native-objects`) | `.fini_array` was refused (`aws-lc`'s archive has one). ELF now runs it at exit and at `dlclose`. | yes | `x86_64_native_fini` |
+| `patch/linux-library-sonames` (on `linux-libm` + `elf-shared-reader`) | `-l<name>` outside glibc's table was refused. The soname is read from the library and is part of the image key. Only the host's default library folders are searched. | yes | `link_inputs`; `engine_native` |
+| `patch/c-assembler-helper` (on `linux-libm`) | A `.S` compile in the C sandbox was refused, because clang starts its assembler as a helper process. | yes | end to end only: its unit test was not run |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
