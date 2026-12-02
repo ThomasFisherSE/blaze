@@ -33,6 +33,9 @@ blaze-surface.workspace = true
 blaze-pins.workspace = true
 # `c_tasks_probe`: pins/answers/clang.json read with the no_std pull reader (no tree built).
 blaze-json.workspace = true
+# `probe_link`: a link probe's libraries read as a linker reads them (`elf_dyn`, `ld_script`,
+# `ar::symbol_index`), sans-IO.
+blaze-native.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()` in the tests and the census; `testing::heap()`, a test's root allocator (D102).

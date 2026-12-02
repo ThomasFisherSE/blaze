@@ -35,26 +35,26 @@ use crate::object::{
 /// `ELFMAG`.
 pub(crate) const MAGIC_BYTES: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-const EV_CURRENT: u8 = 1;
+pub(crate) const ELFCLASS64: u8 = 2;
+pub(crate) const ELFDATA2LSB: u8 = 1;
+pub(crate) const EV_CURRENT: u8 = 1;
 const ET_REL: u16 = 1;
 const EM_AARCH64: u16 = 183;
 
-const SHDR_LEN: usize = 64;
-const SYM_LEN: usize = 24;
+pub(crate) const SHDR_LEN: usize = 64;
+pub(crate) const SYM_LEN: usize = 24;
 const RELA_LEN: usize = 24;
 
 const SHT_NULL: u32 = 0;
 const SHT_SYMTAB: u32 = 2;
-const SHT_STRTAB: u32 = 3;
+pub(crate) const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_HASH: u32 = 5;
-const SHT_DYNAMIC: u32 = 6;
+pub(crate) const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_SHLIB: u32 = 10;
-const SHT_DYNSYM: u32 = 11;
+pub(crate) const SHT_DYNSYM: u32 = 11;
 const SHT_INIT_ARRAY: u32 = 14;
 const SHT_FINI_ARRAY: u32 = 15;
 const SHT_GROUP: u32 = 17;
@@ -66,19 +66,19 @@ const SHF_COMPRESSED: u64 = 0x800;
 
 const GRP_COMDAT: u32 = 0x1;
 
-const SHN_UNDEF: u16 = 0;
+pub(crate) const SHN_UNDEF: u16 = 0;
 const SHN_LORESERVE: u16 = 0xff00;
 const SHN_ABS: u16 = 0xfff1;
 const SHN_COMMON: u16 = 0xfff2;
 const SHN_XINDEX: u16 = 0xffff;
 
 const STB_LOCAL: u8 = 0;
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
-const STT_SECTION: u8 = 3;
+pub(crate) const STB_GLOBAL: u8 = 1;
+pub(crate) const STB_WEAK: u8 = 2;
+pub(crate) const STT_SECTION: u8 = 3;
 const STT_GNU_IFUNC: u8 = 10;
-const STV_INTERNAL: u8 = 1;
-const STV_HIDDEN: u8 = 2;
+pub(crate) const STV_INTERNAL: u8 = 1;
+pub(crate) const STV_HIDDEN: u8 = 2;
 
 const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_ABS32: u32 = 258;
@@ -108,16 +108,16 @@ const R_AARCH64_TLSDESC_CALL: u32 = 569;
 
 /// One `Elf64_Shdr`, the fields the reader uses, with where it stands.
 #[derive(Clone, Copy)]
-struct Shdr {
-    name: u32,
-    kind: u32,
+pub(crate) struct Shdr {
+    pub(crate) name: u32,
+    pub(crate) kind: u32,
     flags: u64,
-    offset: u64,
-    size: u64,
-    link: u32,
-    info: u32,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) link: u32,
+    pub(crate) info: u32,
     align: u64,
-    at: usize,
+    pub(crate) at: usize,
 }
 
 /// Reads one ELF64 AArch64 relocatable object in place.
@@ -233,7 +233,7 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
     Ok(Object { sections, symbols, relocs, unwind: Vec::new_in(alloc), groups })
 }
 
-fn shdr_at(bytes: &[u8], at: usize) -> Result<Shdr, ReadError> {
+pub(crate) fn shdr_at(bytes: &[u8], at: usize) -> Result<Shdr, ReadError> {
     Ok(Shdr {
         name: u32_at(bytes, at)?,
         kind: u32_at(bytes, at + 4)?,
@@ -248,7 +248,7 @@ fn shdr_at(bytes: &[u8], at: usize) -> Result<Shdr, ReadError> {
 }
 
 /// A section's bytes in the file, bounds-checked.
-fn contents<'a>(bytes: &'a [u8], h: &Shdr) -> Result<&'a [u8], ReadError> {
+pub(crate) fn contents<'a>(bytes: &'a [u8], h: &Shdr) -> Result<&'a [u8], ReadError> {
     slice(bytes, index(h.offset, h.at + 24)?, index(h.size, h.at + 32)?)
 }
 

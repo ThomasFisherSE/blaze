@@ -45,6 +45,9 @@ pub mod pinned;
 pub mod probe;
 pub mod probe_ask;
 pub mod probe_check;
+pub mod probe_link;
+#[cfg(test)]
+mod probe_link_tests;
 pub mod sandbox_off;
 pub mod served;
 #[cfg(test)]
