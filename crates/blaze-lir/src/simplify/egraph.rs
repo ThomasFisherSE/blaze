@@ -4886,7 +4886,9 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                     replaced = Some(push_binary_inst(&mut func, Op::Sub, ty, a, prod, loc));
                                 }
                             }
-                            Op::Add if raw_a == raw_b => {
+                            // Not at `i1`: a shift's amount is taken modulo its width, so
+                            // `shl i1 x, 1` is `x`, where `x + x` is 0.
+                            Op::Add if raw_a == raw_b && bits > 1 => {
                                 let one = push_const_inst(&mut func, ty, ptr_bits, 1, loc);
                                 replaced = Some(push_binary_inst(&mut func, Op::Shl, ty, a, one, loc));
                             }
@@ -10387,6 +10389,39 @@ mod tests {
                         other => panic!("expected Returned for x={xv:#x}, got {other:?}"),
                     }
                 }
+            }
+        }
+    }
+
+    /// `add x, x` made `shl x, 1` keeps its value at every width: at `i1` the sum is 0, and a
+    /// shift's amount is taken modulo the width, so `shl i1 x, 1` would be `x` (seen as a
+    /// random program's `zext(add i1 v0, v0)` turned `zext v0` by the x86-64 Sota tier's hot
+    /// profile). At `i8` the rewrite still happens and agrees with the sum.
+    #[test]
+    fn add_of_a_value_to_itself_keeps_its_sum_at_every_width() {
+        let alloc = TestHeap;
+        for (ty, rewritten) in [(Ty::I1, false), (Ty::I8, true)] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(ty);
+            let sum = b.binary(Op::Add, Flags::NONE, x, x);
+            let wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, sum);
+            b.ret(&[wide]);
+            let f = b.finish_checked().unwrap();
+            let (sr, _) = materialize_strength_reduction(f.view(), alloc).unwrap();
+            verify(sr.view()).unwrap();
+            let shifts = (0..sr.view().len()).filter(|&i| sr.view().op(i) == Op::Shl).count();
+            assert_eq!(shifts > 0, rewritten, "{ty:?}: {}", crate::print(sr.view()));
+            for x in [0u128, 1, 0x7f, 0xff] {
+                let args = [Val::Int(x & crate::arith::mask(ty.bits(64)))];
+                assert_eq!(
+                    eval::run_in(sr.view(), &args, 10_000, alloc).unwrap(),
+                    eval::run_in(f.view(), &args, 10_000, alloc).unwrap(),
+                    "{ty:?} on {x:#x}"
+                );
             }
         }
     }
