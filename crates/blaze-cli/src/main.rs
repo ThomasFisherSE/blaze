@@ -1913,7 +1913,8 @@ mod tests {
 
     /// `check` takes cargo's member selection (`-p`, repeatable; `--workspace`; `--exclude` with
     /// it) and `test` takes `--workspace` and `--exclude`; the two orders cargo refuses are
-    /// refused, and `why` (the whole stored answer) and `check --bin` take no selection.
+    /// refused, `check --bin` takes no selection, and `why`, `engine-dry` and `engine-keys` take
+    /// check's, naming which stored answer they read.
     /// CONTROL: `check -p a` was refused as "`-p` is `build`'s flag, not `check`'s".
     #[test]
     fn check_and_test_take_cargos_member_selection() {
@@ -1937,14 +1938,29 @@ mod tests {
             let alone = args_of(&["blaze", command, "--exclude", "c"]);
             assert!(matches!(flags(&alone), Err(CliError::Usage(_))), "{command}: --exclude without --workspace");
         }
-        for words in [&["blaze", "why", "src/lib.rs", "-p", "a"][..], &["blaze", "check", "--bin", "a"], &["blaze", "build", "--workspace"]] {
+        for words in [&["blaze", "check", "--bin", "a"][..], &["blaze", "build", "--workspace"]] {
             assert!(matches!(flags(&args_of(words)), Err(CliError::UsageText(_))), "{words:?} is refused");
+        }
+        // The commands that read a check's stored answer take its selection, so they read the
+        // answer of the check they name. CONTROL: `why src/lib.rs -p a` was refused.
+        for command in [&["blaze", "why", "src/lib.rs"][..], &["blaze", "engine-dry", "src/lib.rs"], &["blaze", "engine-keys"]] {
+            let mut words = command.to_vec();
+            words.extend(["-p", "a", "-p", "b"]);
+            let args = args_of(&words);
+            let mut pkgs = std::vec::Vec::new();
+            parse_flags(&args, |name| pkgs.push(name)).unwrap_or_else(|error| panic!("{words:?}: {error}"));
+            assert_eq!(pkgs, ["a", "b"], "{command:?}");
+            let mut words = command.to_vec();
+            words.extend(["--workspace", "--exclude", "c"]);
+            let args = args_of(&words);
+            assert!(flags(&args).is_ok_and(|parsed| parsed.select.workspace), "{words:?}");
         }
     }
 
     /// `check`, `build`, `run` and `test` take cargo's three feature flags: `--features`/`-F`
     /// words split at commas and spaces, repeatable, made canonical (sorted, each once) for the
-    /// graph's ask; `dep:` is refused as cargo refuses it; `why` (the stored answer) takes none.
+    /// graph's ask; `dep:` is refused as cargo refuses it; `why` and the answer's other readers
+    /// take them to name the answer they read.
     /// CONTROL: before, each was refused as a flag the command does not know.
     #[test]
     fn the_four_commands_take_cargos_feature_flags() {
@@ -1968,7 +1984,15 @@ mod tests {
             let dep = args_of(&["blaze", command, "--features", "dep:x"]);
             assert!(matches!(flags(&dep), Err(CliError::Usage(_))), "{command}: `dep:` is refused");
         }
-        assert!(matches!(flags(&args_of(&["blaze", "why", "src/lib.rs", "--features", "a"])), Err(CliError::UsageText(_))));
+        // The commands that read a check's stored answer take the flags too: they name it.
+        // CONTROL: `why src/lib.rs --features a` was refused.
+        for command in [&["blaze", "why", "src/lib.rs"][..], &["blaze", "engine-dry", "src/lib.rs"], &["blaze", "engine-keys"]] {
+            let mut words = command.to_vec();
+            words.extend(["--features", "a", "--all-features", "--no-default-features"]);
+            let args = args_of(&words);
+            let parsed = flags(&args).unwrap_or_else(|error| panic!("{words:?}: {error}"));
+            assert!(parsed.features == ["a"] && parsed.all_features && parsed.no_default_features, "{words:?}");
+        }
         // The profile: `release` for a program `build` exports, `dev` for the rest (cargo's
         // `--release`); either names the stored answer's root (engine_answer.rs).
         // CONTROL: before, every command's graph was `dev`'s (`cfg(debug_assertions)` on).

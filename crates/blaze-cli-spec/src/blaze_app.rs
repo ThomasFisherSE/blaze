@@ -101,9 +101,16 @@ const CHECK_FLAGS: &[ArgSpec] = &[
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
 ];
 
-/// The flags of the commands that read the whole workspace's stored answer (`why`, and the
-/// hidden `engine-dry` and `engine-keys`): `check`'s without its member selection.
+/// The flags of the commands that read a check's stored answer (`why`, and the hidden
+/// `engine-dry` and `engine-keys`): `check`'s, its member selection and feature flags naming
+/// which answer (each selection and feature ask stores its own).
 const ANSWER_FLAGS: &[ArgSpec] = &[
+    flag_multi("package", "package", Some('p'), "<name>", "Read the answer of a check of only this package (repeatable)", false),
+    flag_bool("workspace", "workspace", None, "Read the answer of a check of every member, even when given a member's folder", false),
+    flag_multi("exclude", "exclude", None, "<name>", "With --workspace: leave this package out (repeatable)", false),
+    FEATURES,
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", false),
     flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", false),
     flag_rest("fix", "fix", "[selector...]", "Apply fixes (id, code, path, or all)", false),
