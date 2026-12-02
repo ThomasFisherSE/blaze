@@ -147,6 +147,9 @@ pub enum PickError {
     RootToml(blaze_toml::Error),
     /// No `Cargo.toml` in the folder given (`""`: the start folder) nor in any folder above it.
     NoManifest { start: Owned },
+    /// The folder given (the command's first word after its name) is not a folder beneath the
+    /// start folder: nothing is there, or a file is.
+    NoFolder { given: Owned },
     /// The nearest `Cargo.toml` is above the start folder (`../Cargo.toml`): blaze reads a
     /// checkout only beneath the folder it starts in.
     ManifestAboveStart { manifest: Owned },
@@ -229,6 +232,10 @@ impl core::fmt::Display for PickError {
                 let start: &str = if start.is_empty() { "the folder blaze was started in" } else { &**start };
                 write!(f, "no `Cargo.toml` in `{start}` or in any folder above it: there is no package to read ({rule} `locate`)")
             }
+            PickError::NoFolder { given } => write!(
+                f,
+                "no folder {given:?} beneath the folder blaze was started in: a command's word that is not a flag names the checkout's folder (a test filter goes after `--`: blaze test -- {given}) ({rule} `locate`)"
+            ),
             PickError::ManifestAboveStart { manifest } => write!(
                 f,
                 "the nearest manifest is `{manifest}`, above the folder blaze was started in; blaze reads a checkout only beneath the folder it starts in: start blaze in that manifest's folder ({rule} `locate`)"
@@ -413,6 +420,20 @@ pub(crate) fn locate<'f>(cx: &Cx, fs: &Fs, checkout: &Checkout, frame: &'f Frame
         Checkout::Under(dir) => kept(dir.as_str(), frame)?,
     };
     let here = fs.root();
+    // The folder given must be there: a missing one, or a file, is refused by name, never walked
+    // up from as if it were the root (`blaze test my_filter` ran every test of the workspace).
+    // One `stat`, only when a folder is given. A read beneath a file is no `NotFound`, so this
+    // is asked before the manifest's read, not after it.
+    if !start.is_empty() {
+        let folder = match here.stat(&cx, &Path::new(start)?) {
+            Ok(meta) => meta.is_some_and(|meta| meta.dir),
+            Err(error) if error.kind == bstd::fs::FsKind::NotADirectory => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !folder {
+            return Err(CliError::RunPackage(PickError::NoFolder { given: owned(start) }));
+        }
+    }
     // The package's folder: the nearest at or above `start` beneath the start folder with a
     // manifest (cargo's `find_root_manifest_for_wd`). Read directly so the found manifest is not
     // `stat`'d twice before its bytes are parsed.
@@ -1296,6 +1317,26 @@ mod tests {
             assert!(with_layout(cx, &fs.root(), "", cx.frame(), |_, _| Ok(())).is_err(), "the layout refuses `b`");
             // CONTROL: from `a`, the layout is walked, and it refuses.
             assert!(locate(cx, fs, &Checkout::Under(Path::new("a").expect("a path")), cx.frame()).is_err(), "a member's folder reads the layout");
+        });
+    }
+
+    /// A folder given that is not there (`blaze test my_filter`, a filter meant for after `--`)
+    /// or is a file is refused by name; it is never walked up from as if it were the root, which
+    /// checked and tested the whole workspace. CONTROL: a folder that is there without a
+    /// manifest of its own (`a/src`) still walks up to its member.
+    #[test]
+    fn a_folder_given_that_is_not_there_is_refused() {
+        let files = two_members();
+        started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
+            for given in ["my_filter", "a/missing", "a/src/main.rs"] {
+                match locate(cx, fs, &Checkout::Under(Path::new(given).expect("a path")), cx.frame()) {
+                    Err(CliError::RunPackage(PickError::NoFolder { given: refused })) => assert_eq!(&*refused, given),
+                    Err(other) => panic!("{given}: refused, but not as no folder: {other}"),
+                    Ok(located) => panic!("{given}: located at {:?}, member {:?}", located.at, located.member),
+                }
+            }
+            let located = locate(cx, fs, &Checkout::Under(Path::new("a/src").expect("a path")), cx.frame()).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!((located.at, located.member), ("", "a"));
         });
     }
 
