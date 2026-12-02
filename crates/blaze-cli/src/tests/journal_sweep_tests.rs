@@ -47,7 +47,7 @@ const FILES: [&str; 12] = [
 ];
 
 /// The answer's rows: what it read.
-const ROWS: [(LeafKind, u8, &str); 11] = [
+const ROWS: [(LeafKind, u8, &str); 12] = [
     (LeafKind::Slot, MODULE, "a/x.rs"),
     (LeafKind::Slot, 0, "a/b/y.rs"),
     (LeafKind::Listing, 0, "a/b"),
@@ -58,6 +58,7 @@ const ROWS: [(LeafKind, u8, &str); 11] = [
     (LeafKind::Slot, 0, "top.rs"),
     (LeafKind::Slot, 0, "d/e/deep.rs"),
     (LeafKind::ScriptGit, 0, "HEAD"),
+    (LeafKind::ScriptGitCommon, 0, "stat:worktrees/wt/HEAD"),
     (LeafKind::ScriptFile, 0, "/blaze/facts/pins"),
 ];
 
@@ -128,7 +129,7 @@ impl Tree {
             }
             LeafKind::ScriptListing => std::format!("{:?}", self.entries(path)),
             // Not of the checkout's files: never moved by an edit here.
-            LeafKind::ScriptGit => String::new(),
+            LeafKind::ScriptGit | LeafKind::ScriptGitCommon => String::new(),
             LeafKind::ScriptFile if path.starts_with('/') => String::new(),
             _ => std::format!("{:?}", self.ver(path)),
         }
@@ -285,7 +286,7 @@ fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
     if answer == Answer::Exact && edits == 0 {
         for i in 0..leaves.len() {
             let (row, path) = (leaves.row(i), leaves.path(i));
-            let always = row.kind == LeafKind::ScriptGit || path.starts_with('/');
+            let always = matches!(row.kind, LeafKind::ScriptGit | LeafKind::ScriptGitCommon) || path.starts_with('/');
             let in_unit = units.iter().any(|unit| under(unit, path).is_some_and(|rel| !rel.is_empty()));
             if in_unit && !always && looked[i] {
                 return Err(Broke::Oracle(std::format!("nothing was named, yet {path} was looked at; {}", said())));

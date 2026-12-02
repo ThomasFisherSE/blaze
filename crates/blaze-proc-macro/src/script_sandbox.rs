@@ -847,8 +847,10 @@ enum Place {
 }
 
 /// The read subjects' kind prefix for a file under [`git::LINKED_COMMON`]: `git-common-file:`,
-/// `git-common-dir:`, `git-common-stat:` (as `file:`, `dir:`, `stat:` are for the tree).
-const LINKED_KIND: &str = "git-common-";
+/// `git-common-dir:`, `git-common-stat:` (as `file:`, `dir:`, `stat:` are for the tree). The
+/// engine's cell of such a read (blaze-cli engine_script_reads.rs `ReadKind::GitCommon`) is
+/// named by the subject without it, and answered again by [`answer_now`] of the whole subject.
+pub const LINKED_KIND: &str = "git-common-";
 
 /// What is at `rest` under the linked worktree's common git folder the tree's `.git` file names
 /// ([`git::linked_common`]), read through the one reader the `git` answers use ([`GitView`],

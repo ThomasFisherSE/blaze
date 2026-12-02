@@ -399,7 +399,7 @@ pub(crate) fn choose(driver: Driver, root: Option<&blaze_engine::pages::Root<'_>
 }
 
 /// Fast pre-check before `ready_preflight` when the sweep reports a moved `by_script()` leaf
-/// (`ScriptFile`, `ScriptListing`, `ScriptStat`, `ScriptGit`): checks whether any moved or
+/// (`ScriptFile`, `ScriptListing`, `ScriptStat`, `ScriptGit`, `ScriptGitCommon`): checks whether any moved or
 /// removed `Kind::Given` cell wakes a `Kind::Script` task whose stored read list saw another
 /// digest (exact short-circuit of [`wake`] + [`forward`] + [`admit`] for
 /// [`PhasesWhy::ScriptRead`]). Avoids running and discarding `ready_setup`, `plan_reach`,

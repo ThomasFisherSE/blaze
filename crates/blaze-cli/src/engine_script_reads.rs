@@ -12,6 +12,15 @@
 //! | `dir:<path>` | its entries' names and kinds, one level ([`script_sandbox::listing_answer`]) |
 //! | `git:<folder>\n<words>` | the answer git gives (exit code, stdout, stderr), recomputed from the checkout's `.git` ([`git_now`]); [`NONE`] when refused |
 //! | `git-scope:<folder>` | the checkout-relative worktree where this folder's status question binds |
+//! | `git-common-{file,dir,stat}:<rel>` | as `file:`, `dir:`, `stat:`, of `<rel>` in the linked worktree's common git folder outside the checkout (served at `/git-common`), answered again from the checkout's `.git` link ([`CheckoutSweep::row`]) |
+//!
+//! A linked worktree's common folder (`git worktree add`: the checkout's `.git` is a file naming
+//! `<common>/worktrees/<name>`) is outside the checkout, so its reads are the one kind no path of
+//! the checkout names: a [`ReadKind::GitCommon`] cell, its path `<file|dir|stat>:<rel>`. It is
+//! answered again only where the served tree is (the [`StatusView`] a command's
+//! [`CheckoutSweep`] proves), and its row is followed on every request (journal_sweep.rs), as the
+//! checkout's journal sees nothing there: a commit or a branch switch moves it, an unchanged
+//! repository keeps the script.
 //!
 //! A path that is absent has its own digest ([`NONE`]); a folder where a file was read, or a file
 //! where a folder was listed, has another ([`NOT_A_FILE`], [`NOT_A_FOLDER`]): the run could only
@@ -37,7 +46,8 @@
 //! command and not kept (scripts.rs `run`, engine_scripts.rs `run_phase`).
 //!
 //! The cells live three places, one concept each:
-//! - the leaf table (sweep.rs `LeafKind::ScriptFile`, `ScriptListing`, `ScriptStat`): each path
+//! - the leaf table (sweep.rs `LeafKind::ScriptFile`, `ScriptListing`, `ScriptStat`,
+//!   `ScriptGit`, `ScriptGitCommon`): each path
 //!   a script read, followed by the sweep ([`now`]) and seen by the journal sweep, its id the
 //!   digest above;
 //! - the plan: one `Kind::Given` task a leaf row, in the scripts stage's wave 0 ([`plan`]), its
@@ -98,6 +108,9 @@ pub(crate) enum ReadKind {
     Stat,
     /// A git question (`<folder>\n<words>`) or its discovery binding (a folder with no newline).
     Git,
+    /// A read of the linked worktree's common git folder (`git-common-<op>:<rel>`): its path is
+    /// `<op>:<rel>`, `op` one of `file`, `dir`, `stat` and `rel` relative to that folder.
+    GitCommon,
 }
 
 impl ReadKind {
@@ -107,6 +120,7 @@ impl ReadKind {
             ReadKind::Listing => LeafKind::ScriptListing,
             ReadKind::Stat => LeafKind::ScriptStat,
             ReadKind::Git => LeafKind::ScriptGit,
+            ReadKind::GitCommon => LeafKind::ScriptGitCommon,
         }
     }
 
@@ -117,6 +131,7 @@ impl ReadKind {
             LeafKind::ScriptListing => Some(ReadKind::Listing),
             LeafKind::ScriptStat => Some(ReadKind::Stat),
             LeafKind::ScriptGit => Some(ReadKind::Git),
+            LeafKind::ScriptGitCommon => Some(ReadKind::GitCommon),
             LeafKind::Slot
             | LeafKind::Manifest
             | LeafKind::Listing
@@ -139,7 +154,8 @@ pub(crate) type Subject = blaze_own::String<SharedAlloc<'static>>;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct CheckoutRead {
     pub(crate) kind: ReadKind,
-    /// Checkout-relative, `/`-separated, no `.` or `..` part; "" is the checkout's root.
+    /// Checkout-relative, `/`-separated, no `.` or `..` part; "" is the checkout's root. A git
+    /// question's is `<folder>\n<words>`, a [`ReadKind::GitCommon`] read's `<op>:<rel>`.
     pub(crate) path: Subject,
     /// What the run saw ([`NONE`] for nothing there).
     pub(crate) answer: ContentId,
@@ -165,6 +181,9 @@ pub(crate) enum NoCell {
     /// probe cannot certify a successful git invocation.
     Unobserved { subject: Subject },
     NoStatusView { subject: Subject },
+    /// A read of the linked worktree's common git folder where no served tree answers it again
+    /// (no [`StatusView`]).
+    NoLinkedView { subject: Subject },
     Conflicting { subject: Subject },
     /// A subject of a kind no cell is made for.
     Kind { subject: Subject },
@@ -180,6 +199,7 @@ impl NoCell {
             Self::Git { subject } => ("Git", subject),
             Self::Unobserved { subject } => ("Unobserved", subject),
             Self::NoStatusView { subject } => ("NoStatusView", subject),
+            Self::NoLinkedView { subject } => ("NoLinkedView", subject),
             Self::Conflicting { subject } => ("Conflicting", subject),
             Self::Kind { subject } => ("Kind", subject),
             Self::Path { subject } => ("Path", subject),
@@ -203,6 +223,7 @@ impl core::fmt::Display for NoCell {
             }
             NoCell::Unobserved { subject } => write!(f, "the sandbox supplied no answer for {subject:?}"),
             NoCell::NoStatusView { subject } => write!(f, "{subject:?} requires the granted checkout's git status reader"),
+            NoCell::NoLinkedView { subject } => write!(f, "{subject:?} reads the linked worktree's common git folder, which only the granted checkout's sweep reads again"),
             NoCell::Conflicting { subject } => write!(f, "the sandbox observed two answers for {subject:?} during this run"),
             NoCell::Kind { subject } => write!(f, "it read `{subject}`, a kind of read no cell is made for (engine_script_reads.rs `observed`)"),
             NoCell::Path { subject } => write!(f, "it read `{subject}`, a path that is not relative to the checkout (engine_script_reads.rs `observed`)"),
@@ -211,7 +232,8 @@ impl core::fmt::Display for NoCell {
     }
 }
 
-/// Only a command with the exact replay reader can keep a status result.
+/// Only a command with the exact replay reader can keep a status result, or a read of the linked
+/// worktree's common git folder: the served tree's [`CheckoutSweep`] answers both again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct StatusView(());
 
@@ -223,6 +245,10 @@ pub(crate) enum ReadsPlant {
     FileDropped,
     #[cfg(test)]
     StatusAlwaysOwed,
+    /// Every read of the linked worktree's common git folder is dropped: a commit or a branch
+    /// switch there is missed.
+    #[cfg(test)]
+    GitCommonDropped,
 }
 
 /// One recorded read as its cell: `digest` is the sandbox's answer, `None` for nothing there.
@@ -260,6 +286,15 @@ fn observed<'s>(subject: &'s str, digest: Option<ContentId>, alloc: SharedAlloc<
                 return Err(NoCell::Unobserved { subject: owned() });
             }
             ReadKind::Git
+        }
+        // `<rel>` from the linked worktree's common git folder (script_sandbox.rs
+        // `linked_read`): the cell's path keeps the op, `<op>:<rel>`, the subject without its
+        // prefix.
+        "git-common-file" | "git-common-dir" | "git-common-stat" => {
+            if !relative(path) {
+                return Err(NoCell::Path { subject: owned() });
+            }
+            return Ok((ReadKind::GitCommon, &subject[script_sandbox::LINKED_KIND.len()..]));
         }
         _ => return Err(NoCell::Kind { subject: owned() }),
     };
@@ -325,7 +360,14 @@ pub(crate) fn collect_reads<'s>(reads: impl Iterator<Item = (&'s str, Option<Con
                 return Err(NoCell::NoStatusView { subject: Subject::from_str_in(subject, alloc) });
             }
         }
+        if kind == ReadKind::GitCommon && view.is_none() {
+            return Err(NoCell::NoLinkedView { subject: Subject::from_str_in(subject, alloc) });
+        }
         if plant == ReadsPlant::FileDropped && kind == ReadKind::File {
+            continue;
+        }
+        #[cfg(test)]
+        if plant == ReadsPlant::GitCommonDropped && kind == ReadKind::GitCommon {
             continue;
         }
         cells.push(CheckoutRead { kind, path: Subject::from_str_in(path, alloc), answer: digest.unwrap_or(NONE) });
@@ -353,7 +395,10 @@ fn check_count(at: usize, subject: &str, alloc: SharedAlloc<'static>) -> Result<
 pub(crate) fn pinned_reads<'s>(reads: impl Iterator<Item = (&'s str, Option<ContentId>)>, alloc: SharedAlloc<'static>) -> Result<(), NoCell> {
     for (at, (subject, digest)) in reads.enumerate() {
         check_count(at, subject, alloc)?;
-        observed(subject, digest, alloc)?;
+        // A pin covers the reader's own tree; a linked worktree's common folder is not in it.
+        if observed(subject, digest, alloc)?.0 == ReadKind::GitCommon {
+            return Err(NoCell::NoLinkedView { subject: Subject::from_str_in(subject, alloc) });
+        }
     }
     Ok(())
 }
@@ -522,6 +567,12 @@ pub(crate) fn now(
     if kind == ReadKind::Git {
         return Ok((0, None, git_now(cx, root, path, frame)?));
     }
+    // The linked worktree's common folder is outside `root`, and this reader is not told where
+    // the checkout is (as [`DirGit`] is not): only the served tree answers it again
+    // ([`CheckoutSweep::row`]). Here it is refused, so the script enters and reads it itself.
+    if kind == ReadKind::GitCommon {
+        return Ok((0, None, DENIED));
+    }
     let meta = match path.is_empty() {
         true => None,
         false => root.stat(cx, &Path::new(path)?)?,
@@ -541,6 +592,7 @@ pub(crate) fn now(
     match (kind, proven) {
         // Answered above, before any stat of its rest (which is no path).
         (ReadKind::Git, _) => Ok((0, None, git_now(cx, root, path, frame)?)),
+        (ReadKind::GitCommon, _) => Ok((0, None, DENIED)),
         (ReadKind::Stat, _) => Ok((0, stamp, script_sandbox::stat_answer(is_dir, meta.as_ref().map_or(0, |meta| meta.len)))),
         (ReadKind::File, _) if is_dir => Ok((0, stamp, NOT_A_FILE)),
         (ReadKind::Listing, _) if !is_dir => Ok((0, stamp, NOT_A_FOLDER)),
@@ -592,7 +644,8 @@ pub(crate) fn settled_meta_stamp(
         ReadKind::Stat => true,
         ReadKind::File => answer == NOT_A_FILE,
         ReadKind::Listing => answer == NOT_A_FOLDER,
-        ReadKind::Git => return None,
+        // No stamp of the checkout proves a git answer, nor a read outside it.
+        ReadKind::Git | ReadKind::GitCommon => return None,
     };
     if !is_meta_only {
         return None;
@@ -603,7 +656,7 @@ pub(crate) fn settled_meta_stamp(
         ReadKind::Stat => script_sandbox::stat_answer(meta.dir, meta.len) == answer,
         ReadKind::File => meta.dir,
         ReadKind::Listing => !meta.dir,
-        ReadKind::Git => false,
+        ReadKind::Git | ReadKind::GitCommon => false,
     };
     if !matches {
         return None;
@@ -1290,6 +1343,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             ReadKind::Listing => TreeRead::Listing,
             ReadKind::Stat => TreeRead::Stat,
             ReadKind::Git => return Ok((0, None, self.answer(path)?)),
+            ReadKind::GitCommon => return Ok((0, None, self.linked(path))),
         };
         if !relative(path) {
             return Err(CliError::Text { what: "a saved script read is outside the granted checkout" });
@@ -1300,6 +1354,20 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         };
         let flags = if self.is_direct(kind, path) { crate::sweep::DIRECT_PATH } else { 0 };
         Ok((flags, None, answer))
+    }
+
+    /// A [`ReadKind::GitCommon`] read (`<op>:<rel>`) answered as the sandbox answers it, through
+    /// the same reader of the same subject ([`script_sandbox::answer_now`]): what is at `rel` in
+    /// the common folder the checkout's `.git` file links to now, [`NONE`] where nothing is, and
+    /// [`DENIED`] where the link no longer grants it (gone, or no longer linking back).
+    fn linked(&self, path: &str) -> ContentId {
+        let mut subject = AString::new_in(self.scratch);
+        subject.push_str(script_sandbox::LINKED_KIND);
+        subject.push_str(path);
+        match script_sandbox::answer_now(&self.tree, &subject) {
+            Ok(answer) => answer.unwrap_or(NONE),
+            Err(_) => DENIED,
+        }
     }
 
     #[cfg(test)]

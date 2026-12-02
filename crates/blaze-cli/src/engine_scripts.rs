@@ -720,7 +720,8 @@ impl<'f> ScriptsStage<'f> {
             cells.insert(read.name(), read.kind);
         }
         let count = |kind: ReadKind| cells.values().filter(|one| **one == kind).count();
-        let (files, listings, stats, gits) = (count(ReadKind::File), count(ReadKind::Listing), count(ReadKind::Stat), count(ReadKind::Git));
+        // A read of a linked worktree's common git folder is a git fact: what git reads.
+        let (files, listings, stats, gits) = (count(ReadKind::File), count(ReadKind::Listing), count(ReadKind::Stat), count(ReadKind::Git) + count(ReadKind::GitCommon));
         let _ = write!(text, "  Scripts: script reads: {} cells ({files} files, {listings} listings, {stats} stats, {gits} git facts); kept {} runs; unkept {}; holes {}", cells.len(), self.kept_runs, self.unkept.len(), self.holes.0);
         let _ = match &self.holes.1 {
             Some(first) => writeln!(text, " (first: {first})"),
