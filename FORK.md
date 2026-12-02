@@ -238,6 +238,7 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/script-link-probe-host` (on `fact-shim-optout`, with `script-link-probe` merged in) | `BLAZE_SANDBOX=off:ld` answers a link probe from this machine's libraries. | **no**: extends the opt-out | `blaze-proc-macro` 17, `blaze-build-script` 13 |
 | `patch/uring-ring-sizing` (from `fork-base`) | Rings sized 512/1024 so the kernel needs two order-3 blocks, not an order-7 and an order-6; the ENOMEM message names the real cause; ring counters in `--stats`. | yes | `uring::tests` 49 (short `TMPDIR`) |
 | `patch/uring-driver-per-root` (from `fork-base`) | One driver ring per root instead of one per `Io::beside`/`Fs::home` call; the proc-macro runner's panic on a refused ring is a typed error. | yes | `io/tests.rs`; a simulation of a refused second tree, with a planted bug |
+| `patch/wasm-host-imports-complete` (from `fork-base`) | A proc-macro module that imports a host call the sandbox never defined (`blaze_seed::create_dir`, in `logos-derive`) failed to load. Every host now defines the whole import surface from one table; an ungranted call is denied at the call (`EPERM`). | yes | `blaze-wasi` 5; `blaze-proc-macro` `seed_imports_tests` |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
