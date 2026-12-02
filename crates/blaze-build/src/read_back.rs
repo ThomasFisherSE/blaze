@@ -22,7 +22,7 @@
 
 use std::alloc::{Allocator, Global};
 
-use blaze_emit::{Code, Isa, Os, emit};
+use blaze_emit::{Isa, Named, Names, Outside, RecordEmitError, RoutinePlaces, emit_record};
 use blaze_inproc::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv};
@@ -41,7 +41,23 @@ pub enum ReadBackError {
     /// The record breaks its form (a relocation past its allocation, a bad local).
     Record { why: &'static str },
     Build(blaze_lir::BuildError),
-    Emit(blaze_emit::EmitError),
+    Emit(RecordEmitError),
+    /// This process runs on a machine no emitter makes code for (`Isa::HOST` is `None`).
+    NoHostIsa,
+}
+
+/// The read-back function's names: it references nothing, so every question is answered with
+/// none (the emitter would refuse the function naming what it asked for).
+struct NoNames;
+
+impl Names for NoNames {
+    fn name(&self, _of: Outside) -> Option<Named<'_>> {
+        None
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        RoutinePlaces::NONE
+    }
 }
 
 impl core::fmt::Display for ReadBackError {
@@ -52,6 +68,7 @@ impl core::fmt::Display for ReadBackError {
             ReadBackError::Record { why } => write!(f, "the record: {why}"),
             ReadBackError::Build(e) => write!(f, "the read-back function: {e}"),
             ReadBackError::Emit(e) => write!(f, "emitting the read-back function: {e}"),
+            ReadBackError::NoHostIsa => f.write_str("the read-back function runs here, and no emitter makes code for this machine"),
         }
     }
 }
@@ -244,13 +261,18 @@ pub fn read_back<A: Allocator + Clone>(
     }
     b.ret(&[]);
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
-    let mut code = Code::new_in(Global);
-    // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
-    emit(func.verified(), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
-    if !code.fixups.is_empty() || !code.relocs.is_empty() {
+    // The code runs in this process, so it is this machine's: an AArch64 record on an x86-64
+    // host is bytes the core reads as other instructions.
+    let isa: Isa = Isa::HOST.ok_or(ReadBackError::NoHostIsa)?;
+    let heap = blaze_own::Erased::new(Global);
+    let (record, _called) = emit_record(func.verified(), &NoNames, &RoutinePlaces::NONE, isa, heap.handle()).map_err(ReadBackError::Emit)?;
+    // Run in place unplaced: the record must ask nothing of a placer (no site, word, target,
+    // relro part or position to fill), as a function that calls nothing and names no data.
+    if !record.sites.is_empty() || !record.words.is_empty() || !record.targets.is_empty() || !record.relro.is_empty() || !record.positions.is_empty() {
         return Err(ReadBackError::Record { why: "a read-back function with words to place (it calls nothing)" });
     }
-    let exec = Executable::written(code.bytes.len(), 0, |o, _| o.copy_from_slice(&code.bytes))
+    let code = record.code;
+    let exec = Executable::written(code.len(), 0, |o, _| o.copy_from_slice(&code))
         .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
     let mut got: Vec<u64, Global> = Vec::new_in(Global);
     got.resize(leaves as usize, 0);
