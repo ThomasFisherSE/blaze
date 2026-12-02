@@ -226,6 +226,9 @@ pub struct Member<'a> {
     pub build: Option<Target<'a>>,
     /// `package.links`.
     pub links: Option<Text<'a>>,
+    /// `package.default-run`: the binary `run` runs when no `--bin` is given (the Cargo Book,
+    /// "The `default-run` field").
+    pub default_run: Option<Text<'a>>,
     /// `package.version`, the root's `workspace.package.version` when inherited; `None` when
     /// none is written (cargo reads that as `0.0.0`).
     pub version: Option<Text<'a>>,
@@ -1074,6 +1077,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             features,
             build,
             links: package.links.as_ref().map(|s| s.clone_in(alloc)),
+            default_run: package.default_run.as_ref().map(|s| s.clone_in(alloc)),
             version,
             meta,
             patched_from: Vec::new_in(alloc),
