@@ -516,7 +516,7 @@ mod session_tests {
         let target = TargetDesc::new("aarch64-apple-darwin", cfg, alloc);
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
-        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false };
+        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: false };
         let members = [(app_id, app_pkg)];
         let inputs = UnitGraphInputs {
             lock: LOCK_TEXT.as_bytes(),
@@ -641,7 +641,7 @@ mod session_tests {
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
-        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false };
+        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: false };
         let members = [(app_id, app_pkg)];
         let inputs_without = UnitGraphInputs {
             lock: LOCK_TEXT.as_bytes(),
@@ -780,7 +780,7 @@ mod session_tests {
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
-        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false };
+        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: false };
         let members = [(app_id, app_pkg)];
         let inputs = UnitGraphInputs {
             lock: LOCK_TEXT.as_bytes(),
@@ -928,7 +928,7 @@ mod session_tests {
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
-        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false };
+        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, selected: blaze_unit_graph::Selected::Roots, tests: false };
         let members = [(app_id, app_pkg)];
         let inputs = UnitGraphInputs {
             lock: lock_text.as_bytes(),

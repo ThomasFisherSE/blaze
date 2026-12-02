@@ -117,21 +117,44 @@ pub(crate) fn is_checkout_root(name: &str, checkout_root: &str) -> bool {
         || (name.starts_with(checkout_root) && name.as_bytes().get(checkout_root.len()) == Some(&b'.'))
 }
 
-/// The root a check of `scope` hangs from: equal to [`root_name`] for whole-workspace checks, and
-/// a disjoint `"<root_name>.s.<hex>"` root for scoped `blaze test` / `blaze run` / `blaze export`
-/// requests so scoped checks never overwrite the whole-workspace answer while still supporting
-/// certificate hits, incremental edits, and per-checkout cleanup (`blaze clean`).
-pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::CheckScope<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+/// The root a whole-workspace check under `features` hangs from: [`root_name`] under no feature
+/// flag, else a disjoint `"<root_name>.f.<hex>"` named by the flags (graph.rs `GraphAsk`). The
+/// flags read no file, so the stored answer's reads cannot tell two asks apart: an answer of one
+/// ask under the root of another would stand as a certificate for it (rule 21). Each ask keeps
+/// its own answer, so toggling a flag back stands on the answer that ask left.
+pub(crate) fn asked_root_name<'f>(checkout: &str, features: crate::graph::GraphAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    if features.is_none() {
+        return root_name(checkout, frame);
+    }
+    let mut key = blaze_own::Vec::new_in(frame);
+    push_key_part(&mut key, checkout.as_bytes());
+    features.parts(|part| push_key_part(&mut key, part));
+    let prefix = bstd::mem::format_in!(frame, "{}.f.", root_name(checkout, frame).as_str());
+    root_name_with(prefix.as_str(), key.as_slice(), frame)
+}
+
+/// `bytes` onto a root name's key, after its length.
+fn push_key_part<'f>(buf: &mut blaze_own::Vec<u8, &'f Frame>, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// The root a check of `scope` under `features` hangs from: [`asked_root_name`] for
+/// whole-workspace checks, and a disjoint `"<root_name>.s.<hex>"` root for scoped `blaze test` /
+/// `blaze run` / `blaze export` requests so scoped checks never overwrite the whole-workspace
+/// answer while still supporting certificate hits, incremental edits, and per-checkout cleanup
+/// (`blaze clean`). A scoped root's key holds the feature flags when there are any.
+pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::CheckScope<'_>, features: crate::graph::GraphAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    let push_part = push_key_part;
     match scope {
-        crate::engine_check::CheckScope::Whole => root_name(checkout, frame),
+        crate::engine_check::CheckScope::Whole => asked_root_name(checkout, features, frame),
         crate::engine_check::CheckScope::Test { packages, bin, bin_roots } => {
             let mut key = blaze_own::Vec::new_in(frame);
-            let push_part = |buf: &mut blaze_own::Vec<u8, &'f Frame>, bytes: &[u8]| {
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                buf.extend_from_slice(&len.to_le_bytes());
-                buf.extend_from_slice(bytes);
-            };
             push_part(&mut key, checkout.as_bytes());
+            if !features.is_none() {
+                features.parts(|part| push_part(&mut key, part));
+            }
             push_part(&mut key, b"test");
             let pkg_count = u64::try_from(packages.len()).unwrap_or(u64::MAX);
             key.extend_from_slice(&pkg_count.to_le_bytes());
@@ -155,12 +178,10 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
         }
         crate::engine_check::CheckScope::Bin { package, root } => {
             let mut key = blaze_own::Vec::new_in(frame);
-            let push_part = |buf: &mut blaze_own::Vec<u8, &'f Frame>, bytes: &[u8]| {
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                buf.extend_from_slice(&len.to_le_bytes());
-                buf.extend_from_slice(bytes);
-            };
             push_part(&mut key, checkout.as_bytes());
+            if !features.is_none() {
+                features.parts(|part| push_part(&mut key, part));
+            }
             push_part(&mut key, b"bin");
             push_part(&mut key, package.as_bytes());
             push_part(&mut key, root.as_bytes());

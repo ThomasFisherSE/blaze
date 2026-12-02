@@ -45,10 +45,14 @@
 //! 3. **Defaults** ("The `default` feature", "Dependency features"). The feature `default` is
 //!    on unless `default-features = false` on that dependency entry, or `--no-default-features`
 //!    for a root. One entry anywhere with defaults on turns them on (features are unified).
-//! 4. **Command line** ("Command-line feature options"). `--features f` turns on `f` of each
-//!    root that has it; `--features p/f` feature `f` of root `p`, or of the dependency `p` of a
-//!    root; `--all-features` every feature of each root; `--no-default-features` drops the
-//!    roots' `default`. A feature no root has is an error.
+//! 4. **Command line** ("Command-line feature options"; "Resolver version 2 command-line
+//!    flags"). The flags apply to the selected roots ([`Selected`]: `-p`, `--workspace`), each
+//!    root else taking its `default`. `--features f` turns on `f` of each selected root that has
+//!    it; `--features p/f` feature `f` of the selected root `p`, or of the dependency `p` of a
+//!    selected root; `--all-features` every feature of each selected root;
+//!    `--no-default-features` drops the selected roots' `default`. A feature no selected root
+//!    has is an error. Resolver 1 applies them to the current directory's package alone (cargo's
+//!    `members_with_features_old`); blaze applies them as 2 and 3 do, under every resolver.
 //! 5. **Unification** ("Feature unification"). A package's features are the union of all that
 //!    ask for it, in one namespace per resolver rule 6 gives.
 //! 6. **Resolver versions** ("Dependency Resolution", "Feature resolver version 2"; "Resolver
@@ -144,7 +148,7 @@ use edition::PackageEdition;
 pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
-pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
+pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, Selected, TargetDesc};
 pub use resolve::{Resolution, ignores_profile_panic};
 pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
@@ -350,7 +354,7 @@ pub enum UnitError<'a> {
     NoSuchFeature { package: Text<'a>, feature: Text<'a>, asked_by: Text<'a> },
     /// A feature value names a dependency the package lacks.
     NoSuchDependency { package: Text<'a>, dep: Text<'a> },
-    /// A `--features` entry no root has.
+    /// A `--features` entry no selected root has.
     NoRootHasFeature { feature: Text<'a> },
     /// The lock lists no package for a dependency entry.
     NotLocked { package: Text<'a>, dep: Text<'a> },
@@ -371,7 +375,7 @@ impl fmt::Display for UnitError<'_> {
                 write!(f, "package `{package}` has no feature `{feature}` (asked by `{asked_by}`)")
             }
             UnitError::NoSuchDependency { package, dep } => write!(f, "package `{package}` has no dependency `{dep}` that a feature names"),
-            UnitError::NoRootHasFeature { feature } => write!(f, "no package asked for has the feature `{feature}`"),
+            UnitError::NoRootHasFeature { feature } => write!(f, "none of the selected packages has the feature `{feature}` (`--features`)"),
             UnitError::NotLocked { package, dep } => write!(f, "`{package}`'s dependency `{dep}` is not in Cargo.lock"),
             UnitError::AmbiguousLock { package, dep } => write!(f, "`{package}`'s dependency `{dep}` fits two packages of Cargo.lock"),
             UnitError::Requirement { package, dep, req } => write!(f, "`{package}`'s dependency `{dep}`: requirement `{req}` does not parse"),

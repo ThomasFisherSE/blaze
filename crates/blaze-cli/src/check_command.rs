@@ -19,6 +19,7 @@
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
 //! | `-p <name>`.., `--workspace`, `--exclude <name>`.., `[dir]` a member's folder | taken (engine_check.rs `check_scope`: the selected members and what they depend on are checked and reported; none of them, the whole workspace) |
+//! | `--features`/`-F <f,..>`.., `--all-features`, `--no-default-features` | taken (graph.rs `GraphAsk`: cargo's flags, for the selected members (blaze-unit-graph's rule 4); in the graph's source and the stored answer's root name; a feature no selected member has is refused by name) |
 //! | `--grant`, `--bin`, `--open`, `-- args` | REFUSED: `run`'s, never `check`'s |
 //!
 //! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as

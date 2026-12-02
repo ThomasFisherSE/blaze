@@ -61,6 +61,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         driver: crate::engine_ready_edit::Driver::Phases,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
+        features: crate::graph::GraphAsk::NONE,
     }
 }
 
@@ -2456,20 +2457,38 @@ fn engine_check_scoped_skips_unrelated_sibling_and_preserves_whole_answer() {
 
     // Verify scoped_root_name keeps Whole, Test, and Bin root names disjoint.
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let whole_root = crate::engine_answer::scoped_root_name("ws", crate::engine_check::CheckScope::Whole, cx.frame());
+    let none = crate::graph::GraphAsk::NONE;
+    let whole_root = crate::engine_answer::scoped_root_name("ws", crate::engine_check::CheckScope::Whole, none, cx.frame());
     let test_root = crate::engine_answer::scoped_root_name(
         "ws",
         crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] },
+        none,
         cx.frame(),
     );
     let bin_root = crate::engine_answer::scoped_root_name(
         "ws",
         crate::engine_check::CheckScope::Bin { package: "a", root: "a/src/main.rs" },
+        none,
         cx.frame(),
     );
     assert_ne!(whole_root.as_str(), test_root.as_str(), "Whole and Test roots must be disjoint");
     assert_ne!(whole_root.as_str(), bin_root.as_str(), "Whole and Bin roots must be disjoint");
     assert_ne!(test_root.as_str(), bin_root.as_str(), "Test and Bin roots must be disjoint");
+    // cargo's feature flags name roots of their own, beside the checkout's (`blaze clean`
+    // takes them), and none named the checkout's root as before. CONTROL: under no flag the
+    // whole root is the checkout's.
+    assert_eq!(whole_root.as_str(), crate::engine_answer::root_name("ws", cx.frame()).as_str());
+    let x = crate::graph::GraphAsk { features: &["x"], ..none };
+    let all = crate::graph::GraphAsk { all_features: true, ..none };
+    let asked = |scope, features| crate::engine_answer::scoped_root_name("ws", scope, features, cx.frame());
+    let whole = crate::engine_check::CheckScope::Whole;
+    let scoped = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
+    let (whole_x, whole_all, scoped_x) = (asked(whole, x), asked(whole, all), asked(scoped, x));
+    for (one, other) in [(&whole_x, whole_root.as_str()), (&whole_x, whole_all.as_str()), (&scoped_x, test_root.as_str()), (&scoped_x, whole_x.as_str())] {
+        assert_ne!(one.as_str(), other, "a feature flag names a root of its own");
+    }
+    assert!(crate::engine_answer::is_checkout_root(whole_x.as_str(), whole_root.as_str()), "a feature-asked root is the checkout's for `blaze clean`");
+    assert_eq!(whole_x.as_str(), asked(whole, x).as_str(), "a toggle back names the same root");
 
     // 1. Scoped check on `a`: 0 findings (`b`'s type error is skipped), 0 ownerless bodies.
     let mut scoped_opts = opts(&io, 2, false);
