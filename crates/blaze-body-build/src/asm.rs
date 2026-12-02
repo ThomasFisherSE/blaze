@@ -1,5 +1,5 @@
 //! Inline assembly (`StmtKind::InlineAsm`) lowering into LIR `asm_block` + `asm` / `asm_br`,
-//! matching `blaze-build`'s `walk/asm.rs` semantics on AArch64.
+//! matching `blaze-build`'s `walk/asm.rs` semantics on AArch64 and x86-64.
 
 use blaze_own::Vec;
 use core::alloc::Allocator;
@@ -9,7 +9,7 @@ use blaze_build::data::DataRecord;
 use blaze_build::intrinsics::lir;
 use blaze_build::layout::{LayoutCx, LayoutId};
 use blaze_build::Instance;
-use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, RegKind};
+use blaze_lir::builder::{AsmOperand, AsmPiece, AsmTarget, Discarded, MemAttrs, RegKind, discarded_asm_output};
 use blaze_lir::func::{AsmOperandKind, AsmRec, BlockKind};
 use blaze_lir::{Block, Flags, Scalar, Ty, Value};
 use blaze_typeck::{PNode, PTy};
@@ -84,22 +84,17 @@ enum RawPiece {
     Operand { index: u32, modifier: Option<char> },
 }
 
-fn discarded_output(reg: &str, kind: RegKind) -> Option<AsmHeld> {
-    let v128 = Ty::vector(Scalar::I64, 2)?;
-    let wide = match kind {
-        RegKind::Class => match reg {
-            "reg" => false,
-            "vreg" | "vreg_low16" => true,
-            _ => return None,
-        },
-        RegKind::Reg => match reg.as_bytes().first() {
-            _ if reg == "lr" => false,
-            Some(b'x' | b'w') => false,
-            Some(b'v' | b'q' | b'd' | b's' | b'h' | b'b') => true,
-            _ => return None,
-        },
+/// The type a discarded output (`out(<reg>) _`) is given: the whole register
+/// ([`blaze_lir::builder::discarded_asm_output`], the one home of the register tables).
+fn discarded_output(arch: AsmArch, reg: &str, kind: RegKind) -> Option<AsmHeld> {
+    let target = match arch {
+        AsmArch::Aarch64 => AsmTarget::Aarch64,
+        AsmArch::X86_64 => AsmTarget::X86_64,
     };
-    Some(if wide { AsmHeld::Vector(v128, 4) } else { AsmHeld::Scalar(Ty::I64) })
+    Some(match discarded_asm_output(target, reg, kind)? {
+        Discarded::Word => AsmHeld::Scalar(Ty::I64),
+        Discarded::Vector => AsmHeld::Vector(Ty::vector(Scalar::I64, 2)?, 4),
+    })
 }
 
 impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
@@ -251,9 +246,6 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             return Err(self.unsupported("an `asm!` block without descriptor metadata"));
         }
         let row = self.v.asm(asm);
-        if row.arch != AsmArch::Aarch64 {
-            return Err(self.unsupported("inline assembly for x86-64 (the builder builds AArch64's `asm!` only)"));
-        }
         let options = u32::from(row.options);
         let noreturn = (options & AsmRec::NORETURN) != 0;
         let in_ops: Vec<Operand, A> = {
@@ -293,7 +285,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
                 AsmOpKind::Out | AsmOpKind::LateOut => {
                     let held = if desc.discard_out {
-                        discarded_output(reg, reg_kind).ok_or(self.unsupported("a discarded `asm!` output of an unsupported register or class"))?
+                        discarded_output(row.arch, reg, reg_kind).ok_or(self.unsupported("a discarded `asm!` output of an unsupported register or class"))?
                     } else {
                         let place = desc.out_place.ok_or(self.malformed("an `out` operand missing its place"))?;
                         let g = self.place_ty(place)?;

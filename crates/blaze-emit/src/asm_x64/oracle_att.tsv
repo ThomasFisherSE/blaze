@@ -1,0 +1,29 @@
+btq %rsi, (%rdi)	480fa337
+btsq %rsi, (%rdi)	480fab37
+btrq %rsi, (%rdi)	480fb337
+btcq %rsi, (%rdi)	480fbb37
+btl %esi, (%rdi)	0fa337
+setc %al	0f92c0
+setc %r8b	410f92c0
+pushfq	9c
+popfq	9d
+pop %rax	58
+push %rax	50
+movq %rax, %rbx	4889c3
+movl $1, (%rax)	c70001000000
+addq $8, %rsp	4883c408
+leaq 8(%rdi,%rcx,4), %rax	488d448f08
+movq %fs:0x28, %rax	64488b042528000000
+cmpxchg16b (%rdi)	480fc70f
+lock cmpxchgq %rsi, (%rdi)	f0480fb137
+movzbl (%rdi), %eax	0fb607
+movzbl %al, %eax	0fb6c0
+jmp *%rax	ffe0
+vpcmpeqb %xmm1, %xmm0, %xmm2	c5f974d1
+cpuid	0fa2
+movl %eax, %ecx	89c1
+xorl %eax, %eax	31c0
+testb $1, %al	a801
+shlq $3, %rax	48c1e003
+movb $5, (%rdi)	c60705
+incq (%rdi)	48ff07
