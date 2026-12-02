@@ -1426,12 +1426,24 @@ pub fn emit_sota_x64_record<'a>(
         }
         let (emitted, insts) = x86_64::emit_sota_x64_insts(v.view(), names, CallMode::GotSlot, machine.features, alloc)
             .map_err(|refusal| RecordEmitError::Refused { arch: Arch::X86_64, refusal })?;
+        let _span = blaze_trace::info_span!(target: "blaze", "sota x64 record: code record").entered();
         x64_emitted_to_code_record(emitted, insts, traps, alloc)
             .ok_or(refused("an x86-64 Sota record whose relocations are not import or relro sites, or a trap source with no row"))
+    };
+    // Each form tried under its own span, a refusal recorded on it (`refused`): a form refused
+    // before a later one is taken shows in the profile, not in this function's answer alone.
+    let tried = |span: blaze_trace::Span, v: Verified<'_>| {
+        let span = span.entered();
+        let made = attempt(v);
+        if let Err(RecordEmitError::Refused { refusal: TierError::Refused { what, .. }, .. }) = &made {
+            span.record("refused", *what);
+        }
+        made
     };
 
     // Non-native vector widths, `f16` and `f128` are made scalar before anything else.
     let (pre_owned, mut called) = if needs_pre_sota_legalize(&func.view()) {
+        let _span = blaze_trace::info_span!(target: "blaze", "sota x64 record: legalize first").entered();
         crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
     } else {
         (None, Called::NONE)
@@ -1447,37 +1459,55 @@ pub fn emit_sota_x64_record<'a>(
     let mut last = refused("no form was tried");
     if opts.emit_profile() == EmitProfile::Sota && !is_mega_fn {
         let reg_budget = RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 };
+        let span =
+            blaze_trace::info_span!(target: "blaze", "sota x64 record: mid-end (scalarize, sroa, e-graph)", failed = blaze_trace::field::Empty).entered();
         let scalarized = scalarize_small_memops(base.view(), alloc).ok().flatten();
         let stage0 = scalarized.as_ref().map_or(base.view(), |f| f.view());
         let pre_clean = run_sroa_thread_cleanup(stage0, alloc);
         let mid_in = pre_clean.as_ref().map_or(stage0, |f| f.view());
         let opt = sota_optimize_fixpoint(mid_in, reg_budget, 3, |_| 1, alloc).ok();
-        if let Some(opt_v) = opt.as_ref().and_then(|o| verify_in(o.func.view(), alloc).ok()) {
+        let opt_v = opt.as_ref().and_then(|o| verify_in(o.func.view(), alloc).ok());
+        // Neither mid-end form is tried: said on the span, as a refused form's is.
+        match (&opt, &opt_v) {
+            (None, _) => _ = span.record("failed", "the mid-end refused the function"),
+            (Some(_), None) => _ = span.record("failed", "the mid-end's form failed verify"),
+            _ => {}
+        }
+        drop(span);
+        if let Some(opt_v) = opt_v {
+            let span = blaze_trace::info_span!(target: "blaze", "sota x64 record: loop and late passes", failed = blaze_trace::field::Empty).entered();
             let late = run_sota_loop_and_late_passes(opt_v.view(), machine, reg_budget, true, Some(SuperoptOpts::apple_silicon()), alloc);
-            if let Ok(late_v) = verify_in(late.view(), alloc) {
-                match attempt(late_v) {
+            let late_v = verify_in(late.view(), alloc).ok();
+            if late_v.is_none() {
+                span.record("failed", "the late passes' form failed verify");
+            }
+            drop(span);
+            if let Some(late_v) = late_v {
+                match tried(blaze_trace::info_span!(target: "blaze", "sota x64 form: the late passes'", refused = blaze_trace::field::Empty), late_v) {
                     Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
                     Err(why) => last = why,
                 }
             }
-            match attempt(opt_v) {
+            match tried(blaze_trace::info_span!(target: "blaze", "sota x64 form: the mid-end's", refused = blaze_trace::field::Empty), opt_v) {
                 Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
                 Err(why) => last = why,
             }
         }
     }
-    match attempt(base) {
+    match tried(blaze_trace::info_span!(target: "blaze", "sota x64 form: as built", refused = blaze_trace::field::Empty), base) {
         Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
         Err(why) => last = why,
     }
     // A vector op the emitter does not take: the whole function made scalar.
     if pre_owned.is_none() && matches!(blaze_lir::legalize::needed(&func.view()), Ok(true)) {
+        let span = blaze_trace::info_span!(target: "blaze", "sota x64 record: legalize after a refusal").entered();
         let (legal_owned, legal_called) = crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?;
+        drop(span);
         if let Some(owned) = legal_owned.as_ref()
             && let Ok(legal_v) = verify_in(owned.view(), alloc)
         {
             called = legal_called;
-            match attempt(legal_v) {
+            match tried(blaze_trace::info_span!(target: "blaze", "sota x64 form: legalized", refused = blaze_trace::field::Empty), legal_v) {
                 Ok((rec, insts)) => return Ok((rec, insts, called, CallClobbers::C_ABI_X64)),
                 Err(why) => last = why,
             }
@@ -1586,11 +1616,18 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
         // The Sota tier makes the record; a function it refuses (by name, `emit_sota_x64_record`)
         // is made by the Reference tier (pass_x64.rs), as on AArch64, where a function `misel`
         // and `isel` refuse is made by `emit_record_sourced` (`try_emit_sota_a64_core`'s `None`).
-        if (func.view().head.attrs & FnAttrs::NAKED) == 0
-            && let Ok(made) = emit_sota_x64_record(func, names, routines, opts, traps, alloc)
-        {
-            return Ok(made);
-        }
+        // The Reference tier's emit runs under a span naming the Sota tier's refusal (`refused`),
+        // so how many functions each refusal costs, and their time, show in the profile.
+        let refused: &'static str = if (func.view().head.attrs & FnAttrs::NAKED) != 0 {
+            "a `#[unsafe(naked)]` function"
+        } else {
+            match emit_sota_x64_record(func, names, routines, opts, traps, alloc) {
+                Ok(made) => return Ok(made),
+                Err(RecordEmitError::Refused { refusal: TierError::Refused { what, .. }, .. }) => what,
+                Err(_) => "the x86-64 Sota tier made no record (not a refusal by name)",
+            }
+        };
+        let _span = blaze_trace::info_span!(target: "blaze", "sota x64: the reference tier's record (sota refused)", refused).entered();
         let isa = Isa { arch: Arch::X86_64, lse: false, os };
         let (rec, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
         return Ok((rec, insts, called, CallClobbers::C_ABI_X64));

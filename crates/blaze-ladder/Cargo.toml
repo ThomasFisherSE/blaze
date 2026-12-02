@@ -129,6 +129,8 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-alloc-count.workspace = true
 # tests/toolchain_store/mod.rs: the `names` producer's digest in the prepared std world's key.
 blaze-producers.workspace = true
+# examples/sota_census_x64.rs: a thread sink summing the Sota tier's phase spans.
+blaze-trace.workspace = true
 
 [features]
 # D161 step 3's oracle over every body any test checks (front2 tables/task.rs `compare_asks`):

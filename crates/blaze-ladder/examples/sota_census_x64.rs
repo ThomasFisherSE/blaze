@@ -21,7 +21,9 @@
 //!    each form in turn), three example functions;
 //! 3. `CODE`: instruction bytes of each tier over the bodies all of them emitted;
 //! 4. `TIME`: nanoseconds of emission per body, per tier and profile, over those bodies (this
-//!    process's monotonic clock; a JIT's compile latency is the fast profile's).
+//!    process's monotonic clock; a JIT's compile latency is the fast profile's);
+//! 5. `PHASES`: per Sota profile, the self time of each phase span the tier opens (sota/mod.rs's
+//!    forms, sota/x86_64.rs's passes), summed over those bodies, and the slowest bodies' own.
 //!
 //! A tier that panics on a body counts it under `panic: <message>` (rule 20). A walk that stops
 //! prints `WALK STOPPED: <error>` after the tables and exits 1. A failure of the census itself
@@ -187,14 +189,99 @@ fn panic_class(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// One emitter's results over every body: per body, its instruction bytes and nanoseconds, or
-/// its refusal's class.
+/// its refusal's class; and per body, the self time of each phase span the tier opened.
 struct Column {
     name: &'static str,
     made: Vec<Option<(u64, u64)>, Global>,
     refused: Classes,
+    phases: Vec<Vec<(&'static str, u64), Global>, Global>,
+    /// Per body, each form's refusal recorded on its span (`refused`, `failed`): `<span>: <why>`.
+    forms: Vec<Vec<String, Global>, Global>,
+}
+
+/// The census's thread sink: each span's self time (its own, less the spans inside it), summed
+/// by name over one body's emission, by this process's monotonic clock. A dev tool's: the
+/// Sota tier's spans name its phases (sota/x86_64.rs, sota/mod.rs).
+struct PhaseClock {
+    state: std::sync::Mutex<PhaseState>,
+}
+
+struct PhaseState {
+    /// Each span of this body by its id (one more than its index).
+    names: Vec<&'static str, Global>,
+    /// The entered spans, innermost last: id, when entered, the nanoseconds of spans inside.
+    open: Vec<(u64, Instant, u64), Global>,
+    body: BTreeMap<&'static str, u64>,
+    /// The values recorded on this body's spans after they began: `<span>: <value>`.
+    said: Vec<String, Global>,
+}
+
+static PHASES: PhaseClock = PhaseClock {
+    // `Vec::new` (in `Global`): `new_in` is not a `const fn` yet.
+    state: std::sync::Mutex::new(PhaseState { names: Vec::new(), open: Vec::new(), body: BTreeMap::new(), said: Vec::new() }),
+};
+
+impl PhaseClock {
+    fn state(&self) -> std::sync::MutexGuard<'_, PhaseState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The body's phases, by name, and what its spans said, and a clean slate for the next.
+    fn take(&self) -> (Vec<(&'static str, u64), Global>, Vec<String, Global>) {
+        let mut s = self.state();
+        s.names.clear();
+        s.open.clear();
+        let mut out = Vec::new_in(Global);
+        out.extend(std::mem::take(&mut s.body));
+        (out, std::mem::replace(&mut s.said, Vec::new_in(Global)))
+    }
+}
+
+impl blaze_trace::Sink for PhaseClock {
+    fn enabled(&self, meta: &'static blaze_trace::Metadata<'static>) -> bool {
+        meta.name().starts_with("sota x64")
+    }
+
+    fn new_span(&self, span: &blaze_trace::Attributes<'_>) -> blaze_trace::Id {
+        let mut s = self.state();
+        s.names.push(span.metadata().name());
+        blaze_trace::Id::from_u64(s.names.len() as u64)
+    }
+
+    fn record(&self, span: &blaze_trace::Id, values: &blaze_trace::Record<'_>) {
+        let mut s = self.state();
+        let name = s.names.get((span.into_u64() - 1) as usize).copied().unwrap_or("(a span not seen begin)");
+        let said = match values.value() {
+            blaze_trace::Value::Str(text) => format!("{name}: {text}"),
+            other => format!("{name}: {other:?}"),
+        };
+        s.said.push(said);
+    }
+
+    fn event(&self, _: &blaze_trace::Event<'_>) {}
+
+    fn enter(&self, span: &blaze_trace::Id) {
+        self.state().open.push((span.into_u64(), Instant::now(), 0));
+    }
+
+    fn exit(&self, span: &blaze_trace::Id) {
+        let mut s = self.state();
+        let Some((id, at, inside)) = s.open.pop() else { return };
+        assert_eq!(id, span.into_u64(), "the census's spans exit innermost first");
+        let took = at.elapsed().as_nanos() as u64;
+        if let Some(outer) = s.open.last_mut() {
+            outer.2 += took;
+        }
+        let name = s.names[(id - 1) as usize];
+        *s.body.entry(name).or_default() += took.saturating_sub(inside);
+    }
 }
 
 impl Column {
+    fn new(name: &'static str) -> Column {
+        Column { name, made: Vec::new_in(Global), refused: Classes::default(), phases: Vec::new_in(Global), forms: Vec::new_in(Global) }
+    }
+
     fn emitted(&self) -> usize {
         self.made.iter().filter(|m| m.is_some()).count()
     }
@@ -259,23 +346,27 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     // (code_records.rs `export_machine`, sota/mod.rs `emit_sota_record_measured`).
     let machine = Machine { arch: blaze_emit::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 };
     let mut columns = [
-        Column { name: "reference", made: Vec::new_in(Global), refused: Classes::default() },
-        Column { name: "sota fast", made: Vec::new_in(Global), refused: Classes::default() },
-        Column { name: "sota hot", made: Vec::new_in(Global), refused: Classes::default() },
+        Column::new("reference"),
+        Column::new("sota fast"),
+        Column::new("sota hot"),
     ];
     for body in bodies.iter() {
         let callees = body.callees();
         let names = InstanceNames { funcs: &callees, statics: &body.statics, c_statics: &[], vtables: &body.vtables, tls: &body.tls };
         for (k, column) in columns.iter_mut().enumerate() {
+            let _ = PHASES.take();
             let from = Instant::now();
-            let made = catch_unwind(AssertUnwindSafe(|| match k {
+            let made = blaze_trace::with_thread_sink(&PHASES, || catch_unwind(AssertUnwindSafe(|| match k {
                 0 => emit_record_measured(body.func.verified(), &names, &RoutinePlaces::NONE, isa, &[], alloc).map(|(_, insts, _)| u64::from(insts)),
                 1 => emit_sota_x64_record(body.func.verified(), &names, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine_fast(machine), &[], alloc)
                     .map(|(_, insts, _, _)| u64::from(insts)),
                 _ => emit_sota_x64_record(body.func.verified(), &names, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine(machine), &[], alloc)
                     .map(|(_, insts, _, _)| u64::from(insts)),
-            }));
+            })));
             let ns = from.elapsed().as_nanos() as u64;
+            let (phases, said) = PHASES.take();
+            column.phases.push(phases);
+            column.forms.push(said);
             match made {
                 Ok(Ok(insts)) => column.made.push(Some((insts, ns))),
                 Ok(Err(error)) => {
@@ -321,6 +412,64 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
             slow.sort_unstable_by(|a, b| b.cmp(a));
             let named: Vec<String> = slow.iter().take(3).map(|&(ns, i)| format!("{} ({} ns, {} LIR insts)", bodies[i].function, ns, bodies[i].func.verified().view().len())).collect();
             let _ = writeln!(out, "SLOWEST {}: {}", c.name, named.join("; "));
+            // Each slow body's phases, the most first.
+            for &(_, i) in slow.iter().take(3) {
+                let mut phases = c.phases[i].clone();
+                phases.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                let said: Vec<String> = phases.iter().take(6).map(|(name, ns)| format!("{name} {ns}")).collect();
+                if !said.is_empty() {
+                    let _ = writeln!(out, "  {}: {}", bodies[i].function, said.join("; "));
+                }
+            }
+        }
+        let _ = writeln!(out);
+        // The forms a column tried and refused before the one it took (its record hides them),
+        // and those of the bodies it refused, by span and reason.
+        for c in columns.iter() {
+            for (made, title) in [(true, "HIDDEN BY A LATER FORM (the body emitted)"), (false, "OF A REFUSED BODY")] {
+                let mut by: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
+                for (i, said) in c.forms.iter().enumerate() {
+                    if c.made[i].is_some() != made {
+                        continue;
+                    }
+                    for line in said {
+                        let row = by.entry(line.as_str()).or_default();
+                        row.0 += 1;
+                        if row.1.len() < 3 {
+                            row.1.push(&*bodies[i].function);
+                        }
+                    }
+                }
+                if by.is_empty() {
+                    continue;
+                }
+                let mut rows: Vec<(&str, (usize, Vec<&str>))> = by.into_iter().collect();
+                rows.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+                let total: usize = rows.iter().map(|r| r.1.0).sum();
+                let _ = writeln!(out, "{} FORM REFUSALS {title}: {total}", c.name.to_uppercase());
+                for (line, (n, examples)) in rows {
+                    let _ = writeln!(out, "  {n:>6} {line} (e.g. {})", examples.join(", "));
+                }
+            }
+        }
+        let _ = writeln!(out);
+        // Each column's phases over those bodies: the self nanoseconds of each span by name.
+        for c in columns.iter() {
+            let mut sum: BTreeMap<&'static str, u64> = BTreeMap::new();
+            for &i in &all {
+                for &(name, ns) in &c.phases[i] {
+                    *sum.entry(name).or_default() += ns;
+                }
+            }
+            if sum.is_empty() {
+                continue;
+            }
+            let mut rows: Vec<(&'static str, u64)> = sum.into_iter().collect();
+            rows.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let _ = writeln!(out, "PHASES {} (self ns over the {} bodies):", c.name, all.len());
+            for (name, ns) in rows {
+                let _ = writeln!(out, "  {ns:>14} {name}");
+            }
         }
         let _ = writeln!(out);
     }

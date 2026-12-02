@@ -980,7 +980,11 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
     let has_avx512 = features & blaze_tier::Machine::AVX512 != 0;
+    // Each phase a span (its time the phase's alone): what a slow emit spent it on.
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: check").entered();
     check_x64_subset(&view, has_bmi2, has_fma, has_avx2, has_avx512)?;
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: tail calls and block layout").entered();
 
     // Each `unreachable`'s ordinal among the function's in the input's layout order (what a
     // build's `TrapSource` names), counted before the blocks are reordered below.
@@ -1050,6 +1054,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, crate::Os::Linux, alloc);
     let block_order = compute_block_layout(&view, alloc).order;
 
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: slots, uses and constants").entered();
+
     // 0. Layout local stack slots at `[rsp + 0..spill_base]`.
     let mut slot_cursor = 0u64;
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
@@ -1105,6 +1112,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
 
     // 2. ISLE-style x86-64 pattern fusion (`lea [a + b*scale]`, SIB `[base + idx*scale]`, `cmp+jcc`, `cmp+cmovcc`).
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: fusion").entered();
     let mut fusion: Vec<X64Fusion, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut skip_emit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut slot_folded: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
@@ -1397,6 +1406,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
 
     // 3. Loop-Weighted, Coalescing Chordal-SSA Register Allocation for System V AMD64!
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: uses and calls").entered();
     let mut last_use: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut has_any_use: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut use_weight: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
@@ -1450,6 +1461,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             });
         }
     }
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: back-edge liveness").entered();
     loop {
         let mut changed = false;
         for b in 0..blocks {
@@ -1483,6 +1496,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         }
     }
 
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: hints").entered();
     // An `sret` parameter (the first, check_x64_sig) goes back in `rax` (psABI 3.2.3,
     // "Returning of Values"), so it lives to the function's end.
     let sret_param = view
@@ -1593,6 +1608,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             set_at(&mut pair_first, src, u32_of(j));
         }
     }
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: allocation sweep").entered();
     let mut sweep: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     for pos in 0..len {
         if x64_pair_project_src(&view, pos).is_some() {
@@ -1761,6 +1778,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
 
     // 4. Emit System V AMD64 machine bytes!
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: instructions").entered();
     let mut code: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len * 6 + 32, alloc);
     let mut patches: Vec<Rel32Patch, Alloc<'a>> = Vec::new_in(alloc);
     let mut block_byte_off: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
@@ -5427,6 +5446,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
 
     // 5. Patch all intra-function rel32 jump displacements.
+    drop(phase);
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: patches, data rows and frame").entered();
     for p in &patches {
         let target_off = at_usize(&block_byte_off, to_idx(p.target_block));
         patch_rel32(&mut code, p.disp_at, target_off);
@@ -5499,6 +5520,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
 
     out.code = code;
+    drop(phase);
     Ok((out, insts))
 }
 
