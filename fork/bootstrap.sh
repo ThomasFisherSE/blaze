@@ -30,5 +30,7 @@ targets='["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "wasm64-blaze-was
   && HOME=$BF/home nice -n 19 "$CARGO_TARGET_DIR/release/toolchain_cut" \
   "{\"tree\": \"$src\", \"targets\": $targets, \"registry\": \"$BF/registry-cache\", \"sources\": \"\", \"shelf\": \"$BF/home/.blaze/v2/toolchain\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}") \
   >"$log/toolchain-cut.log" 2>&1
+echo "clang shelf (the pinned x64 LLVM, about 2 GB to download, 688M unpacked) -> $log/clang-shelf.log"
+"$src/fork/clang-shelf.sh" "$BF/home" >"$log/clang-shelf.log" 2>&1
 "$BF/stage0/blaze" --version
 echo "done: run blaze as  HOME=$BF/home $BF/stage0/blaze <cmd> --workers 3"
