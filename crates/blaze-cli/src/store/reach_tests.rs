@@ -15,6 +15,13 @@
 //! The control (rule 23): the program root planted off (`keep_program` not called) makes the
 //! same history's last run make its code again, and the oracle says so.
 //!
+//! An edit undone (`edit_undone`): one checkout's program run, one instance's text edited and
+//! run (each edit another code key), a sweep, and the first text run again. The oracle: that
+//! run makes nothing while fewer than `PROGRAM_GENERATIONS` texts came between (the program
+//! root's earlier generations name the first text's index), and makes the edited instance
+//! again past them (the bound). The control: the earlier generations planted off
+//! (`Plant::NoEarlierGenerations`) make the run after one edit undone make it again.
+//!
 //! The toolchain's code (`CodeClass::Toolchain`, std's instances) is kept by the toolchain's
 //! root (store/roots.rs `keep_toolchain`), not by a program's: a NEW checkout that first runs
 //! after the checkout that made std's code has expired finds all of it. Its control: the
@@ -38,7 +45,7 @@ use blaze_ids::ContentId;
 use blaze_ladder::code_records::{CodeKey, CodeStore};
 
 use super::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx};
-use super::roots::{CleanupLine, keep_program, keep_toolchain};
+use super::roots::{CleanupLine, PROGRAM_GENERATIONS, Plant, keep_program_planted, keep_toolchain};
 use crate::code_store::HomeCodeStore;
 use crate::start_list::{self, Certificate, HEAD, ListName, ROW, Today};
 
@@ -92,9 +99,25 @@ fn content(n: u32) -> CodeKey {
 struct Checkout {
     which: u8,
     program: core::ops::Range<u32>,
+    /// The instance of `program` whose text is edited, and which edit (from 1): instance `n`'s
+    /// edit `v` is instance `v * EDITED + n` (another code key and entry), as a body edited is
+    /// another key's code.
+    edited: Option<(u32, u32)>,
 }
 
+/// What an instance edited is numbered: [`Checkout::edited`].
+const EDITED: u32 = 1 << 16;
+
 impl Checkout {
+    /// The instances its run calls, the edited one under its edited number.
+    fn instances(&self) -> impl Iterator<Item = u32> + use<> {
+        let edited = self.edited;
+        self.program.clone().map(move |n| match edited {
+            Some((at, v)) if at == n => v * EDITED + n,
+            _ => n,
+        })
+    }
+
     fn list_name(&self) -> ListName {
         ListName::of(&ContentId::of("reach test shape", &[self.which]))
     }
@@ -108,7 +131,7 @@ impl Checkout {
     /// The start list this program's run writes: one code row per instance.
     fn list(&self) -> std::vec::Vec<u8> {
         let mut bytes = std::vec![0u8; HEAD];
-        for n in self.program.clone() {
+        for n in self.instances() {
             let mut row = [0u8; ROW];
             row[1..5].copy_from_slice(&n.to_le_bytes());
             row[33..65].copy_from_slice(&code(n).0.0);
@@ -130,7 +153,7 @@ struct Ran {
 /// key's pointer and made (put under its content key, pointed) on a miss; the start list
 /// written; the program root set when `keep`; one slice folded; the commit after the answer.
 fn run(sim: Sim, n: u64, checkout: Checkout, keep: bool) -> (Sim, Ran) {
-    let (sim, ran, _) = run_with(sim, n, checkout, Keep { program: keep, toolchain: true }, 0..0);
+    let (sim, ran, _) = run_with(sim, n, checkout, Keep { program: keep, toolchain: true, plant: Plant::None }, 0..0);
     (sim, ran)
 }
 
@@ -139,6 +162,8 @@ fn run(sim: Sim, n: u64, checkout: Checkout, keep: bool) -> (Sim, Ran) {
 struct Keep {
     program: bool,
     toolchain: bool,
+    /// The program root's planted bug, if any (store/roots.rs `Plant`).
+    plant: Plant,
 }
 
 /// [`run`] with the roots `keep` sets, the program also calling the toolchain's instances
@@ -148,7 +173,7 @@ fn run_with(sim: Sim, n: u64, checkout: Checkout, keep: Keep, std: core::ops::Ra
     let lent = process(sim, n);
     let (mut made, mut found, mut std_made) = (0, 0, 0);
     let mut codes = HomeCodeStore::new(&lent);
-    let called = std.clone().map(|i| (i, CodeClass::Toolchain)).chain(checkout.program.clone().map(|i| (i, CodeClass::Program)));
+    let called = std.clone().map(|i| (i, CodeClass::Toolchain)).chain(checkout.instances().map(|i| (i, CodeClass::Program)));
     for (i, class) in called {
         let hit = match codes.pointed(code(i)).expect("a pointer read") {
             Some(target) => codes.get(target).expect("an entry read") == Some(&entry(i)[..]),
@@ -172,7 +197,7 @@ fn run_with(sim: Sim, n: u64, checkout: Checkout, keep: Keep, std: core::ops::Ra
     let held = start_list::held(&lent, &today.name).expect("the list read").map(<[u8]>::to_vec);
     start_list::write(&lent, &today.name, held.as_deref(), &list).expect("the list written");
     if keep.program {
-        let (_rooted, kept) = keep_program(&lent, &today, Some(&list), &walked).expect("the program's root");
+        let (_rooted, kept) = keep_program_planted(&lent, &today, Some(&list), &walked, keep.plant).expect("the program's root");
         assert_eq!(kept.stale_rows, 0, "a row just made names no target");
     }
     if keep.toolchain {
@@ -200,7 +225,7 @@ fn a_left(sim: Sim, n: u64) -> (Sim, u32, bool) {
             left += 1;
         }
     }
-    let list = start_list::held(&lent, &Checkout { which: 1, program: A }.list_name()).expect("a list read").is_some();
+    let list = start_list::held(&lent, &Checkout { which: 1, program: A, edited: None }.list_name()).expect("a list read").is_some();
     after_answer(&test_cx(), &lent, 0).expect("the reader's commit");
     (back(lent), left, list)
 }
@@ -220,8 +245,8 @@ fn disk(sim: &mut Sim) -> u64 {
 /// What the history showed: each claim broken, in words, and the last run of the second
 /// checkout. `keep` false is the control.
 fn history(keep: bool) -> (std::vec::Vec<std::string::String>, Ran) {
-    let a = Checkout { which: 1, program: A };
-    let b = Checkout { which: 2, program: B };
+    let a = Checkout { which: 1, program: A, edited: None };
+    let b = Checkout { which: 2, program: B, edited: None };
     let mut problems = std::vec::Vec::new();
     let mut n = 0u64;
     let mut next = || {
@@ -281,7 +306,7 @@ const STD: core::ops::Range<u32> = 100..108;
 /// idle commands fold slices; then a NEW checkout runs for the first time. Answers what that
 /// run made of std's code and the slices' cleanup lines. `toolchain` false is the control.
 fn toolchain_history(toolchain: bool) -> (u32, std::vec::Vec<std::string::String>) {
-    let keep = Keep { program: true, toolchain };
+    let keep = Keep { program: true, toolchain, plant: Plant::None };
     let mut n = 0u64;
     let mut next = || {
         n += 1;
@@ -289,7 +314,7 @@ fn toolchain_history(toolchain: bool) -> (u32, std::vec::Vec<std::string::String
     };
     let mut problems = std::vec::Vec::new();
     let sim = Sim::new(47, Faults::default());
-    let (mut sim, first, std_first) = run_with(sim, next(), Checkout { which: 1, program: A }, keep, STD);
+    let (mut sim, first, std_first) = run_with(sim, next(), Checkout { which: 1, program: A, edited: None }, keep, STD);
     if (first.made, std_first) != (32, 8) {
         problems.push(std::format!("the first run made {} and {} of std's, not 32 and 8", first.made, std_first));
     }
@@ -314,7 +339,7 @@ fn toolchain_history(toolchain: bool) -> (u32, std::vec::Vec<std::string::String
     if left != 0 {
         problems.push(std::format!("the expired checkout left {left} of its {} own instances: no sweep ran", A_ONLY.len()));
     }
-    let (_sim, _fresh, std_made) = run_with(sim, next(), Checkout { which: 3, program: 48..56 }, keep, STD);
+    let (_sim, _fresh, std_made) = run_with(sim, next(), Checkout { which: 3, program: 48..56, edited: None }, keep, STD);
     (std_made, problems)
 }
 
@@ -368,10 +393,10 @@ fn a_program_root_planted_off_makes_the_code_again() {
 /// keeping every toolchain record reachable across a sweep past `ROOT_LIFE_NS`.
 #[test]
 fn keep_toolchain_with_empty_puts_renews_in_o1_and_keeps_std_alive() {
-    let keep = Keep { program: true, toolchain: true };
+    let keep = Keep { program: true, toolchain: true, plant: Plant::None };
     let sim = Sim::new(53, Faults::default());
     // Cold run creates std's 8 records and writes `tool.<id>`.
-    let (mut sim, _first, std_first) = run_with(sim, 1, Checkout { which: 1, program: A }, keep, STD);
+    let (mut sim, _first, std_first) = run_with(sim, 1, Checkout { which: 1, program: A, edited: None }, keep, STD);
     assert_eq!(std_first, 8);
     let disk_before = disk(&mut sim);
 
@@ -401,6 +426,94 @@ fn keep_toolchain_with_empty_puts_renews_in_o1_and_keeps_std_alive() {
         n += 1;
         sim.advance(Duration::from_secs(1));
     }
-    let (_sim, _fresh, std_made) = run_with(sim, n, Checkout { which: 3, program: 48..56 }, keep, STD);
+    let (_sim, _fresh, std_made) = run_with(sim, n, Checkout { which: 3, program: 48..56, edited: None }, keep, STD);
     assert_eq!(std_made, 0, "renewed toolchain root must keep all 8 std records alive");
+}
+
+/// Idle commands fold slices until what no root names is gone: past a lease and a grace, then
+/// a grace again (the files a slice retired are unlinked).
+fn sweep(mut sim: Sim, n: &mut u64) -> Sim {
+    sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + MINUTE);
+    for _ in 0..4 {
+        *n += 1;
+        sim = idle(sim, *n);
+        sim.advance(Duration::from_secs(1));
+    }
+    sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
+    for _ in 0..2 {
+        *n += 1;
+        sim = idle(sim, *n);
+    }
+    sim
+}
+
+/// The program of the edit histories: instance 15's code is large (16 KiB) and the rest small,
+/// so once its first text is edited away the segment that holds that text's code is mostly
+/// dead, and a slice sweeps what no root names of it.
+const EDITS: core::ops::Range<u32> = 15..32;
+
+/// One checkout's history: its program run, then instance 15 edited `edits` times (each
+/// another text, each run), a sweep, and the first text run again. Answers what that last run
+/// made of the program (1 when instance 15's first code was let go of), and the claims broken.
+fn edit_undone(edits: u32, plant: Plant) -> (u32, std::vec::Vec<std::string::String>) {
+    let keep = Keep { program: true, toolchain: true, plant };
+    let first = Checkout { which: 4, program: EDITS, edited: None };
+    let mut problems = std::vec::Vec::new();
+    let mut n = 0u64;
+    let sim = Sim::new(61, Faults::default());
+    n += 1;
+    let (mut sim, ran, _) = run_with(sim, n, first.clone(), keep, 0..0);
+    if ran.made != EDITS.len() as u32 {
+        problems.push(std::format!("the first run made {} of {}", ran.made, EDITS.len()));
+    }
+    for v in 1..=edits {
+        n += 1;
+        let (next, ran, _) = run_with(sim, n, Checkout { edited: Some((15, v)), ..first.clone() }, keep, 0..0);
+        sim = next;
+        if (ran.made, ran.found) != (1, EDITS.len() as u32 - 1) {
+            problems.push(std::format!("edit {v}'s run made {} and found {}, not 1 and {}", ran.made, ran.found, EDITS.len() - 1));
+        }
+    }
+    sim = sweep(sim, &mut n);
+    n += 1;
+    let (_sim, undone, _) = run_with(sim, n, first, keep, 0..0);
+    (undone.made, problems)
+}
+
+/// Asserts: an edit undone finds its code again, after a sweep, while fewer than
+/// `PROGRAM_GENERATIONS` runs of other texts came between: the program root's earlier
+/// generations name it. (The x86-64 hello fixture's `greet` edited and reverted made it again:
+/// "1 compiled" at the revert, its code swept with the index the edit's run replaced.)
+/// Prints "reach generations: an edit undone after 1 and after 7 edits made 0 and 0".
+#[test]
+fn an_edit_undone_finds_its_code_again() {
+    let (once, problems) = edit_undone(1, Plant::None);
+    assert!(problems.is_empty(), "{problems:?}");
+    let (seven, problems) = edit_undone(u32::from(PROGRAM_GENERATIONS) - 1, Plant::None);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!((once, seven), (0, 0), "the first text's code was made again after an edit undone");
+    std::println!("reach generations: an edit undone after 1 and after {} edits made {once} and {seven}", PROGRAM_GENERATIONS - 1);
+}
+
+/// Asserts the bound: past `PROGRAM_GENERATIONS - 1` later texts, the first text's index is let
+/// go of with its slot, and its code is swept: the roots keep at most that many generations.
+/// Prints "reach generations: an edit undone after 8 edits made 1".
+#[test]
+fn a_program_keeps_a_bounded_number_of_generations() {
+    let (made, problems) = edit_undone(u32::from(PROGRAM_GENERATIONS), Plant::None);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(made, 1, "the first text's code outlived {PROGRAM_GENERATIONS} later texts: the generations are not bounded");
+    std::println!("reach generations: an edit undone after {PROGRAM_GENERATIONS} edits made {made}");
+}
+
+/// The control (rule 23): the earlier generations planted off, so the index the edit's run
+/// replaced names nothing any more, the sweep lets instance 15's first code go, and the run
+/// after the edit undone makes it again.
+/// Prints "reach generations control: no earlier generations: the edit undone made 1".
+#[test]
+fn the_oracle_catches_a_program_root_without_earlier_generations() {
+    let (made, problems) = edit_undone(1, Plant::NoEarlierGenerations);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(made, 1, "the first text's code was kept with no earlier generation: the cause is not the generations");
+    std::println!("reach generations control: no earlier generations: the edit undone made {made}");
 }
