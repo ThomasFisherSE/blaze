@@ -389,6 +389,18 @@ impl ExpandCx for Counted<'_, '_> {
         self.cx.place_of_call(what, call)
     }
 
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.cx.written()
+    }
+
+    fn written_of_call(&self, call: u32) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.cx.written_of_call(call)
+    }
+
+    fn read_written_file(&self) -> Result<(), HostError> {
+        self.cx.read_written_file()
+    }
+
     fn run_proc_macro<'a>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
         let krate = match def.kind() {
             blaze_expand::MacroKind::ProcMacro { krate, .. } => self.labels.get(&krate).map_or("?", String::as_str),

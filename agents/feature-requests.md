@@ -121,3 +121,17 @@ Format for new entries:
 - **Kind**: `strictness/lint`
 - **Friction / Bug**: blaze-sql's test did `include_str!("../../../blaze-profile/sql/views.sql")`, so a crate's tests depended on another crate's files with no dependency edge to say so; the graph showed blaze-profile with no users while one existed. The smoke harness diagnosed a failed step with `blaze debug sql`, a command the CLI no longer has, so its diagnosis always failed; blaze-script's list of expected commands still names `debug sql` and `daemon`.
 - **Request**: A lint refuses `include_str!`/`include_bytes!` of a path outside the crate's own directory; a script's `blaze` subcommands are checked against blaze-cli's one command table at build time.
+
+### 2026-12-02 — A token carries no place, so a proc macro's position questions are answered only for the call site
+
+- **Area**: `crates/blaze-expand/src/tokens.rs`, `crates/blaze-proc-macro/src/server.rs`, `crates/blaze-scope/src/task/lower.rs`
+- **Kind**: `language`
+- **Friction / Bug**: `proc_macro::Span::{line, column}` (stable since 1.88) are answered for the call site only, counted from the call's place (`ProcCall::written`) and recorded as reads of the run. A token of the input has no offset in its file, so its `line`, `column` and `byte_range`, the end of the call site (`Span::end`), and an attribute's or derive's call site (the item hosts place the item, not its `#[..]`) are refused by name. A macro that reports positions of its input (proc-macro2's `span-locations`) stops there.
+- **Request**: Each token of a call's input carries its item-relative offset (a column beside the context), filled into an absolute position late, at the one run that asks, as the call site's is; and the item hosts place an attribute's and a derive's own path.
+
+### 2026-12-02 — A position read in eager input wakes nothing when only a line moves
+
+- **Area**: `crates/blaze-expand/src/cx.rs` (`Recorder::place`), `crates/blaze-cli/src/engine_names.rs` (`finish`)
+- **Kind**: `stricter`
+- **Friction / Bug**: a crate's names task reads its files' `Surface`s (item-relative), so a blank line above a call moves no cell it reads. A proc macro that asks its call site's line now also reads its file's bytes (`ExpandCx::read_written_file`, a data read of the file), so it is asked again; `line!()`/`column!()` in eager input (`concat!(line!())`) still records only a `Line`/`Column` read of the expansion, which nothing asks again until something else re-solves the crate: its answer stays stale across such an edit.
+- **Request**: the eager `Line`/`Column` reads take the same file-bytes read (`Recorder::place` asking `read_written_file`, one home for "an answer counted from the file's text"), with a test that adds a line above `concat!(line!())` and sees the crate solved again.

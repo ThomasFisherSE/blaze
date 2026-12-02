@@ -627,6 +627,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             inside,
             depth,
             written,
+            own: None,
             written_range: at.written,
             block: at.block,
             answers: Vec::new_in(self.alloc),
@@ -635,7 +636,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     }
 
     /// Expands `name!(input)`: its key, its expansion's tokens, and whether the macro is defined
-    /// in a crate other than the caller's own (`non_local`).
+    /// in a crate other than the caller's own (`non_local`). `own`: the call is itself written
+    /// in the body's text at `at.written` (a [`CallInput::Text`] call), so a proc macro it runs
+    /// is placed there ([`CallFrame::own`]); a call an expansion wrote is not.
     fn call(
         &mut self,
         path: &str,
@@ -647,9 +650,15 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         locals: &[LocalMacro<'_>],
         mut cfg: Option<&mut (dyn crate::Cfg + '_)>,
         written: Option<u32>,
+        own: bool,
     ) -> Result<(ContentId, TokenStream<'a>, bool), Refused<'a>> {
         let mut parents: AVec<'a, CallFrame<'d, 'a>> = Vec::new_in(self.alloc);
         let mut current = self.call_frame(path, at, input, edition, inside, depth, locals, written)?;
+        // Only the first frame can be the written call: the frames after it are calls in its
+        // eager input or in its expansion, which a macro wrote.
+        if own {
+            current.own = current.written;
+        }
         loop {
             if let Some(n) = current.pending.pop() {
                 if n.kind != NestedKind::FnLike {
@@ -702,7 +711,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 let key = call_key(def, &call).0;
                 let result = match cfg.as_deref_mut() {
                     Some(cfg) => {
-                        let cx = BodyCx { host: &self.cx, cfg: core::cell::RefCell::new(cfg), alloc: self.alloc, written: current.written };
+                        let cx = BodyCx { host: &self.cx, cfg: core::cell::RefCell::new(cfg), alloc: self.alloc, written: current.written, own: current.own };
                         expand_with(def, prepared, &call, &cx, self.alloc)
                     }
                     None => expand_with(def, prepared, &call, &self.cx, self.alloc),
@@ -864,6 +873,10 @@ struct CallFrame<'d, 'a> {
     inside: Inside,
     depth: u32,
     written: Option<u32>,
+    /// `written` when this frame's call is that written call itself, not one nested in it
+    /// through eager input or written by an expansion of it: where a proc macro it runs is
+    /// placed ([`ExpandCx::written_of_call`]).
+    own: Option<u32>,
     written_range: Option<blaze_surface::Range>,
     block: Option<blaze_surface::ItemKey>,
     answers: AVec<'a, TokenStream<'a>>,
@@ -922,9 +935,25 @@ struct BodyCx<'x, 'c, 'm, C> {
     /// asked of the host by [`ExpandCx::place_of_call`]. `None`: no written call (the host's
     /// `place`, which refuses them).
     written: Option<u32>,
+    /// `written` when the call being expanded IS that written call ([`CallFrame::own`]): where
+    /// a proc macro's call site is placed ([`ExpandCx::written_of_call`]). A call nested in
+    /// it, or one an expansion wrote, has none: its call site is not in the body's text.
+    own: Option<u32>,
 }
 
 impl<C: ExpandCx> ExpandCx for BodyCx<'_, '_, '_, C> {
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        match (self.own, self.written) {
+            (Some(call), _) => self.host.written_of_call(call),
+            (None, Some(_)) => Err(blaze_expand::Unplaced::Elsewhere),
+            (None, None) => self.host.written(),
+        }
+    }
+
+    fn read_written_file(&self) -> Result<(), blaze_expand::HostError> {
+        self.host.read_written_file()
+    }
+
     fn env(&self, name: &str) -> Result<Option<&str>, blaze_expand::HostError> {
         self.host.env(name)
     }
@@ -1110,7 +1139,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         let at = PathAt { mark: path_mark, written: None, block: None };
         let result = self
             .input(CallInput::Text(input), input_marks, edition)
-            .and_then(|input| self.call(path, at, input, edition, Inside::Plain, 0, &[], Some(cfg), None));
+            .and_then(|input| self.call(path, at, input, edition, Inside::Plain, 0, &[], Some(cfg), None, false));
         match result {
             Ok((key, tokens, non_local)) => {
                 out.key = key;
@@ -1148,9 +1177,10 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
             }
         }
         let before = self.reads.list().len();
+        let own = matches!(call.input, CallInput::Text(_));
         let result = self
             .input(call.input, call.input_marks, call.edition)
-            .and_then(|input| self.call(call.path, at, input, call.edition, Inside::Plain, 0, call.locals, Some(cfg), None));
+            .and_then(|input| self.call(call.path, at, input, call.edition, Inside::Plain, 0, call.locals, Some(cfg), None, own));
         // Its reads (an eager input's nested calls' included) joined on success and on the
         // call's error alike (`call`): placed at this call.
         self.note_reads(Some(call.range), call.path, blaze_surface::CallShape::FnLike, before);

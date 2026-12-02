@@ -1041,7 +1041,11 @@ impl Runtime {
         let failed = |why: String| named(CallError::Failed(why));
         let mut mark = self.parts.start();
         let mut run_input = Vec::new();
-        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| match error {
+        let served = call.file.ok().and_then(|shown| crate::sandbox::served_file(&package, shown));
+        // The package the call's place reads are valued in, after the run (the sandbox takes
+        // its own).
+        let placed_in = Arc::clone(&package);
+        let server = Server::new(edition, limits.server, call, served.as_deref(), self.heap.alloc(), &mut run_input).map_err(|error| match error {
             ServerError::Limit(limit) => named(CallError::Limit { limit, why: error.to_string() }),
             _ => failed(format!("its input could not be served: {error}")),
         })?;
@@ -1106,13 +1110,26 @@ impl Runtime {
             let answer = read.digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest);
             reads.push(ReadKind::ProcMacro, &read.subject, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
         }
-        // `Span::file` answered (server.rs, only where the call's file is known): the call's
-        // file is a read of the run, last, so a kept answer is taken only for a call whose
-        // file is shown the same (table.rs `list_holds`). Moving the call to another file
-        // runs it again; an edit elsewhere in its file does not.
-        if let (true, Ok(file)) = (host.server.asked_file, call.file) {
-            let answer = ReadAnswer::Digest(crate::sandbox::call_file_digest(file));
-            reads.push(ReadKind::ProcMacro, crate::sandbox::CALL_FILE, answer).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
+        // The call's place asked (server.rs: `Span::file`, the call site's `line`, `column`,
+        // `local_file`, each only where it is known): each a read of the run, last, so a kept
+        // answer is taken only for a call placed the same (table.rs `list_holds`). Moving the
+        // call to another file runs it again; a line added above a call whose macro asked its
+        // line runs it again; an edit elsewhere in its file, or above a call whose macro asked
+        // nothing of its place, does not (rule 71).
+        let asked = host.server.asked;
+        let place_reads = [
+            (asked.file, crate::sandbox::CALL_FILE),
+            (asked.site, crate::sandbox::CALL_SITE),
+            (asked.line, blaze_expand::CALL_LINE),
+            (asked.column, blaze_expand::CALL_COLUMN),
+            (asked.local_file, crate::sandbox::CALL_LOCAL_FILE),
+        ];
+        for subject in place_reads.into_iter().filter_map(|(asked, subject)| asked.then_some(subject)) {
+            // The server answered it, so it is known: valued as the table values it.
+            let Some(Some(digest)) = crate::sandbox::call_place_now(&placed_in, call, subject) else {
+                return Err(failed(format!("answered `{subject}`, which the call no longer answers")));
+            };
+            reads.push(ReadKind::ProcMacro, subject, ReadAnswer::Digest(digest)).map_err(|e| failed(format!("its reads do not fit: {e:?}")))?;
         }
         mark.lap(Part::Reads);
         let (handle, panicked) = match &outcome {
@@ -1140,7 +1157,7 @@ fn stopped_by(host: &mut Host, error: &wasmtime::Error, out_of_fuel: bool) -> Re
     if let Some(server_error) = host.server_error.take() {
         return Err(match server_error {
             ServerError::Limit(limit) => CallError::Limit { limit, why: server_error.to_string() },
-            ServerError::Position { .. } | ServerError::FileUnknown { .. } | ServerError::FileOfSite | ServerError::FileOfMadeToken => {
+            ServerError::Unplaced { .. } | ServerError::FileUnknown { .. } | ServerError::FileOfMadeToken => {
                 CallError::Refused(server_error.to_string())
             }
             _ => CallError::Failed(format!("its request was not the bridge's: {server_error}")),

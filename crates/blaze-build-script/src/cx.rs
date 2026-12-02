@@ -56,6 +56,18 @@ impl<C: ExpandCx> ExpandCx for ScriptCx<'_, C> {
         self.inner.place_of_call(what, call)
     }
 
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.inner.written()
+    }
+
+    fn written_of_call(&self, call: u32) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.inner.written_of_call(call)
+    }
+
+    fn read_written_file(&self) -> Result<(), HostError> {
+        self.inner.read_written_file()
+    }
+
     fn run_proc_macro<'a>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
         self.inner.run_proc_macro(def, call, alloc)
     }

@@ -390,6 +390,7 @@ fn lowering_depth_propagates_u32_past_u16_max() {
     let fragment = Fragment {
         marks: None,
         tokens: FragmentTokens::None,
+        copied: None,
         module,
         owner: module,
         text,

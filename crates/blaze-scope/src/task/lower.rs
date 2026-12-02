@@ -1991,6 +1991,11 @@ pub struct CallSrc<'t> {
     /// names ([`Attrs::others`]) the calls before it answer; its expansion's
     /// [`Fragment::kept`]. 0 for every other call.
     pub answered: u32,
+    /// Where the call itself is written in the file of its [`Loc`] (a function-like call's
+    /// path, an attribute's or a derive's item): what a proc macro's call site is placed by
+    /// (blaze-expand `ExpandCx::written`). `None` for a call a macro wrote (rustc places its
+    /// call site in that macro's text, which blaze does not keep) and for a check call.
+    pub own_at: Option<u32>,
     /// A derive call's: the name of the item it is written on (unraw), the self type of the
     /// impls a derive writes. What its refusal leaves a named gap at (D193 point 5:
     /// [`crate::items_record::each_refused_impl_row`], and the names record's failed row says
@@ -2141,6 +2146,9 @@ pub struct BodySrc<'t> {
     /// ([`crate::nested_input::ExpansionTokens::moved`]), so a call in a block of a body a
     /// macro wrote takes its input as the expansion's tokens (a `$crate` in it keeps its crate).
     pub tokens: Option<crate::nested_input::ExpansionTokens<'t>>,
+    /// Where `text` is written in the file of `loc` (`Lower::own_at`): its block module's
+    /// [`Fragment::copied`]. `None` for a body a macro wrote.
+    pub in_file: Option<u32>,
 }
 
 impl<'t> BodySrc<'t> {
@@ -2156,6 +2164,7 @@ impl<'t> BodySrc<'t> {
         place: (ItemKey, u32),
         marks: Option<crate::crate_roots::TextMarks<'t>>,
         tokens: FragmentTokens<'_, 't>,
+        in_file: Option<u32>,
     ) -> Option<BodySrc<'t>> {
         let holds = matches!(
             detail,
@@ -2180,6 +2189,7 @@ impl<'t> BodySrc<'t> {
             place,
             marks,
             tokens: tokens.get_for_body(),
+            in_file,
         })
     }
 }
@@ -2470,6 +2480,28 @@ pub struct Fragment<'c, 't> {
     /// The tokens `text` was rendered from (an expansion's; crate::nested_input): a call in it
     /// takes its input as a range of them.
     pub tokens: FragmentTokens<'c, 't>,
+    /// A body's block module rendered from a body written in a file ([`BodySrc::in_file`]):
+    /// where each slice of `text` was copied from there. What places a call written in the
+    /// body at its own line and column ([`CallSrc::own_at`]). `None`: any other fragment.
+    pub copied: Option<CopiedFrom<'c>>,
+}
+
+/// Where a block module's text ([`Fragment::copied`]) was copied from in its body's file.
+#[derive(Clone, Copy, Debug)]
+pub struct CopiedFrom<'c> {
+    /// The body's offset in its file.
+    pub at: u32,
+    /// The slices of the body copied into the module's text, sorted by place in it.
+    pub copies: &'c [crate::crate_roots::Copied],
+}
+
+impl CopiedFrom<'_> {
+    /// The offset in the body's file that `offset` in the module's text was copied from:
+    /// `None` when the module's text made it (a block's `mod` head, a closing brace).
+    pub fn in_file(&self, offset: u32) -> Option<u32> {
+        let copy = self.copies.iter().find(|c| c.to <= offset && offset < c.to + c.len)?;
+        Some(self.at + copy.from + (offset - copy.to))
+    }
 }
 
 /// Lowers `fragment`'s items under `cx`.
@@ -2515,6 +2547,7 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         order: cx.order,
         marks: fragment.marks,
         tokens: fragment.tokens,
+        copied: fragment.copied,
         pos: 0,
         procs: cx.procs,
         alloc,
@@ -2618,6 +2651,8 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     marks: Option<crate::crate_roots::TextMarks<'t>>,
     /// [`Fragment::tokens`].
     tokens: FragmentTokens<'c, 't>,
+    /// [`Fragment::copied`].
+    copied: Option<CopiedFrom<'c>>,
     pos: u32,
     procs: ProcDecls<'t>,
     alloc: Alloc<'a>,
@@ -2650,6 +2685,27 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         match self.at {
             Where::File(file) => Loc { file, offset },
             Where::Expansion(loc) => loc,
+        }
+    }
+
+    /// Where `part` (a slice of this fragment's text) is written in the file of its [`Loc`]:
+    /// its offset in a file's text, the offset a body's block module copied it from
+    /// ([`Fragment::copied`]), `None` in any other expansion's text (a macro wrote it).
+    fn own_at(&self, part: &str) -> Option<u32> {
+        let at = crate::expansion_origins::offset_in(self.text, part)?;
+        match (self.at, self.copied) {
+            (Where::File(_), _) => Some(at),
+            (Where::Expansion(_), Some(copied)) => copied.in_file(at),
+            (Where::Expansion(_), None) => None,
+        }
+    }
+
+    /// [`CallSrc::own_at`] of a call placed by `part` whose input is `tokens`: a call an
+    /// expansion's tokens feed was written by a macro, wherever its text was copied.
+    fn call_own_at(&self, part: &str, tokens: &crate::nested_input::CallTokens<'_>) -> Option<u32> {
+        match tokens {
+            crate::nested_input::CallTokens::Text => self.own_at(part),
+            crate::nested_input::CallTokens::Expansion(_) | crate::nested_input::CallTokens::Refused(_) => None,
         }
     }
 
@@ -2686,7 +2742,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
             // No input: a check is never `Called`, so never expanded; only its place is read
             // (an error's location, blaze-cli names.rs).
-            let src = CallSrc { module: self.module, owner: None, name: path, input: "", kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place: None, tokens: crate::nested_input::CallTokens::Text, answered: 0, on: None };
+            let src = CallSrc { module: self.module, owner: None, name: path, input: "", kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place: None, tokens: crate::nested_input::CallTokens::Text, answered: 0, own_at: None, on: None };
             self.out.calls.push((call, src));
             self.checks_sent += 1;
         }
@@ -2846,7 +2902,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
             let place = self.call_in_text(idx, item, whole);
             let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
-        let src = CallSrc { module: self.module, owner: None, name: path, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit, place, tokens, answered: 0, on: None };
+        let own_at = self.call_own_at(whole, &tokens);
+        let src = CallSrc { module: self.module, owner: None, name: path, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit, place, tokens, answered: 0, own_at, on: None };
             self.out.calls.push((call, src));
             // `#[global_allocator]` writes the static back first in its expansion, whose fragment
             // is owned by the call (resolve.rs `expand_decls`'s `Fragment::owner`), so the static's
@@ -2912,7 +2969,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: lang, key, loc });
         }
-        if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
+        if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens, self.own_at(whole)) {
             self.out.bodies.push(body);
         }
         match item.detail {
@@ -3206,7 +3263,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let pos = self.next_pos();
         self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::FnLike, pos, item: None, role: CallRole::Call });
         let tokens = self.call_tokens(inside(item.text(text, input)), crate::nested_input::InputCut::Inside);
+        let own_at = self.call_own_at(path_text, &tokens);
         let src = CallSrc {
+            own_at,
             tokens,
             module: self.module,
             owner,
@@ -3257,7 +3316,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let whole = &text[item.range.start as usize..item.range.end as usize];
             members.push(Member { key, name, item: idx, detail: item.detail, text: whole, written_by });
             self.attr_checks(idx, item.range.start, &attrs.checks);
-            if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
+            if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens, self.own_at(whole)) {
                 self.out.bodies.push(body);
             }
             if is_call {

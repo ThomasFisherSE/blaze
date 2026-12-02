@@ -1844,6 +1844,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
                 kept: None,
                 marks: None,
                 tokens: FragmentTokens::from_option(None),
+                copied: None,
             };
             let out = lower_in(
                 LowerCx {
@@ -1949,6 +1950,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             krate: index,
             text: file.text,
             call_at: site.loc.offset,
+            // A value written in an attribute runs builtins only: no proc macro asks its place.
+            own_at: None,
             call_name: site.attr,
             call_shape: CallShape::FnLike,
             module_path: names.path_of(site.module),
@@ -2756,6 +2759,7 @@ fn lower_modules<'a, P: Par>(
                 // A file: no expansion wrote it.
                 marks: None,
                 tokens: FragmentTokens::None,
+                copied: None,
                 module: m.key,
                 owner: m.key,
                 text: file.text,
@@ -3366,10 +3370,23 @@ struct ParHost<'r, 's, 'a, S> {
     krate: usize,
     text: &'a str,
     call_at: u32,
+    /// As [`Host`]'s: [`CallSrc::own_at`].
+    own_at: Option<u32>,
     module_path: Option<&'r str>,
     sources: &'r S,
     alloc: Alloc<'a>,
     needs_serial: &'s core::cell::Cell<bool>,
+}
+
+/// [`ExpandCx::written`] of an item host: the call's own place in its file's `text`
+/// ([`CallSrc::own_at`]). A call an expansion wrote is placed at the call that made it (core
+/// `line!`), which is no place of its own: rustc puts a proc macro's call site for it in the
+/// text of the macro that wrote it.
+fn written_at(own_at: Option<u32>, text: &str) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+    match own_at {
+        Some(at) => Ok(blaze_expand::WrittenAt { text, at }),
+        None => Err(blaze_expand::Unplaced::Elsewhere),
+    }
 }
 
 impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
@@ -3427,6 +3444,17 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
                 Ok(HostPlace::Number(u32::try_from(number).map_err(|_| unreadable)?))
             }
         }
+    }
+
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        written_at(self.own_at, self.text)
+    }
+
+    /// A read of the sources (the calling file's bytes) is the serial [`Host`]'s, as an
+    /// include's is.
+    fn read_written_file(&self) -> Result<(), HostError> {
+        self.needs_serial.set(true);
+        Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused })
     }
 
     fn run_proc_macro<'b>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
@@ -3673,6 +3701,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                             marks: column.map(|col| crate::crate_roots::TextMarks { text: made_text, column: col }),
                             tokens: FragmentTokens::from_option(tokens),
                             synthetic_blocks: &synthetic_blocks,
+                            copied: None,
                         };
                         let mut work = |s: Alloc<'_>| {
                             make_modules(self.base, self.run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, s);
@@ -3893,6 +3922,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         krate: base.index,
         text: in_call.file_text,
         call_at: src.loc.offset,
+        own_at: src.own_at,
         module_path: in_call.module_path,
         sources: base.sources,
         alloc: par_alloc,
@@ -4112,6 +4142,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     let fragment = Fragment {
         tokens: FragmentTokens::LazyDeferBody(&get_tokens),
+        copied: None,
         module: src.module,
         owner: call,
         text,
@@ -4259,6 +4290,10 @@ struct Host<'r, 'a, S> {
     /// `line!()` and `column!()` in eager input are counted.
     text: &'a str,
     call_at: u32,
+    /// Where the call itself is written in `text` ([`CallSrc::own_at`]), `None` when it is
+    /// placed at an outer call: what a proc macro's call site is placed by
+    /// ([`ExpandCx::written`]).
+    own_at: Option<u32>,
     /// The called macro's path as written at the call (`macros::sol`, `Abi`) and the call's
     /// shape: what a D111 finding of a proc macro's read names
     /// ([`LeftPackage::call`](crate::include_place::LeftPackage::call)).
@@ -4377,6 +4412,21 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
                 };
                 Ok(HostPlace::Number(u32::try_from(number).map_err(|_| unreadable)?))
             }
+        }
+    }
+
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        written_at(self.own_at, self.text)
+    }
+
+    /// A read of the calling file's bytes, as an `include_bytes!` of it would read them
+    /// ([`SourceTexts::read_data`]): the crate's names then read the file's raw-bytes cell
+    /// (blaze-cli engine_names.rs `finish`), so any edit of the file solves the crate again,
+    /// and the proc-macro table runs again only the calls whose line or column moved.
+    fn read_written_file(&self) -> Result<(), HostError> {
+        match self.sources.read_data(self.krate, self.path, self.path) {
+            Some(_) => Ok(()),
+            None => Err(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }),
         }
     }
 
@@ -4797,6 +4847,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         krate: base.index,
         text: file.text,
         call_at: src.loc.offset,
+        own_at: src.own_at,
         call_name: src.name,
         call_shape: src.kind,
         module_path,
@@ -5310,6 +5361,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     let fragment = Fragment {
         tokens: FragmentTokens::LazyDeferBody(&get_tokens),
+        copied: None,
         module: src.module,
         owner: call,
         text,
@@ -5361,6 +5413,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             marks: column.map(|column| crate::crate_roots::TextMarks { text, column }),
             tokens: FragmentTokens::LazyDeferBody(&get_tokens),
             synthetic_blocks: &synthetic_blocks,
+            copied: None,
         };
         make_modules(base, run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, alloc);
     }
@@ -5462,6 +5515,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
         return None;
     }
     let fragment = Fragment {
+        copied: None,
         module: src.module,
         owner: call,
         text,
@@ -5494,7 +5548,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     // A struct, an enum or a union makes no module; moved as `expand_decls` moves them so a
     // change there stays one shape.
     let mods = core::mem::replace(&mut out.mods_made, AVec::new_in(alloc));
-    let place = Made { text, outline: &made.outline, at: Where::Expansion(src.loc), place: At::Expansion(call), dir: None, written: src.written, marks, tokens: FragmentTokens::from_option(kept_tokens), synthetic_blocks: &[] };
+    let place = Made { text, outline: &made.outline, at: Where::Expansion(src.loc), place: At::Expansion(call), dir: None, written: src.written, marks, tokens: FragmentTokens::from_option(kept_tokens), synthetic_blocks: &[], copied: None };
     let mut bodies = core::mem::replace(&mut out.bodies, AVec::new_in(alloc));
     make_modules(base, run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, alloc);
     let decls = core::mem::replace(&mut out.decls, DeclsBuilder::new_in(alloc));
@@ -5617,6 +5671,9 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
         } else {
             FragmentTokens::None
         };
+        // A body written in a file: where each slice of the module's text came from there, so
+        // a call in it is placed at its own line and column (`CallSrc::own_at`).
+        let copied = body.in_file.map(|at| crate::task::CopiedFrom { at, copies: &copies[..] });
         let fragment = Fragment {
             module: body.module,
             owner: call,
@@ -5631,10 +5688,11 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
             kept: None,
             marks,
             tokens: frag_tokens,
+            copied,
         };
         let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order() }, fragment, scratch, bump);
         let mods = core::mem::replace(&mut out.mods_made, AVec::new_in(scratch));
-        let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
+        let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks, copied };
         {
             let mut places = held(run.block_places.lock(), "block places");
             for m in mods.iter() {
@@ -5942,6 +6000,8 @@ struct Made<'c, 'a> {
     /// source files and ordinary macro expansions, so a user or macro module legitimately named
     /// `__blaze_block_*` is never mistaken for a synthetic block.
     synthetic_blocks: &'c [u32],
+    /// [`Fragment::copied`] of this text.
+    copied: Option<crate::task::CopiedFrom<'c>>,
 }
 
 /// Where a module of this crate is: its children's directory, what their `#[path]` is relative
@@ -6074,7 +6134,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                 note(MadeNote::CfgOff);
                 continue;
             }
-            (Made { text: file.text, outline: &file.outline, at: Where::File(at), place: At::File(at), dir: None, written: file.path, marks: None, tokens: FragmentTokens::None, synthetic_blocks: &[] }, None, mdir, mpdir)
+            (Made { text: file.text, outline: &file.outline, at: Where::File(at), place: At::File(at), dir: None, written: file.path, marks: None, tokens: FragmentTokens::None, synthetic_blocks: &[], copied: None }, None, mdir, mpdir)
         };
         let fragment = Fragment {
             module: m.key,
@@ -6090,6 +6150,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
             kept: None,
             marks: fragment_of.marks,
             tokens: fragment_of.tokens,
+            copied: fragment_of.copied,
         };
         let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order() }, fragment, scratch, bump);
         bodies.extend(out.bodies.iter().copied());

@@ -132,6 +132,25 @@ impl<'a> SeenRoot<'a> {
             SeenRoot::Member { dir } => write!(out, "{dir}/{path}"),
         }
     }
+
+    /// Writes where a sandbox serves the file `shown` names (a path [`SeenRoot::write_shown`]
+    /// wrote for this root): `/workspace/<shown>` for a member (its shown path is from the
+    /// workspace's root, the tree served at [`WORKSPACE_ROOT`]), `/package/<path>` for a
+    /// dependency (`shown` past its `<name>-<version>/`). What a proc macro's
+    /// `Span::local_file` answers: the path it opens that file by, under the same root as its
+    /// `CARGO_MANIFEST_DIR`, and no path of this machine (rule 25). `Ok(false)`: `shown` is
+    /// no path this root shows (a dependency's with no `/`), so nothing is written.
+    pub fn write_served(&self, shown: &str, out: &mut impl fmt::Write) -> Result<bool, fmt::Error> {
+        let in_tree = match *self {
+            SeenRoot::Package => match shown.split_once('/') {
+                Some((_, path)) => path,
+                None => return Ok(false),
+            },
+            SeenRoot::Member { .. } => shown,
+        };
+        write!(out, "{}/{in_tree}", self.mount())?;
+        Ok(true)
+    }
 }
 
 impl fmt::Display for SeenRoot<'_> {
@@ -242,5 +261,25 @@ mod tests {
         let member = SeenRoot::member("crates/app").expect("a plain dir");
         assert_eq!(text(&shown(|b| SeenRoot::Package.write_shown(("serde", "1.0.0"), "src/lib.rs", b))), "serde-1.0.0/src/lib.rs");
         assert_eq!(text(&shown(|b| member.write_shown(("app", "0.1.0"), "src/lib.rs", b))), "crates/app/src/lib.rs");
+    }
+
+    /// `Span::local_file`: where the sandbox serves the file `file!()` shows, the inverse of
+    /// `write_shown` under the mount, so it is `CARGO_MANIFEST_DIR` joined with the file's path
+    /// in its package for both kinds of crate. A dependency's shown path with no `/` is no path
+    /// it shows: nothing written. Prints nothing; passes.
+    #[test]
+    fn local_file_is_where_the_sandbox_serves_the_shown_file() {
+        let served = |root: SeenRoot<'_>, shown: &str| {
+            let mut b = Buf { bytes: [0; 96], len: 0 };
+            root.write_served(shown, &mut b).expect("fits").then_some(b)
+        };
+        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let b = served(member, "crates/app/src/lib.rs").expect("a member's file is served");
+        assert_eq!(text(&b), "/workspace/crates/app/src/lib.rs");
+        let b = served(SeenRoot::Package, "serde-1.0.0/src/lib.rs").expect("a dependency's file is served");
+        assert_eq!(text(&b), "/package/src/lib.rs");
+        assert!(served(SeenRoot::Package, "lib.rs").is_none(), "no `<name>-<version>/`: refused");
+        let b = served(SeenRoot::member("").expect("the root package"), "src/main.rs").expect("the root package's file");
+        assert_eq!(text(&b), "/workspace/src/main.rs");
     }
 }

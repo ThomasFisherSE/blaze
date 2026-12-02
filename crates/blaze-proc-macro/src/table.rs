@@ -29,7 +29,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use blaze_expand::atoms::{ATOM, Atoms, AtomsBuilder, AtomsError, Checked};
-use blaze_expand::{Ctx, Edition, Produced, ReadAnswer, ReadKind, Reads, TokenOrigin, TokenStream};
+use blaze_expand::{Ctx, Edition, ProcCall, Produced, ReadAnswer, ReadKind, Reads, TokenOrigin, TokenStream};
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Alloc, SharedAlloc};
 use bstd::sync::Lock;
@@ -42,7 +42,9 @@ use super::{
 /// A pending row's canonical bytes: one block of exactly their length in the allocator the
 /// command handed the results ([`open`]).
 type Bytes = blaze_own::Vec<u8, SharedAlloc<'static>>;
-use crate::sandbox::{CALL_FILE, Package, answer_now, call_file_digest};
+#[cfg(doc)]
+use crate::sandbox::CALL_FILE;
+use crate::sandbox::{Package, answer_now, call_place_now};
 
 /// The layout word a body starts with. 03: a kept answer's tokens are rows over the table's
 /// atoms ([`blaze_expand::atoms`], the token row form's one home) and its origins are runs
@@ -512,26 +514,27 @@ fn kept_part<'r>(bytes: &'r [u8], old: Option<&Atoms<'_>>, remap: &mut [u32], bu
 struct Valued {
     /// Each read is answered now as the list says.
     holds: bool,
-    /// A read valued was the call's file ([`CALL_FILE`]): the verdict is the call's, not the
-    /// package's, and is not kept for the list.
+    /// A read valued was of the call's place ([`CALL_FILE`], its line, column, ...): the
+    /// verdict is the call's, not the package's, and is not kept for the list.
     of_call: bool,
 }
 
-/// Whether each read of `list` is answered now, in `package` and for a call in `file` (the
-/// call's [`blaze_expand::ProcCall::file`], `None` where the host does not answer it), as the
-/// list says; `valued` counts the reads asked.
-fn list_holds(list: &[u8], package: &Package, file: Option<&str>, valued: &AtomicU64) -> Result<Valued, Corrupt> {
+/// Whether each read of `list` is answered now, in `package` and for `call` (its place:
+/// [`blaze_expand::ProcCall::file`] and `written`, each counted only if a read asks it), as
+/// the list says; `valued` counts the reads asked.
+fn list_holds(list: &[u8], package: &Package, call: &ProcCall<'_>, valued: &AtomicU64) -> Result<Valued, Corrupt> {
     let mut c = Cursor { bytes: list };
     let mut of_call = false;
     for _ in 0..c.u32("the read count")? {
         let subject = c.str("a read's subject")?;
         let held = c.answer()?;
         valued.fetch_add(1, Ordering::Relaxed);
-        let now = if subject == CALL_FILE {
-            of_call = true;
-            Ok(file.map(call_file_digest))
-        } else {
-            answer_now(package, subject)
+        let now = match call_place_now(package, call, subject) {
+            Some(now) => {
+                of_call = true;
+                Ok(now)
+            }
+            None => answer_now(package, subject),
         };
         let Ok(now) = now else { return Ok(Valued { holds: false, of_call }) };
         if now.map_or(ReadAnswer::Absent, ReadAnswer::Digest) != held {
@@ -784,16 +787,17 @@ impl CrateResults {
     }
 
     /// Whether the table's read list `list` holds in `package`, whose verdicts on this table
-    /// `verdicts` are, for a call in `file`: valued the first time it is asked in this
-    /// command, a load of its verdict after. A verdict that valued the call's file is that
-    /// call's alone and is not kept: the list is valued again for the next call (two calls of
-    /// one key in two files are two rows).
-    fn current(&self, verdicts: &Verdicts, list: usize, package: &Package, file: Option<&str>) -> Result<bool, Corrupt> {
+    /// `verdicts` are, for `call`: valued the first time it is asked in this command, a load
+    /// of its verdict after. A verdict that valued the call's place (its file, line, ..) is
+    /// that call's alone and is not kept: the list is valued again for the next call (two
+    /// calls of one key in two files, or on two lines when the macro asked its line, are two
+    /// rows).
+    fn current(&self, verdicts: &Verdicts, list: usize, package: &Package, call: &ProcCall<'_>) -> Result<bool, Corrupt> {
         match verdicts.lists[list].load(Ordering::Relaxed) {
             CURRENT => Ok(true),
             STALE => Ok(false),
             _ => {
-                let valued = list_holds(self.table.list(list), package, file, &self.valued)?;
+                let valued = list_holds(self.table.list(list), package, call, &self.valued)?;
                 // Two workers valuing one list store the same verdict: the package is the
                 // command's snapshot.
                 if !valued.of_call {
@@ -810,25 +814,24 @@ impl CrateResults {
         self.pending.lock(&cx).map_err(|_| RecordError::Files(FilesError::Stopped { name }))
     }
 
-    /// The answer of `base` under what its reads are in `package` now, for a call in `file`
-    /// (its [`blaze_expand::ProcCall::file`], `None` where the host does not answer it),
-    /// decoded in `alloc`: a row of the table whose read list holds by `verdicts` (this
-    /// package's, made by [`Verdicts::of`] this value), or a row this command ran whose reads
-    /// hold in `package` and `file`.
+    /// The answer of `base` under what its reads are in `package` now, for `call` (its place
+    /// is valued only by a row whose reads asked it), decoded in `alloc`: a row of the table
+    /// whose read list holds by `verdicts` (this package's, made by [`Verdicts::of`] this
+    /// value), or a row this command ran whose reads hold in `package` for `call`.
     pub fn find<'a>(
         &self,
         store: &DirStore,
         base: &ContentId,
         package: &Package,
         verdicts: &Verdicts,
-        file: Option<&str>,
+        call: &ProcCall<'_>,
         edition: Edition,
         alloc: Alloc<'a>,
     ) -> Result<Option<Produced<'a>>, RecordError> {
         let corrupt = |Corrupt(what)| RecordError::Corrupt { base: *base, what };
         for at in self.table.rows_of(base) {
             let row = self.table.row(at);
-            if self.current(verdicts, row.list, package, file).map_err(corrupt)? {
+            if self.current(verdicts, row.list, package, call).map_err(corrupt)? {
                 return dense_produced(&self.table.atoms(), self.table.list(row.list), row.answer, edition, alloc).map(Some).map_err(corrupt);
             }
         }
@@ -840,7 +843,7 @@ impl CrateResults {
         // Another package of this name may have run the row: its reads are valued here, as a
         // table row's are (a call's own package's hold; a repeat inside one command is rare).
         for row in pending.rows[first..].iter().take_while(|row| row.key == *base) {
-            if list_holds(row.list.as_slice(), package, file, &self.valued).map_err(corrupt)?.holds {
+            if list_holds(row.list.as_slice(), package, call, &self.valued).map_err(corrupt)?.holds {
                 return produced_of(row.list.as_slice(), row.answer.as_slice(), edition, alloc).map(Some).map_err(corrupt);
             }
         }

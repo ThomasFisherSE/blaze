@@ -5,11 +5,11 @@ use blaze_own::Alloc;
 use crate::{
     builtin,
     call::Call,
-    cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, ProcCall, ProcDiagnostic},
+    cx::{CALL_COLUMN, CALL_LINE, ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, ProcCall, ProcDiagnostic, Unplaced},
     def::{BuiltinAttr, LocalInner, MacroDefinition, MacroKind, ProcKind},
     derive,
     error::{ExpandError, Stream, Unbuilt},
-    expansion::{Diagnostic, Expanded, Expansion, TokenOrigin, PathScope},
+    expansion::{Diagnostic, Expanded, Expansion, ReadKind, TokenOrigin, PathScope},
     global_allocator, nested, rules,
     tokens::{Ctx, CtxNode, Delim, Spacing, Text, TokenKind, Transparency},
 };
@@ -109,7 +109,16 @@ fn proc_macro(
         Ok(Place::Number(_)) => Err(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }),
         Err(error) => Err(error),
     };
-    let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file };
+    // The call's own place, for its call site's `Span::line`/`column`/`file`: a fn-like call's
+    // starts at its path, which the host places; an attribute's or a derive's is the attribute,
+    // which no host places yet (its line refused by name when asked, rule 3), though a call
+    // written in its file has its call site in that file.
+    let written = match (kind, cx.written()) {
+        (ProcKind::FnLike, written) => written,
+        (ProcKind::Attr | ProcKind::Derive, Ok(_)) => Err(Unplaced::AttrOrDerive),
+        (ProcKind::Attr | ProcKind::Derive, Err(why)) => Err(why),
+    };
+    let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file, written };
     let produced = cx.run_proc_macro(out.def, call, out.alloc)?;
     let (tokens, origins) = (produced.tokens.len(), produced.origins.len());
     if tokens != origins {
@@ -147,6 +156,12 @@ fn proc_macro(
             }
         };
         out.diagnose(diagnostic);
+    }
+    // A run that asked its call's line or column read where in its file the call is: the
+    // file's bytes are then an input of this expansion, and of no expansion that did not ask.
+    let placed = produced.reads.list().iter().any(|read| read.kind == ReadKind::ProcMacro && matches!(produced.reads.subject(read), CALL_LINE | CALL_COLUMN));
+    if placed {
+        cx.read_written_file()?;
     }
     out.exp.reads.extend(&produced.reads)?;
     Ok(())

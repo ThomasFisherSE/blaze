@@ -557,7 +557,7 @@ impl<'r> ProcMacros<'r> {
         let mut mark = parts.start();
         let base = base_key(&module.wasm_sha256, export, edition, call);
         mark.lap(Part::Key);
-        let found = self.slot(package).and_then(|slot| Ok((slot.results.find(self.store, &base, package, &slot.verdicts, call.file.ok(), edition, alloc)?, slot)));
+        let found = self.slot(package).and_then(|slot| Ok((slot.results.find(self.store, &base, package, &slot.verdicts, call, edition, alloc)?, slot)));
         mark.lap(Part::Find);
         let slot = match found {
             Ok((Some(produced), _)) => return Ok(produced),
@@ -777,6 +777,18 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
     // ask the inner `place` and lose the call).
     fn place_of_call(&self, what: PlaceOf, call: u32) -> Result<Place<'_>, HostError> {
         self.inner.place_of_call(what, call)
+    }
+
+    fn written(&self) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.inner.written()
+    }
+
+    fn written_of_call(&self, call: u32) -> Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced> {
+        self.inner.written_of_call(call)
+    }
+
+    fn read_written_file(&self) -> Result<(), HostError> {
+        self.inner.read_written_file()
     }
 
     fn run_proc_macro<'a>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {

@@ -378,12 +378,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
     let alloc = heap.alloc();
     let expand = |src: &str| -> std::string::String {
         let stream = lex(src, Edition::E2021, alloc).expect("lex derive input");
-        let call = ProcCall {
-            kind: ProcKind::Derive,
-            input: &stream,
-            attr_args: None,
-            file: Ok("/workspace/src/lib.rs"),
-        };
+        let call = ProcCall { kind: ProcKind::Derive, input: &stream, attr_args: None, file: Ok("/workspace/src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
         let PatchResult::Expanded(prod) =
             try_expand("thiserror_impl", ProcKind::Derive, "Error", &call, Edition::E2021, alloc)
         else {

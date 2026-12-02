@@ -3297,12 +3297,7 @@ mod tests {
     fn expand_code(krate: &str, kind: ProcKind, mac: &str, input: &str) -> Option<String> {
         let alloc = heap().alloc();
         let stream = lex(input, Edition::E2021, alloc).expect("test input lexes");
-        let call = ProcCall {
-            kind,
-            input: &stream,
-            attr_args: None,
-            file: Ok("/workspace/src/lib.rs"),
-        };
+        let call = ProcCall { kind, input: &stream, attr_args: None, file: Ok("/workspace/src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
         match try_expand(krate, kind, mac, &call, Edition::E2021, alloc) {
             PatchResult::Expanded(prod) => {
                 Some(render_tokens(&prod.tokens, 0, prod.tokens.len()))
@@ -3840,12 +3835,7 @@ mod tests {
         let alloc = heap().alloc();
         let expand_raw = |krate: &str, kind: ProcKind, mac: &str, src: &str| -> String {
             let stream = lex(src, Edition::E2021, alloc).unwrap();
-            let call = ProcCall {
-                kind,
-                input: &stream,
-                attr_args: None,
-                file: Ok("/workspace/src/lib.rs"),
-            };
+            let call = ProcCall { kind, input: &stream, attr_args: None, file: Ok("/workspace/src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
             let PatchResult::Expanded(prod) = try_expand(krate, kind, mac, &call, Edition::E2021, alloc) else {
                 panic!("expected comptime patch expansion for {krate}::{mac}");
             };

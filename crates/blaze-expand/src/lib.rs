@@ -123,9 +123,9 @@ pub use crate::{
     cfg::{CfgAttrError, CfgPredicateError, Tri, cfg_attr_metas, cfg_predicate, cfg_predicate_at, cfg_predicate_tri},
     derive::{attr_call, derive_attr, derive_meta},
     cx::{
-        ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, OutsideRoot, Place, PlaceOf,
-        ProcCall, ProcDiagnostic, ProcLimit, Produced, ReadRoot, SourceOrigin, include_target,
-        is_root_relative,
+        CALL_COLUMN, CALL_LINE, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, OutsideRoot, Place, PlaceOf,
+        ProcCall, ProcDiagnostic, ProcLimit, Produced, ReadRoot, SourceOrigin, Unplaced, WrittenAt,
+        include_target, is_root_relative,
     },
     def::{
         BuiltinAttr, BuiltinDerive, BuiltinFn, DefAt, DefinitionError, DefinitionRecords, Export,

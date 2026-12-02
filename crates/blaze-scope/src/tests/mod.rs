@@ -29,6 +29,7 @@ mod attr_path_from_expansion;
 mod attr_value;
 mod attrs;
 mod call_scratch;
+mod call_site_place;
 mod derive_where_shape;
 mod blocks;
 mod block_cfg;

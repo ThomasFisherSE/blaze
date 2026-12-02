@@ -8,21 +8,30 @@
 //! does.
 //!
 //! A span is a handle into [`Server::spans`]: where it points (a token of the call's input or
-//! of its attribute's arguments, or none) and whose hygiene it has. Nothing in a span is a
-//! position in a file: `line`, `column`, `local_file` and `byte_range` are refused
-//! ([`ServerError::Position`], rule 71), `source_text` prints the tokens it covers, and `file`
-//! is answered for a token written in the file holding the call ([`ProcCall::file`]) and is a
-//! read of the run ([`Server::asked_file`]). The output's spans become
-//! [`TokenOrigin`]s: the input's token for a span of the input, [`TokenOrigin::Made`] of the
-//! site's transparency for `call_site` (transparent), `mixed_site` (semi-opaque) and `def_site`
-//! (opaque). `resolved_at` keeps the location of one span and the hygiene of the other, and the
-//! hygiene is what the origin follows.
+//! of its attribute's arguments, the call site, or the definition site), which part of that it
+//! covers (all of it, or the empty span `start` or `end` makes), and whose hygiene it has. No
+//! span holds a position in a file: a position is asked of the call only when the macro asks
+//! (rule 71: absolute positions are filled in late, at the one site that needs them, and are an
+//! input of that one record). The call site's (`call_site`, `mixed_site`: rustc's locations of
+//! both are the call's) `line` and `column` are counted from [`ProcCall::written`], its `file`
+//! is [`ProcCall::file`] and its `local_file` where the macro's sandbox serves that file
+//! ([`crate::sandbox::served_file`]); each answer is recorded as a read of the run
+//! ([`Server::asked`]), so a kept answer is taken for a call only where it is answered the
+//! same, and an expansion that asks nothing of its place keeps item-relative inputs alone.
+//! `file` of a token written in the file holding the call answers that file too. What is not
+//! placed is refused by name, never answered with a made-up place ([`ServerError::Unplaced`]):
+//! a token's line or column (tokens carry no place yet), the end of the call site, `def_site`
+//! (the macro's own definition), and `byte_range`. `source_text` prints the tokens it covers.
+//! The output's spans become [`TokenOrigin`]s: the input's token for a span of the input,
+//! [`TokenOrigin::Made`] of the site's transparency for `call_site` (transparent),
+//! `mixed_site` (semi-opaque) and `def_site` (opaque). `resolved_at` keeps the location of one
+//! span and the hygiene of the other, and the hygiene is what the origin follows.
 
 use std::alloc::Global;
 
 use blaze_expand::{
     Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
-    Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, lex,
+    Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, Unplaced, lex,
 };
 use blaze_own::{AVec, Alloc};
 
@@ -65,16 +74,12 @@ pub enum ServerError {
     Limit(ProcLimit),
     /// Bytes after a request's last argument.
     Trailing { method: Method },
-    /// A question about where a span sits in its file (`line`, `column`, `local_file`,
-    /// `byte_range`), which is not served.
-    Position { method: Method },
+    /// A question about where a span sits in its file (`line`, `column`, `file`, `local_file`,
+    /// `byte_range`) of a span blaze does not place: `why`. Never a made-up place (rule 3).
+    Unplaced { method: Method, why: NotPlaced },
     /// `file` of a call whose file the host does not answer (a toolchain crate's, a host told
     /// no file): `why`, as the host gave it. No path is made up (rule 3).
     FileUnknown { why: HostError },
-    /// `file` of a site span (`call_site`, `mixed_site`, `def_site`): the file holding the
-    /// call's own text or the macro's definition is not told to the server, only the file
-    /// holding the call's item.
-    FileOfSite,
     /// `file` of a token an expansion made (no root context): its file is where the macro
     /// that wrote it is defined, which the server is not told.
     FileOfMadeToken,
@@ -99,18 +104,12 @@ impl std::fmt::Display for ServerError {
             ServerError::BadPunct(ch) => write!(f, "made a `Punct` of the byte {ch}, which is no punctuation"),
             ServerError::Limit(limit) => write!(f, "went past its {limit:?} limit"),
             ServerError::Trailing { method } => write!(f, "sent `{}` bytes after its last argument", method.name()),
-            ServerError::Position { method } => write!(
-                f,
-                "asked `{}`, where a span sits in its file, which blaze does not answer: an expansion is keyed by its item, not its place (rule 71)",
-                method.name()
-            ),
+            ServerError::Unplaced { method, why } => {
+                write!(f, "asked `{}` {why}, which blaze does not answer: no place is made up (rule 3)", method.name())
+            }
             ServerError::FileUnknown { why } => {
                 write!(f, "asked `span_file` of a call whose file the host does not answer ({why}): no path is made up (rule 3)")
             }
-            ServerError::FileOfSite => write!(
-                f,
-                "asked `span_file` of a site span (`call_site`, `mixed_site`, `def_site`), which blaze does not answer: only the file of a token written in the call's item is told to the macro"
-            ),
             ServerError::FileOfMadeToken => write!(
                 f,
                 "asked `span_file` of a token a macro wrote, which blaze does not answer: its file is where that macro is defined, which is not told to the macro"
@@ -141,6 +140,36 @@ enum Tok {
     Literal { kind: LitKind, sym: Sym, suffix: Option<Sym>, span: SpanId },
 }
 
+/// Why a position of a span is not answered ([`ServerError::Unplaced`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotPlaced {
+    /// A token of the call's input or attribute arguments: a token carries no place in its
+    /// file yet, so its line, column and byte range are not known (its `file` is).
+    Token,
+    /// The end of the call site (`Span::end`): where the call's text ends is not told to the
+    /// server, only where it starts.
+    SiteEnd,
+    /// `def_site`: the macro's own definition, in the proc-macro crate, is not told to the macro.
+    DefSite,
+    /// The call site of a call the host does not place ([`ProcCall::written`]).
+    Call(Unplaced),
+    /// `byte_range` (unstable `proc_macro_span`): no span's byte offsets in its file are
+    /// answered.
+    Bytes,
+}
+
+impl std::fmt::Display for NotPlaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotPlaced::Token => f.write_str("of a token of its input (blaze places only the call site's line and column)"),
+            NotPlaced::SiteEnd => f.write_str("of the end of the call site (`Span::end`): blaze places where a call starts, not where it ends"),
+            NotPlaced::DefSite => f.write_str("of `Span::def_site`, the macro's own definition, which is not told to the macro"),
+            NotPlaced::Call(why) => write!(f, "of the call site: {why}"),
+            NotPlaced::Bytes => f.write_str("(a span's byte offsets in its file)"),
+        }
+    }
+}
+
 /// Where a span points.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
@@ -148,15 +177,42 @@ enum Place {
     Input { lo: u32, hi: u32 },
     /// Of the attribute's arguments.
     Attr { lo: u32, hi: u32 },
-    /// Nowhere in the call: a site.
-    Site,
+    /// The call: `call_site`'s location, and `mixed_site`'s (rustc: "location the same as
+    /// call_site").
+    CallSite,
+    /// The macro's definition: `def_site`'s location.
+    DefSite,
 }
 
-/// A span: where it points and the origin a token of it gets.
+/// What part of its place a span covers: rustc's `start` and `end` make the empty span just
+/// before or just after it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cover {
+    Whole,
+    Before,
+    After,
+}
+
+/// A span: where it points, what part of it, and the origin a token of it gets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct SpanData {
     place: Place,
+    cover: Cover,
     hygiene: TokenOrigin,
+}
+
+/// Which positions of the call a run asked: the driver records each as a read of the run
+/// (host.rs, sandbox.rs [`crate::sandbox::CALL_FILE`] and its siblings), so a kept answer is
+/// taken only for a call where each is answered the same.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Asked {
+    pub file: bool,
+    pub line: bool,
+    pub column: bool,
+    pub local_file: bool,
+    /// The call site's `file` or `local_file`: answered because the call is written in its
+    /// file ([`crate::sandbox::CALL_SITE`]).
+    pub site: bool,
 }
 
 /// The fixed handles of [`ExpnGlobals`](crate::protocol): `def_site`, `call_site`,
@@ -217,10 +273,14 @@ pub struct Server {
     /// `file` is the call's.
     written_input: AVec<'static, bool>,
     written_attr: AVec<'static, bool>,
-    /// Whether `span_file` was answered: the driver then records the call's file as a read of
-    /// the run (host.rs, sandbox.rs `CALL_FILE`), so a kept answer is taken only for a call
-    /// whose file is shown the same.
-    pub(crate) asked_file: bool,
+    /// The call site's line and column ([`ProcCall::written`], counted here once, when the
+    /// call runs), or why the call is not placed.
+    site: Result<(u32, u32), Unplaced>,
+    /// Where the macro's sandbox serves the call's file ([`crate::sandbox::served_file`]): what
+    /// `local_file` answers, a range of `text`; `None` when it is not served.
+    served: Option<Sym>,
+    /// Which positions were answered: the driver records each as a read of the run.
+    pub(crate) asked: Asked,
     /// Requests answered: the expansion's span says how many.
     pub requests: u64,
     /// The allocator `ts_from_str` lexes in: the runner's scratch.
@@ -335,8 +395,17 @@ impl Server {
     /// (`ExpnGlobals` and the input's handles) written to `run_input`. The streams served
     /// follow the call's kind: an attribute macro always gets two, `(arguments, item)`, as
     /// rustc passes them, so `#[m]` gets empty arguments, never none (its client reads a
-    /// handle for each); a derive or a fn-like macro gets its one input.
-    pub fn new(edition: Edition, limits: ServerLimits, call: &ProcCall<'_>, scratch: Alloc<'static>, run_input: &mut Vec<u8>) -> Result<Server, ServerError> {
+    /// handle for each); a derive or a fn-like macro gets its one input. `served`: where the
+    /// macro's sandbox serves the call's file ([`crate::sandbox::served_file`]), what
+    /// `local_file` answers.
+    pub fn new(
+        edition: Edition,
+        limits: ServerLimits,
+        call: &ProcCall<'_>,
+        served: Option<&str>,
+        scratch: Alloc<'static>,
+        run_input: &mut Vec<u8>,
+    ) -> Result<Server, ServerError> {
         let empty = TokenStream::new_in(scratch);
         let input = call.input;
         let attr = match call.kind {
@@ -357,6 +426,18 @@ impl Server {
             }
             Err(why) => Err(why),
         };
+        let served = match served {
+            Some(path) if text.len() + path.len() > limits.text => return Err(ServerError::Limit(ProcLimit::Output)),
+            Some(path) => {
+                let at = text.len() as u32;
+                text.extend_from_slice(path.as_bytes());
+                Some(Sym { at, len: path.len() as u32 })
+            }
+            None => None,
+        };
+        // Counted once, here: a run is far dearer than one pass over the text before the call.
+        // A place inside a character counts nothing: refused as no place.
+        let site = call.written.and_then(|at| at.line().zip(at.column()).ok_or(Unplaced::NoPlace));
         let written = |stream: &TokenStream<'_>| {
             let mut out = AVec::with_capacity_in(stream.tokens().len(), scratch);
             for token in stream.tokens() {
@@ -381,17 +462,23 @@ impl Server {
             file,
             written_input,
             written_attr,
-            asked_file: false,
+            site,
+            served,
+            asked: Asked::default(),
             requests: 0,
             scratch,
         };
-        let site = |t| SpanData { place: Place::Site, hygiene: TokenOrigin::Made(t) };
-        server.spans.extend([site(Transparency::Opaque), site(Transparency::Transparent), site(Transparency::SemiOpaque)]);
-        let item = server.import(input, |i| SpanData { place: Place::Input { lo: i, hi: i }, hygiene: TokenOrigin::Input(i) })?;
+        let at = |place, t| SpanData { place, cover: Cover::Whole, hygiene: TokenOrigin::Made(t) };
+        server.spans.extend([
+            at(Place::DefSite, Transparency::Opaque),
+            at(Place::CallSite, Transparency::Transparent),
+            at(Place::CallSite, Transparency::SemiOpaque),
+        ]);
+        let item = server.import(input, |i| SpanData { place: Place::Input { lo: i, hi: i }, cover: Cover::Whole, hygiene: TokenOrigin::Input(i) })?;
         server.input = item.clone();
         let attr_handle = match attr {
             Some(attr) => {
-                let args = server.import(attr, |i| SpanData { place: Place::Attr { lo: i, hi: i }, hygiene: TokenOrigin::AttrArgs(i) })?;
+                let args = server.import(attr, |i| SpanData { place: Place::Attr { lo: i, hi: i }, cover: Cover::Whole, hygiene: TokenOrigin::AttrArgs(i) })?;
                 server.attr = args.clone();
                 Some(server.hold(args)?)
             }
@@ -426,20 +513,50 @@ impl Server {
             .ok_or(ServerError::NoSuchSpan { method, handle })
     }
 
-    /// What `span_file` answers for `span`: the file holding the call, for a span whose first
-    /// token was written in it (rustc's `Span::file` of a joined or resolved span is its first
-    /// token's place's file). A site's file, a made token's, or a call whose file the host
-    /// does not answer is refused by name.
-    fn file_of(&self, span: SpanData) -> Result<Sym, ServerError> {
+    /// Whether `span` lies in the file holding the call, as `method` (`file`, `local_file`)
+    /// asks: a span whose first token was written in it (rustc's `Span::file` of a joined or
+    /// resolved span is its first token's place's file), or the call site of a call written
+    /// there (an attribute's or a derive's too: its attribute is in that file). A made token's,
+    /// `def_site`'s, or the call site of a call an expansion wrote, is refused by name.
+    fn in_calls_file(&mut self, method: Method, span: SpanData) -> Result<(), ServerError> {
         let written = match span.place {
             Place::Input { lo, .. } => self.written_input.get(lo as usize) == Some(&true),
             Place::Attr { lo, .. } => self.written_attr.get(lo as usize) == Some(&true),
-            Place::Site => return Err(ServerError::FileOfSite),
+            Place::CallSite => match self.site {
+                Ok(_) | Err(Unplaced::AttrOrDerive) => {
+                    self.asked.site = true;
+                    true
+                }
+                Err(why) => return Err(ServerError::Unplaced { method, why: NotPlaced::Call(why) }),
+            },
+            Place::DefSite => return Err(ServerError::Unplaced { method, why: NotPlaced::DefSite }),
         };
-        if !written {
-            return Err(ServerError::FileOfMadeToken);
+        match written {
+            true => Ok(()),
+            false => Err(ServerError::FileOfMadeToken),
         }
+    }
+
+    /// What `span_file` answers for `span`: the file holding the call, as the host shows it
+    /// ([`ProcCall::file`]), for a span in it ([`Server::in_calls_file`]); a call whose file
+    /// the host does not answer is refused by name.
+    fn file_of(&mut self, method: Method, span: SpanData) -> Result<Sym, ServerError> {
+        self.in_calls_file(method, span)?;
         self.file.map_err(|why| ServerError::FileUnknown { why })
+    }
+
+    /// The line and column `span` starts at (rustc's `Span::line` and `column`, each from 1,
+    /// the column in characters): the call site's, counted from [`ProcCall::written`]. The end
+    /// of the call site, `def_site`, a token, and the call site of a call not placed are
+    /// refused by name.
+    fn line_column(&self, method: Method, span: SpanData) -> Result<(u32, u32), ServerError> {
+        let unplaced = |why| ServerError::Unplaced { method, why };
+        match (span.place, span.cover) {
+            (Place::CallSite, Cover::After) => Err(unplaced(NotPlaced::SiteEnd)),
+            (Place::CallSite, Cover::Whole | Cover::Before) => self.site.map_err(|why| unplaced(NotPlaced::Call(why))),
+            (Place::DefSite, _) => Err(unplaced(NotPlaced::DefSite)),
+            (Place::Input { .. } | Place::Attr { .. }, _) => Err(unplaced(NotPlaced::Token)),
+        }
     }
 
     fn sym(&mut self, text: &str) -> Result<Sym, ServerError> {
@@ -473,7 +590,7 @@ impl Server {
                     entire.place = match entire.place {
                         Place::Input { lo, .. } => Place::Input { lo, hi: close },
                         Place::Attr { lo, .. } => Place::Attr { lo, hi: close },
-                        Place::Site => Place::Site,
+                        site @ (Place::CallSite | Place::DefSite) => site,
                     };
                     let entire = self.span(entire)?;
                     Tok::Open { delim, open, close: close_span, entire }
@@ -644,7 +761,8 @@ impl Server {
                 let text = match span.place {
                     Place::Input { lo, hi } => format!("#{} input {lo}..={hi}", origin_byte(span.hygiene)),
                     Place::Attr { lo, hi } => format!("#{} attribute {lo}..={hi}", origin_byte(span.hygiene)),
-                    Place::Site => format!("#{} site", origin_byte(span.hygiene)),
+                    Place::CallSite => format!("#{} call site", origin_byte(span.hygiene)),
+                    Place::DefSite => format!("#{} def site", origin_byte(span.hygiene)),
                 };
                 w.str(&text);
             }
@@ -652,26 +770,62 @@ impl Server {
                 self.span_data(method, r.handle().map_err(bad)?)?;
                 w.some(false);
             }
-            Method::SpanSource | Method::SpanStart | Method::SpanEnd => {
+            Method::SpanSource => {
                 let handle = r.handle().map_err(bad)?;
                 self.span_data(method, handle)?;
                 w.handle(handle);
             }
+            Method::SpanStart | Method::SpanEnd => {
+                // The empty span just before (`start`) or after (`end`) the span: an empty span
+                // stays itself (rustc: `span.shrink_to_lo()`, `shrink_to_hi()`).
+                let span = self.span_data(method, r.handle().map_err(bad)?)?;
+                let cover = match (method, span.cover) {
+                    (Method::SpanStart, Cover::After) | (Method::SpanEnd, Cover::Whole | Cover::After) => Cover::After,
+                    _ => Cover::Before,
+                };
+                let edge = self.span(SpanData { cover, ..span })?;
+                w.handle(edge);
+            }
             Method::SpanFile => {
                 // The file holding the call (turso_macros' `get_caller_file` asks it of its
-                // input's first token): a read of the run, not of the item's place in the file.
+                // input's first token, bevy_scene_macros' `bsn!` of `call_site`): a read of
+                // the run, not of the item's place in the file.
                 let span = self.span_data(method, r.handle().map_err(bad)?)?;
-                let file = self.file_of(span)?;
-                self.asked_file = true;
+                let file = self.file_of(method, span)?;
+                self.asked.file = true;
                 w.str(self.sym_text(file));
             }
-            Method::SpanByteRange | Method::SpanLine | Method::SpanColumn | Method::SpanLocalFile => {
-                // Where the item sits in its file is not an input of an expansion (rule 71):
-                // answering it would need a keyed read of the position, which the host does
-                // not serve. Refused, never answered with a made-up place. `local_file` is a
-                // path on this machine (rule 25), never answered.
+            Method::SpanLocalFile => {
+                // Where the macro opens that file: its sandbox's path of it (the macro's whole
+                // file system is the sandbox's), under its `CARGO_MANIFEST_DIR`'s root, never a
+                // path of this machine (rule 25). A read of the run of its own.
+                let span = self.span_data(method, r.handle().map_err(bad)?)?;
+                self.in_calls_file(method, span)?;
+                let served = self.served.ok_or(ServerError::Unplaced { method, why: NotPlaced::Call(Unplaced::NoPlace) })?;
+                self.asked.local_file = true;
+                w.some(true);
+                w.str(self.sym_text(served));
+            }
+            Method::SpanLine | Method::SpanColumn => {
+                // The call site's line or column: an absolute position, so a read of the run
+                // (rule 71), recorded only when asked. A token's is not placed yet.
+                let span = self.span_data(method, r.handle().map_err(bad)?)?;
+                let (line, column) = self.line_column(method, span)?;
+                let number = match method {
+                    Method::SpanLine => {
+                        self.asked.line = true;
+                        line
+                    }
+                    _ => {
+                        self.asked.column = true;
+                        column
+                    }
+                };
+                w.usize(u64::from(number));
+            }
+            Method::SpanByteRange => {
                 self.span_data(method, r.handle().map_err(bad)?)?;
-                return Err(ServerError::Position { method });
+                return Err(ServerError::Unplaced { method, why: NotPlaced::Bytes });
             }
             Method::SpanJoin => {
                 let a = r.handle().map_err(bad)?;
@@ -684,12 +838,13 @@ impl Server {
                     (Place::Attr { lo, hi }, Place::Attr { lo: lo2, hi: hi2 }) => {
                         Some(Place::Attr { lo: lo.min(lo2), hi: hi.max(hi2) })
                     }
-                    (Place::Site, Place::Site) => Some(Place::Site),
+                    (Place::CallSite, Place::CallSite) => Some(Place::CallSite),
+                    (Place::DefSite, Place::DefSite) => Some(Place::DefSite),
                     _ => None,
                 };
                 match place {
                     Some(place) => {
-                        let joined = self.span(SpanData { place, hygiene: da.hygiene })?;
+                        let joined = self.span(SpanData { place, cover: Cover::Whole, hygiene: da.hygiene })?;
                         w.some(true);
                         w.handle(joined);
                     }
@@ -705,7 +860,7 @@ impl Server {
             Method::SpanResolvedAt => {
                 let a = self.span_data(method, r.handle().map_err(bad)?)?;
                 let at = self.span_data(method, r.handle().map_err(bad)?)?;
-                let span = self.span(SpanData { place: a.place, hygiene: at.hygiene })?;
+                let span = self.span(SpanData { hygiene: at.hygiene, ..a })?;
                 w.handle(span);
             }
             Method::SpanSourceText => {
@@ -713,9 +868,14 @@ impl Server {
                 let range = match span.place {
                     Place::Input { lo, hi } => Some((&self.input, lo, hi)),
                     Place::Attr { lo, hi } => Some((&self.attr, lo, hi)),
-                    Place::Site => None,
+                    Place::CallSite | Place::DefSite => None,
                 };
                 match range.and_then(|(toks, lo, hi)| toks.get(lo as usize..=hi as usize)) {
+                    // An empty span (`start`, `end`) of written source covers no text.
+                    Some(_) if span.cover != Cover::Whole => {
+                        w.some(true);
+                        w.str("");
+                    }
                     Some(toks) => {
                         let text = self.print(toks);
                         w.some(true);
@@ -902,7 +1062,7 @@ impl Server {
         if depth != 0 {
             return Ok(None);
         }
-        let site = SpanData { place: Place::Site, hygiene: TokenOrigin::Made(Transparency::Transparent) };
+        let site = SpanData { place: Place::CallSite, cover: Cover::Whole, hygiene: TokenOrigin::Made(Transparency::Transparent) };
         self.import(&stream, |_| site).map(Some)
     }
 
@@ -1111,36 +1271,70 @@ mod tests {
     fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
         let alloc = Alloc::global();
         let input = lex("input", Edition::E2021, alloc).expect("the test input lexes");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), written: Err(blaze_expand::Unplaced::NoPlace) };
         let mut run_input = Vec::new();
-        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
+        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, None, alloc, &mut run_input).expect("the server starts");
         let sym = server.sym(text).expect("the literal text fits");
         let span = server.spans.len() as SpanId;
         let handle = server.hold(vec![Tok::Literal { kind, sym, suffix: None, span }]).expect("the output stream is held");
         server.produce(Some(handle), None, Reads::new_in(alloc), alloc).expect("the output is produced").tokens
     }
 
+    /// The server of a call of `kind` on `input`, in `file`, written as `written` says, its file
+    /// served at `served`.
+    fn server_of(
+        kind: ProcKind,
+        input: &blaze_expand::TokenStream<'_>,
+        file: Result<&str, blaze_expand::HostError>,
+        written: Result<blaze_expand::WrittenAt<'_>, blaze_expand::Unplaced>,
+        served: Option<&str>,
+    ) -> Server {
+        let empty = blaze_expand::TokenStream::new_in(Alloc::global());
+        let attr_args = (kind == ProcKind::Attr).then_some(&empty);
+        let call = ProcCall { kind, input, attr_args, file, written };
+        let mut run_input = Vec::new();
+        Server::new(Edition::E2021, ServerLimits::STANDARD, &call, served, Alloc::global(), &mut run_input).expect("the server starts")
+    }
+
+    /// `method` asked of the span `span`: the reply past its `Ok` tag, or why it was refused.
+    fn ask(server: &mut Server, method: crate::protocol::Method, span: SpanId) -> Result<Vec<u8>, super::ServerError> {
+        let mut request = vec![method as u8];
+        crate::wire::Writer { out: &mut request }.handle(span);
+        let mut reply = Vec::new();
+        server.dispatch(&request, &mut reply)?;
+        assert_eq!(reply.first(), Some(&0), "an `Ok` reply");
+        Ok(reply[1..].to_vec())
+    }
+
+    /// `ask` of a method that answers a string.
+    fn ask_str(server: &mut Server, method: crate::protocol::Method, span: SpanId) -> Result<String, super::ServerError> {
+        ask(server, method, span).map(|reply| crate::wire::Reader::new(&reply).str().expect("a string").to_owned())
+    }
+
+    /// `ask` of a method that answers a `usize`.
+    fn ask_number(server: &mut Server, method: crate::protocol::Method, span: SpanId) -> Result<u64, super::ServerError> {
+        ask(server, method, span).map(|reply| crate::wire::Reader::new(&reply).usize().expect("a usize"))
+    }
+
+    /// `ask` of a method that answers a span: its handle.
+    fn ask_span(server: &mut Server, method: crate::protocol::Method, span: SpanId) -> SpanId {
+        let reply = ask(server, method, span).expect("a span is answered");
+        crate::wire::Reader::new(&reply).handle().expect("a handle")
+    }
+
     /// What `span_file` of the span `pick` chooses answers, for the input `input` of a call in
-    /// `file`: the string, or why it was refused; and whether the server then records the
-    /// call's file as a read.
+    /// `file` (not placed): the string, or why it was refused; and whether the server then
+    /// records the call's file as a read.
     fn span_file(
         input: &blaze_expand::TokenStream<'_>,
         file: Result<&str, blaze_expand::HostError>,
         method: crate::protocol::Method,
         pick: impl Fn(&Server) -> SpanId,
     ) -> (Result<String, super::ServerError>, bool) {
-        let call = ProcCall { kind: ProcKind::FnLike, input, attr_args: None, file };
-        let mut run_input = Vec::new();
-        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("the server starts");
-        let mut request = vec![method as u8];
-        crate::wire::Writer { out: &mut request }.handle(pick(&server));
-        let mut reply = Vec::new();
-        let answered = server.dispatch(&request, &mut reply).map(|()| {
-            let mut r = crate::wire::Reader::new(&reply);
-            assert_eq!(r.u8().expect("the reply's tag"), 0, "an `Ok` reply");
-            r.str().expect("a string").to_owned()
-        });
-        (answered, server.asked_file)
+        let mut server = server_of(ProcKind::FnLike, input, file, Err(blaze_expand::Unplaced::NoPlace), None);
+        let span = pick(&server);
+        let answered = ask_str(&mut server, method, span);
+        (answered, server.asked.file)
     }
 
     fn span_of(server: &Server, at: usize) -> SpanId {
@@ -1155,8 +1349,8 @@ mod tests {
     /// `first_token.span().start().file()` of its input: 25 of turso's errors (c1647
     /// check.out) were its refusal. A token written in the call's file answers the call's
     /// file as the host shows it, and the run records it as a read. The twin: a host that does
-    /// not answer the file refuses it, naming why, and records nothing. The controls: a site
-    /// span, a token an expansion made, and `line` stay refused.
+    /// not answer the file refuses it, naming why, and records nothing. The controls: the call
+    /// site of a call not placed, a token an expansion made, and a token's `line` stay refused.
     #[test]
     fn span_file_answers_the_calls_file_for_a_token_written_in_it() {
         use crate::protocol::Method;
@@ -1171,8 +1365,7 @@ mod tests {
 
         let first = span_file(&input, file, Method::SpanFile, |s| span_of(s, 0));
         assert_eq!(first, (Ok("crates/core/src/lib.rs".to_owned()), true), "the real case: the call's file, recorded");
-        // Any token written in the item answers the same (`span_start` gives back the handle it
-        // is passed, so `span().start().file()` asks this same span).
+        // Any token written in the item answers the same.
         let punct = span_file(&input, file, Method::SpanFile, |s| span_of(s, 1));
         assert_eq!(punct, (Ok("crates/core/src/lib.rs".to_owned()), true));
 
@@ -1181,11 +1374,79 @@ mod tests {
         assert_eq!(twin, (Err(super::ServerError::FileUnknown { why: refused }), false), "no file known: refused, no read");
 
         let site = span_file(&input, file, Method::SpanFile, |_| super::CALL_SITE);
-        assert_eq!(site, (Err(super::ServerError::FileOfSite), false));
+        let not_placed = super::NotPlaced::Call(blaze_expand::Unplaced::NoPlace);
+        assert_eq!(site, (Err(super::ServerError::Unplaced { method: Method::SpanFile, why: not_placed }), false), "a call not placed: its call site's file is refused");
         let made = span_file(&input, file, Method::SpanFile, |s| span_of(s, 3));
         assert_eq!(made, (Err(super::ServerError::FileOfMadeToken), false));
         let line = span_file(&input, file, Method::SpanLine, |s| span_of(s, 0));
-        assert_eq!(line, (Err(super::ServerError::Position { method: Method::SpanLine }), false), "`line` stays refused (rule 71)");
+        assert_eq!(line, (Err(super::ServerError::Unplaced { method: Method::SpanLine, why: super::NotPlaced::Token }), false), "a token's `line` is not placed");
+    }
+
+    /// bevy_scene_macros 0.20.1's `bsn!` asks `Span::call_site().file()`, `.line()` and
+    /// `.column()` (src/bsn/mod.rs:32-34): stable since 1.88, refused before, so the crate and
+    /// everything above it stopped. A call written at line 3, column 5 of its file answers
+    /// them (the column in characters, from 1, as rustc's `CharPos` + 1: the `é` before the
+    /// call is one), `mixed_site` the same (its location is the call site's), and each answer
+    /// is marked asked, so the run records it as a read and nothing else does. `local_file` is
+    /// where the sandbox serves the file. The controls: the same call not placed (an expansion
+    /// wrote it) refuses each, naming why; `end()` of the call site, `def_site`, and an
+    /// attribute call's line are refused; `start()`/`end()` are empty spans whose
+    /// `source_text` is empty.
+    #[test]
+    fn the_call_sites_line_column_and_file_are_answered_and_marked_asked() {
+        use crate::protocol::Method;
+        use blaze_expand::{Unplaced, WrittenAt};
+
+        let input = lex("a b", Edition::E2021, Alloc::global()).expect("the input lexes");
+        let text = "// one\n// two\n é  bsn! { a b }\n";
+        let at = text.find("bsn").expect("the call") as u32;
+        let written = Ok(WrittenAt { text, at });
+        let file = Ok("crates/scene/src/lib.rs");
+        let served = Some("/workspace/crates/scene/src/lib.rs");
+
+        let mut server = server_of(ProcKind::FnLike, &input, file, written, served);
+        assert_eq!(server.asked, super::Asked::default(), "nothing asked yet");
+        assert_eq!(ask_number(&mut server, Method::SpanLine, super::CALL_SITE), Ok(3));
+        assert_eq!(server.asked, super::Asked { line: true, ..super::Asked::default() }, "only the line is asked");
+        assert_eq!(ask_number(&mut server, Method::SpanColumn, super::CALL_SITE), Ok(5), "` é  ` is four characters: column 5");
+        assert_eq!(ask_number(&mut server, Method::SpanLine, super::MIXED_SITE), Ok(3), "mixed_site is located at the call site");
+        assert_eq!(ask_str(&mut server, Method::SpanFile, super::CALL_SITE).as_deref(), Ok("crates/scene/src/lib.rs"));
+        let local = ask(&mut server, Method::SpanLocalFile, super::CALL_SITE).expect("local_file is answered");
+        let mut r = crate::wire::Reader::new(&local);
+        assert_eq!((r.some(), r.str()), (Ok(true), Ok("/workspace/crates/scene/src/lib.rs")), "where the sandbox serves the file");
+        assert_eq!(server.asked, super::Asked { file: true, line: true, column: true, local_file: true, site: true });
+
+        // `start()` is placed where the span starts; `end()` is not placed.
+        let start = ask_span(&mut server, Method::SpanStart, super::CALL_SITE);
+        assert_eq!(ask_number(&mut server, Method::SpanLine, start), Ok(3));
+        let end = ask_span(&mut server, Method::SpanEnd, super::CALL_SITE);
+        let site_end = super::ServerError::Unplaced { method: Method::SpanLine, why: super::NotPlaced::SiteEnd };
+        assert_eq!(ask_number(&mut server, Method::SpanLine, end), Err(site_end));
+        let def = super::ServerError::Unplaced { method: Method::SpanLine, why: super::NotPlaced::DefSite };
+        assert_eq!(ask_number(&mut server, Method::SpanLine, super::DEF_SITE), Err(def));
+        let token = span_of(&server, 0);
+        let token_start = ask_span(&mut server, Method::SpanStart, token);
+        let empty = ask(&mut server, Method::SpanSourceText, token_start).expect("source_text is answered");
+        let mut r = crate::wire::Reader::new(&empty);
+        assert_eq!((r.some(), r.str()), (Ok(true), Ok("")), "the empty span before a token covers no text");
+        let whole = ask(&mut server, Method::SpanSourceText, token).expect("source_text is answered");
+        let mut r = crate::wire::Reader::new(&whole);
+        assert_eq!((r.some(), r.str()), (Ok(true), Ok("a")), "twin: the token itself");
+
+        // The twin: the call an expansion wrote (or a body copied from one) is not placed.
+        let mut elsewhere = server_of(ProcKind::FnLike, &input, file, Err(Unplaced::Elsewhere), served);
+        let not_placed = |method| super::ServerError::Unplaced { method, why: super::NotPlaced::Call(Unplaced::Elsewhere) };
+        assert_eq!(ask_number(&mut elsewhere, Method::SpanLine, super::CALL_SITE), Err(not_placed(Method::SpanLine)));
+        assert_eq!(ask_number(&mut elsewhere, Method::SpanColumn, super::CALL_SITE), Err(not_placed(Method::SpanColumn)));
+        assert_eq!(ask_str(&mut elsewhere, Method::SpanFile, super::CALL_SITE), Err(not_placed(Method::SpanFile)));
+        assert_eq!(elsewhere.asked, super::Asked::default(), "a refusal asks nothing");
+
+        // An attribute call written in its file: its call site's file is that file, its line is
+        // the attribute's, which is not placed.
+        let mut attr = server_of(ProcKind::Attr, &input, file, Err(Unplaced::AttrOrDerive), served);
+        assert_eq!(ask_str(&mut attr, Method::SpanFile, super::CALL_SITE).as_deref(), Ok("crates/scene/src/lib.rs"));
+        let attr_line = super::ServerError::Unplaced { method: Method::SpanLine, why: super::NotPlaced::Call(Unplaced::AttrOrDerive) };
+        assert_eq!(ask_number(&mut attr, Method::SpanLine, super::CALL_SITE), Err(attr_line));
     }
 
     #[test]
