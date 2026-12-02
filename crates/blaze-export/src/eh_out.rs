@@ -160,9 +160,13 @@ impl Outside<'_, '_> {
 /// The compact encoding of `frame`: frame mode, with `UNWIND_ARM64_FRAME_X19_X20_PAIR`
 /// (0x001) .. `X27_X28_PAIR` (0x010) from the frame word's x bits and `D8_D9_PAIR` (0x100) ..
 /// `D14_D15_PAIR` (0x800) from its d bits (`<mach-o/compact_unwind_encoding.h>`:296-304). The
-/// layouts agree (the module's doc), so every frame has one.
-pub fn compact(frame: Frame) -> u32 {
-    COMPACT_FRAME | u32::from(frame.x_pairs) | (u32::from(frame.d_pairs) << 8)
+/// layouts agree (the module's doc), so every arm64 frame has one; another architecture's
+/// frame has no arm64 word (`None`).
+pub fn compact(frame: Frame) -> Option<u32> {
+    match frame {
+        Frame::Arm64 { x_pairs, d_pairs } => Some(COMPACT_FRAME | u32::from(x_pairs) | (u32::from(d_pairs) << 8)),
+        Frame::X64 => None,
+    }
 }
 
 /// One placed function the tables cover, at its image offset.
@@ -559,7 +563,10 @@ fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
         return Ok(0);
     };
     match given.lsda {
-        None => Ok(compact(frame)),
+        None => compact(frame).ok_or(ExportError::UnwindRows {
+            symbol: c.symbol,
+            error: unwind::UnwindError::FrameArch { word: frame.word().unwrap_or(0), arch: blaze_code::record::Arch::Arm64 },
+        }),
         Some(_) => match given.fde {
             Some(fde) if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
             Some(fde) => Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) }),

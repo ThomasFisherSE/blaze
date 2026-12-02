@@ -52,7 +52,7 @@ fn row(start: u32, landing: u32, action: Action) -> Row {
 #[test]
 fn rows_round_trip_and_every_break_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
-    let frame = Frame { x_pairs: 0b10001, d_pairs: 0b0010 };
+    let frame = Frame::Arm64 { x_pairs: 0b10001, d_pairs: 0b0010 };
     let rows = [row(40, 0, Action::Continue), row(24, 60, Action::Cleanup), row(48, 64, Action::Catch)];
     let bytes = encoded(24, frame, &rows, alloc);
     let view = CodeView::read(&bytes).unwrap();
@@ -63,9 +63,10 @@ fn rows_round_trip_and_every_break_is_refused() {
     assert_eq!(back, [rows[1], rows[0], rows[2]]);
     assert_eq!(Frame::of_word(frame.word().unwrap()).unwrap(), Some(frame));
 
-    assert_eq!(Frame::of_word(0x2000_0000), Err(UnwindError::FrameForm { word: 0x2000_0000, form: 2 }));
+    assert_eq!(Frame::of_word(0x3000_0000), Err(UnwindError::FrameForm { word: 0x3000_0000, form: 3 }));
     assert_eq!(Frame::of_word(0x1000_0020), Err(UnwindError::FrameBits { word: 0x1000_0020 }));
-    assert!(matches!(Frame { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
+    assert_eq!(Frame::of_word(0x2000_0001), Err(UnwindError::FrameBits { word: 0x2000_0001 }));
+    assert!(matches!(Frame::Arm64 { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
 
     let word = Frame::PLAIN.word().unwrap();
     let pad = |start, len, landing, action| Pad { start, len, landing, action };
@@ -149,6 +150,9 @@ impl Bytes<'_> {
 /// it, and the FDE's facts.
 #[derive(Debug)]
 struct Unwound {
+    /// The CIE's return address column and code alignment factor.
+    ra: u64,
+    code_align: u64,
     cfa: (u64, i64),
     saved: StdVec<(u64, i64)>,
     pc_begin: u64,
@@ -174,7 +178,7 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     }
     let code_align = r.uleb();
     let data_align = r.sleb();
-    assert_eq!(r.uleb(), 30, "return address register");
+    let ra = r.uleb();
     assert_eq!(aug[0], b'z');
     let aug_len = r.uleb() as usize;
     let aug_end = r.at + aug_len;
@@ -251,7 +255,7 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
         }
     }
     saved.sort();
-    Unwound { cfa, saved, pc_begin, pc_range, personality, lsda }
+    Unwound { ra, code_align, cfa, saved, pc_begin, pc_range, personality, lsda }
 }
 
 /// `EHAction`, as `find_eh_action` gives it.
@@ -366,6 +370,7 @@ fn three_functions_read_back() {
     let made = eh::entry(&read, placed, &mut out).unwrap();
     assert_eq!(made.lsda, None);
     let at0 = unwind_at(&out, CODE_AT);
+    assert_eq!((at0.ra, at0.code_align), (30, 4), "x30 and whole instructions");
     assert_eq!((at0.cfa, at0.saved.len(), at0.personality, at0.lsda), ((31, 0), 0, None, None));
     let at1 = unwind_at(&out, CODE_AT + 4);
     assert_eq!((at1.cfa, &at1.saved[..]), ((31, 16), &[(29, -16), (30, -8)][..]));
@@ -378,7 +383,7 @@ fn three_functions_read_back() {
     assert_eq!(unwind_at(&b, CODE_AT + 8).personality, Some(PERSONALITY));
 
     // Three: saved pairs, a catch, a terminate and a cleanup.
-    let frame = Frame { x_pairs: 0b101, d_pairs: 0b1 };
+    let frame = Frame::Arm64 { x_pairs: 0b101, d_pairs: 0b1 };
     let rows = [row(24, 60, Action::Catch), row(36, 72, Action::Terminate), row(48, 64, Action::Cleanup)];
     let b = check(20, frame, &rows, &rows, &[52]).unwrap();
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));
@@ -393,6 +398,65 @@ fn three_functions_read_back() {
     let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
     assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoPersonality));
     println!("eh: 3 functions' CIE, FDE and LSDA read back as the personality reads them");
+}
+
+/// The x86-64 frame (unwind.rs, form 2): its rows on odd byte offsets round-trip; its CIE says
+/// the return address column 16, a byte code factor and `CFA = rsp + 8` with the return address
+/// at `CFA - 8`; its FDE moves the CFA to `rsp + 16` (rbp saved at `CFA - 16`) after `push rbp`
+/// and to `rbp + 16` after `mov rbp, rsp`; each call finds its action, an unlisted call
+/// `Terminate`. Its frame word on an arm64 record, and a pad inside its 4-byte prologue, are
+/// refused by name.
+///
+/// Prints `eh: an x86-64 frame's CIE, FDE and LSDA read back; another architecture's frame word refused`.
+#[test]
+fn an_x86_64_frame_reads_back() {
+    use crate::record::Arch;
+    let alloc = blaze_own::testing::heap().alloc();
+    // `call [rip + x]` (6 bytes) at 9 landing at 31, `call r11` (3 bytes) at 17 unwinding on.
+    let rows = [
+        Row { start: 9, len: 6, landing: 31, action: Action::Cleanup },
+        Row { start: 17, len: 3, landing: 0, action: Action::Continue },
+    ];
+    let mut r = CodeRecord::for_arch(Arch::X86_64, alloc);
+    r.code.extend_from_slice(&[0x90; 40]);
+    unwind::fill(&mut r, Frame::X64, &rows).unwrap();
+    let mut bytes = Vec::new_in(alloc);
+    r.seal().unwrap().encode(&mut bytes);
+    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    assert_eq!(read.frame(), Some(Frame::X64));
+    let back: StdVec<Row> = (0..read.rows()).map(|i| read.row(i)).collect();
+    assert_eq!(back, rows);
+
+    let mut out = Vec::new_in(alloc);
+    let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
+    eh::entry(&read, placed, &mut out).unwrap();
+    let b = out.to_vec();
+    let at0 = unwind_at(&b, CODE_AT);
+    assert_eq!((at0.ra, at0.code_align, at0.cfa, &at0.saved[..]), (16, 1, (7, 8), &[(16, -8)][..]));
+    let at1 = unwind_at(&b, CODE_AT + 1);
+    assert_eq!((at1.cfa, &at1.saved[..]), ((7, 16), &[(6, -16), (16, -8)][..]));
+    let body = unwind_at(&b, CODE_AT + 4);
+    assert_eq!((body.cfa, &body.saved[..]), ((6, 16), &[(6, -16), (16, -8)][..]));
+    assert_eq!((body.pc_begin, body.pc_range), (CODE_AT, 40));
+    let lsda = body.lsda.expect("a landing row asks an LSDA");
+    for row in rows {
+        assert_eq!(find_action(&b, lsda, CODE_AT, CODE_AT + u64::from(row.start + row.len)), expected(row));
+    }
+    assert_eq!(find_action(&b, lsda, CODE_AT, CODE_AT + 25), Found::Terminate, "a call with no row");
+
+    let word = Frame::X64.word().unwrap();
+    let bytes = raw(4, word, &[], alloc);
+    let refused = unwind::read(CodeView::read(&bytes).unwrap()).err();
+    assert_eq!(refused, Some(UnwindError::FrameArch { word, arch: Arch::Arm64 }));
+    let mut r = CodeRecord::for_arch(Arch::X86_64, alloc);
+    r.code.extend_from_slice(&[0x90; 16]);
+    r.frame = word;
+    r.pads.push(Pad { start: 2, len: 3, landing: 0, action: Action::Continue.code() });
+    let mut bytes = Vec::new_in(alloc);
+    r.seal().unwrap().encode(&mut bytes);
+    let refused = unwind::read(CodeView::read(&bytes).unwrap()).err();
+    assert_eq!(refused, Some(UnwindError::PadInPrologue { start: 2, prologue: 4 }));
+    println!("eh: an x86-64 frame's CIE, FDE and LSDA read back; another architecture's frame word refused");
 }
 
 /// Prints `eh: a pad one instruction late is caught: the call at 20 finds Terminate, not Cleanup(..)`.

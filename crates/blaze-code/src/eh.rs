@@ -40,7 +40,7 @@ use core::fmt;
 
 use blaze_own::AVec;
 
-use crate::unwind::{Action, Frame, INST, Unwind, reg};
+use crate::unwind::{Action, Frame, INST, Unwind, reg, reg_x64};
 
 /// `DW_EH_PE_absptr`, `DW_EH_PE_udata4`, `DW_EH_PE_omit`.
 pub const ABSPTR: u8 = 0x00;
@@ -56,9 +56,37 @@ pub const CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 pub const CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 pub const CFA_NOP: u8 = 0x00;
 
-/// The CIE's factors: an advance counts instructions; an offset counts 8-byte words down.
+/// The CIE's factors on arm64: an advance counts instructions; an offset counts 8-byte words
+/// down. An x86-64 CIE's advance counts bytes ([`Frame::granule`]); its offsets are the same.
 pub const CODE_ALIGN: u64 = INST as u64;
 pub const DATA_ALIGN: i64 = -8;
+
+/// The CIE's return address column of `frame`'s architecture: arm64's `x30`, x86-64's 16.
+pub fn return_column(frame: Frame) -> u16 {
+    match frame {
+        Frame::Arm64 { .. } => reg::LR,
+        Frame::X64 => reg_x64::RA,
+    }
+}
+
+/// The CIE's initial instructions of `frame`'s architecture, the state at a function's first
+/// byte: arm64's CFA is `sp + 0` (the return address is in `x30`); x86-64's is `rsp + 8`, the
+/// return address saved at `CFA - 8` by the caller's `call`.
+pub fn cie_program(frame: Frame, out: &mut AVec<'_, u8>) {
+    match frame {
+        Frame::Arm64 { .. } => {
+            out.push(CFA_DEF_CFA);
+            uleb(out, u64::from(reg::SP));
+            uleb(out, 0);
+        }
+        Frame::X64 => {
+            out.push(CFA_DEF_CFA);
+            uleb(out, u64::from(reg_x64::RSP));
+            uleb(out, 8);
+            offset(out, reg_x64::RA, 1);
+        }
+    }
+}
 
 /// Where the record's code is, and the routine its landings need.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,11 +189,23 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
     uleb(out, words);
 }
 
-/// The FDE's instructions for `frame` (unwind.rs, "The frame word"): after instruction 0 the
-/// frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
+/// The FDE's instructions for `frame` (unwind.rs, "The frame word"). arm64: after instruction
+/// 0 the frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
-/// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
+/// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19. x86-64:
+/// after byte 1 (`push rbp`) the frame address is `rsp + 16` with `rbp` at `CFA - 16`; after
+/// byte 4 (`mov rbp, rsp`) it is `rbp + 16`.
 pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
+    if frame == Frame::X64 {
+        out.push(CFA_ADVANCE_LOC | 1);
+        out.push(CFA_DEF_CFA_OFFSET);
+        uleb(out, 16);
+        offset(out, reg_x64::RBP, 2);
+        out.push(CFA_ADVANCE_LOC | 3);
+        out.push(CFA_DEF_CFA_REGISTER);
+        uleb(out, u64::from(reg_x64::RBP));
+        return;
+    }
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
     uleb(out, 16);
@@ -193,13 +233,13 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     };
     out.clear();
     // The CIE: its length (by `finish`), id 0, version 1, the augmentation, the factors, the
-    // return address register (x30), the augmentation data, then CFA = sp + 0 at entry.
+    // return address column, the augmentation data, then the frame's state at entry.
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    uleb(out, CODE_ALIGN);
+    uleb(out, u64::from(frame.granule()));
     sleb(out, DATA_ALIGN);
-    uleb(out, u64::from(reg::LR));
+    uleb(out, u64::from(return_column(frame)));
     match personality {
         Some(routine) => {
             uleb(out, 1 + 8 + 1 + 1);
@@ -213,9 +253,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
             out.push(ABSPTR);
         }
     }
-    out.push(CFA_DEF_CFA);
-    uleb(out, u64::from(reg::SP));
-    uleb(out, 0);
+    cie_program(frame, out);
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.len();
