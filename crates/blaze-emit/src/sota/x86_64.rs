@@ -6057,7 +6057,7 @@ mod tests {
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
         }
 
-        // Non-inline size (`64 > 32`) refuses cleanly.
+        // Past the inline sizes (`64 > 32`) the C routine `memmove` is called: one relocation.
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -6069,10 +6069,8 @@ mod tests {
         b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
         b.ret(&[]);
         let func = b.finish_checked().expect("x64 large memmove LIR builds");
-        assert!(
-            emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).is_err(),
-            "x64 memmove > 32B must refuse cleanly"
-        );
+        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("x64 memmove > 32B calls the routine");
+        assert!(!emitted.relocs.is_empty(), "x64 memmove > 32B: a call to the C routine, relocated");
     }
 
     /// `fn(a: u64, b: u64) -> u64`, `op` applied: `Some(op)` binary on both, `None` the sum.
@@ -6093,8 +6091,8 @@ mod tests {
     }
 
     /// The record path follows `Isa::arch`: an x86-64 `Isa` makes an x86-64 record (in its head,
-    /// read back). The x86-64 Sota emitter refuses `clz` on the base machine (it needs
-    /// `lzcnt`); the record path takes it, since x86-64's records are the Reference tier's.
+    /// read back). On the base machine the x86-64 Sota emitter makes `clz` with `bsr` and no
+    /// `lzcnt` (`f3 0f bd`), and the record path takes it.
     #[test]
     fn the_isa_architecture_picks_the_record() {
         use blaze_code::record::{Arch, CodeView};
@@ -6112,9 +6110,11 @@ mod tests {
         assert_eq!(CodeView::read(&bytes).expect("reads back").arch(), Arch::X86_64);
 
         let clz = one_op(Some(Op::Clz), alloc);
-        assert!(emit_sota_x64(clz.verified().view(), &NoNames, CallMode::GotSlot, 0, alloc).is_err(), "base x86-64 Sota has no `lzcnt`");
+        let base = emit_sota_x64(clz.verified().view(), &NoNames, CallMode::GotSlot, 0, alloc).expect("base x86-64 Sota makes `clz`");
+        assert!(!base.code.windows(3).any(|w| w == [0xf3, 0x0f, 0xbd]), "base x86-64 Sota has no `lzcnt`");
+        assert!(base.code.windows(2).any(|w| w == [0x0f, 0xbd]), "base x86-64 Sota's `clz` is `bsr`");
         let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc)
-            .expect("clz emits on x86-64 through the Reference tier");
+            .expect("clz emits on x86-64");
         assert_eq!(record.arch, Arch::X86_64);
         let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, arm, &[], alloc)
             .expect("clz emits on AArch64");
