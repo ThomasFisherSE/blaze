@@ -197,6 +197,7 @@ mod enc;
 mod enc_probe;
 mod enc_tls;
 mod pass;
+mod pass_x64;
 mod record;
 mod record_check;
 /// The soft-float routine table a record's caller hands in, and the routines it calls
@@ -231,6 +232,9 @@ pub use record_check::{AddressWord, emit_record_measured, no_address_word};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod pass_x64_run_tests;
 
 #[cfg(test)]
 mod record_tests;
@@ -359,6 +363,23 @@ pub struct Isa {
     pub os: Os,
 }
 
+impl Isa {
+    /// The machine this process runs on, for code placed and run here: AArch64 with FEAT_LSE
+    /// (every Apple M-series core and every Linux AArch64 host blaze runs on implements
+    /// Armv8.1), or x86-64 Linux at its base set. `None` on any other machine: the emitters
+    /// make no code for it.
+    pub const HOST: Option<Isa> = {
+        let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
+        if cfg!(target_arch = "aarch64") && (cfg!(target_os = "macos") || cfg!(target_os = "linux")) {
+            Some(Isa { arch: Arch::Arm64, lse: true, os })
+        } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            Some(Isa { arch: Arch::X86_64, lse: false, os })
+        } else {
+            None
+        }
+    };
+}
+
 /// The instruction sets the emitters make code for (one home: blaze-code's record `Arch`).
 pub use blaze_tier::Arch;
 
@@ -387,6 +408,11 @@ pub enum Routine {
     Fmod,
     /// `fmodf(f32, f32) -> f32`: `frem` at `f32`.
     Fmodf,
+    /// `fma(f64, f64, f64) -> f64`: `fma` at `f64` where the core has no fused multiply-add
+    /// (x86-64's base set: FMA3 is an extension), C's `a * b + c` rounded once.
+    Fma,
+    /// `fmaf(f32, f32, f32) -> f32`: `fma` at `f32`, as [`Routine::Fma`].
+    Fmaf,
     /// `__udivti3(u128, u128) -> u128`: `udiv` at `i128` (the divisor checked non-zero first).
     Udivti3,
     /// `__umodti3(u128, u128) -> u128`: `urem` at `i128`.
@@ -428,6 +454,8 @@ impl Routine {
             Routine::Memcmp => "memcmp",
             Routine::Fmod => "fmod",
             Routine::Fmodf => "fmodf",
+            Routine::Fma => "fma",
+            Routine::Fmaf => "fmaf",
             Routine::Udivti3 => "__udivti3",
             Routine::Umodti3 => "__umodti3",
             Routine::Divti3 => "__divti3",

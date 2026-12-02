@@ -345,7 +345,7 @@ fn routine_library(routine: Routine) -> &'static str {
     }
     match routine {
         Routine::Memcpy | Routine::Memmove | Routine::Memset | Routine::Memcmp => "libc.so.6",
-        Routine::Fmod | Routine::Fmodf => "libm.so.6",
+        Routine::Fmod | Routine::Fmodf | Routine::Fma | Routine::Fmaf => "libm.so.6",
         Routine::Udivti3
         | Routine::Umodti3
         | Routine::Divti3

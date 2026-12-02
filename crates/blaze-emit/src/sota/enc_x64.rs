@@ -1283,6 +1283,146 @@ pub(crate) fn avx512_vextracti64x4<A: Allocator>(buf: &mut Vec<u8, A>, dst_ymm: 
     buf.extend_from_slice(&[0x3b, modrm(3, src_zmm, dst_ymm), imm8]);
 }
 
+// -----------------------------------------------------------------------------
+// The base set (x86-64 with SSE2 and nothing past it) the Reference tier lowers to
+// (blaze-emit pass_x64.rs): conversions, bit scans, sized atomics, the thread pointer.
+// -----------------------------------------------------------------------------
+
+/// The operand-size prefix and REX of an access of `bytes` (1, 2, 4 or 8) with `reg` and
+/// `base`: a byte access of `spl`..`dil` needs a REX to name them, not `ah`..`bh`.
+fn sized_prefix<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, reg: XReg, base: XReg) {
+    if bytes == 2 {
+        buf.push(0x66);
+    }
+    let byte = rex(bytes == 8, reg, 0, base);
+    if byte != 0x40 || (bytes == 1 && reg >= 4) {
+        buf.push(byte);
+    }
+}
+
+/// `cvtsi2sd xmm, r64` (`double`) or `cvtsi2ss xmm, r64`: `F2`/`F3 REX.W 0F 2A /r`.
+pub(crate) fn cvtsi2f<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst_xmm: XReg, src: XReg) {
+    buf.push(if double { 0xf2 } else { 0xf3 });
+    buf.push(rex(true, dst_xmm, 0, src));
+    buf.extend_from_slice(&[0x0f, 0x2a, modrm(3, dst_xmm, src)]);
+}
+
+/// `cvttsd2si r64, xmm` (truncating; `0x8000_0000_0000_0000` for NaN and out of range):
+/// `F2 REX.W 0F 2C /r`.
+pub(crate) fn cvttsd2si<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src_xmm: XReg) {
+    buf.push(0xf2);
+    buf.push(rex(true, dst, 0, src_xmm));
+    buf.extend_from_slice(&[0x0f, 0x2c, modrm(3, dst, src_xmm)]);
+}
+
+/// `bsr r64, r64` (`0F BD`) or `bsf r64, r64` (`0F BC`): the highest or lowest set bit's index,
+/// `ZF` set and the destination unspecified for a zero source.
+pub(crate) fn bit_scan<A: Allocator>(buf: &mut Vec<u8, A>, reverse: bool, dst: XReg, src: XReg) {
+    buf.push(rex(true, dst, 0, src));
+    buf.extend_from_slice(&[0x0f, if reverse { 0xbd } else { 0xbc }, modrm(3, dst, src)]);
+}
+
+/// `lock cmpxchg [base], src` of `bytes`: compares `al`/`ax`/`eax`/`rax` with the memory and
+/// stores `src` when equal, else loads the memory into it; `ZF` says which.
+pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, base: XReg, src: XReg) {
+    buf.push(0xf0);
+    sized_prefix(buf, bytes, src, base);
+    buf.extend_from_slice(&[0x0f, if bytes == 1 { 0xb0 } else { 0xb1 }]);
+    emit_mem_base_disp(buf, src, base, 0);
+}
+
+/// `lock xadd [base], src` of `bytes`: `src` gets the old value.
+pub(crate) fn lock_xadd<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, base: XReg, src: XReg) {
+    buf.push(0xf0);
+    sized_prefix(buf, bytes, src, base);
+    buf.extend_from_slice(&[0x0f, if bytes == 1 { 0xc0 } else { 0xc1 }]);
+    emit_mem_base_disp(buf, src, base, 0);
+}
+
+/// `xchg [base], src` of `bytes` (locked by itself): `src` gets the old value.
+pub(crate) fn xchg_mem<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, base: XReg, src: XReg) {
+    sized_prefix(buf, bytes, src, base);
+    buf.push(if bytes == 1 { 0x86 } else { 0x87 });
+    emit_mem_base_disp(buf, src, base, 0);
+}
+
+/// `mov dst, fs:[0]`: the thread pointer, which the x86-64 TLS ABI keeps as the first word of
+/// the thread control block (`%fs:0` holds `%fs`'s own base): `64 REX.W 8B /r` with a SIB of
+/// no base and no index and a zero `disp32`.
+pub(crate) fn mov_fs0<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg) {
+    buf.push(0x64);
+    buf.push(rex(true, dst, 0, 0));
+    buf.extend_from_slice(&[0x8b, modrm(0, dst, 4), sib(0, 4, 5), 0, 0, 0, 0]);
+}
+
+/// `rep movsb`: copies `rcx` bytes from `[rsi]` to `[rdi]`, forward.
+pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xa4]);
+}
+
+/// `shld dst, src, cl` (`left`, `REX.W 0F A5 /r`) or `shrd dst, src, cl` (`REX.W 0F AD /r`).
+pub(crate) fn double_shift_cl<A: Allocator>(buf: &mut Vec<u8, A>, left: bool, dst: XReg, src: XReg) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, if left { 0xa5 } else { 0xad }, modrm(3, src, dst)]);
+}
+
+/// A rotation or shift of the low `bytes` (1, 2, 4 or 8) of `dst` by `cl`: `ext` as
+/// [`shift_cl`]'s. A 1- or 2-byte rotation turns by the count modulo the width.
+pub(crate) fn shift_cl_sized<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ext: u8, dst: XReg) {
+    if bytes == 1 {
+        // The byte register is ModRM.rm here, not a memory base: without a REX, rm 4..7 names
+        // `ah`, `ch`, `dh`, `bh`, so `spl`, `bpl`, `sil`, `dil` take one (Intel SDM Vol. 2A
+        // 3.7.2.1); 8..15 take one for REX.B anyway.
+        if dst >= 4 {
+            buf.push(rex(false, 0, 0, dst));
+        }
+    } else {
+        sized_prefix(buf, bytes, 0, dst);
+    }
+    buf.push(if bytes == 1 { 0xd2 } else { 0xd3 });
+    buf.push(modrm(3, ext, dst));
+}
+
+/// `mov byte al, imm8` (`B0 ib`): the count of vector registers a variadic call passes.
+pub(crate) fn mov_al_imm8<A: Allocator>(buf: &mut Vec<u8, A>, imm: u8) {
+    buf.extend_from_slice(&[0xb0, imm]);
+}
+
+#[cfg(test)]
+mod base_set_tests {
+    use super::*;
+
+    /// Each against the bytes `llvm-mc --triple=x86_64 --show-encoding` gives for the text in its
+    /// comment.
+    #[test]
+    fn encodes_the_reference_tiers_base_set() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut buf: Vec<u8, _> = Vec::new_in(alloc);
+        let mut is = |f: &dyn Fn(&mut Vec<u8, blaze_own::Alloc<'static>>), want: &[u8], text: &str| {
+            buf.clear();
+            f(&mut buf);
+            assert_eq!(buf.as_slice(), want, "{text}");
+        };
+        is(&|b| cvtsi2f(b, true, 1, 10), &[0xf2, 0x49, 0x0f, 0x2a, 0xca], "cvtsi2sd xmm1, r10");
+        is(&|b| cvtsi2f(b, false, 0, 0), &[0xf3, 0x48, 0x0f, 0x2a, 0xc0], "cvtsi2ss xmm0, rax");
+        is(&|b| cvttsd2si(b, 0, 1), &[0xf2, 0x48, 0x0f, 0x2c, 0xc1], "cvttsd2si rax, xmm1");
+        is(&|b| bit_scan(b, true, 1, 0), &[0x48, 0x0f, 0xbd, 0xc8], "bsr rcx, rax");
+        is(&|b| bit_scan(b, false, 0, 9), &[0x49, 0x0f, 0xbc, 0xc1], "bsf rax, r9");
+        is(&|b| lock_cmpxchg(b, 8, 7, 2), &[0xf0, 0x48, 0x0f, 0xb1, 0x17], "lock cmpxchg [rdi], rdx");
+        is(&|b| lock_cmpxchg(b, 1, 7, 6), &[0xf0, 0x40, 0x0f, 0xb0, 0x37], "lock cmpxchg [rdi], sil");
+        is(&|b| lock_cmpxchg(b, 2, 7, 2), &[0xf0, 0x66, 0x0f, 0xb1, 0x17], "lock cmpxchg [rdi], dx");
+        is(&|b| lock_xadd(b, 4, 7, 1), &[0xf0, 0x0f, 0xc1, 0x0f], "lock xadd [rdi], ecx");
+        is(&|b| xchg_mem(b, 8, 7, 1), &[0x48, 0x87, 0x0f], "xchg [rdi], rcx");
+        is(&|b| xchg_mem(b, 1, 7, 1), &[0x86, 0x0f], "xchg [rdi], cl");
+        is(&|b| mov_fs0(b, 11), &[0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0], "mov r11, fs:[0]");
+        is(&|b| double_shift_cl(b, true, 2, 0), &[0x48, 0x0f, 0xa5, 0xc2], "shld rdx, rax, cl");
+        is(&|b| double_shift_cl(b, false, 0, 2), &[0x48, 0x0f, 0xad, 0xd0], "shrd rax, rdx, cl");
+        is(&|b| shift_cl_sized(b, 2, 0, 0), &[0x66, 0xd3, 0xc0], "rol ax, cl");
+        is(&|b| shift_cl_sized(b, 1, 1, 6), &[0x40, 0xd2, 0xce], "ror sil, cl");
+        is(&|b| shift_cl_sized(b, 8, 4, 0), &[0x48, 0xd3, 0xe0], "shl rax, cl");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::{Alloc, Vec};
