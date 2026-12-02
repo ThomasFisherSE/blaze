@@ -112,7 +112,7 @@ impl Facts for World {
         if adt == self.w { Some(&CO) } else { None }
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
     }
     fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
         None
@@ -701,7 +701,7 @@ fn branch_operand_temporaries_drop_before_outgoing_edges() {
             if adt == self.g { Some(&CO1) } else { None }
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
         }
         fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
             None

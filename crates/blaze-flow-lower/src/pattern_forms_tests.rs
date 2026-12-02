@@ -100,7 +100,7 @@ impl Facts for Pats {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum, is_box: false })
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
     }
     fn closure_bodies_checked(&self) -> bool {
         true
@@ -617,7 +617,7 @@ fn static_field_borrow_is_static_while_const_temp_is_rejected() {
             Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
         }
         fn closure_bodies_checked(&self) -> bool { true }
         fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {

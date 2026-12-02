@@ -1259,7 +1259,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let at = self.fresh_slots(&mut sc.col, n, item, e)?;
             sc.types.push(Arg { ty: t, at });
         }
-        for v in site.vs.iter() {
+        // A `#[rustc_legacy_const_generics]` position is the callee's const generic (already in
+        // the call's generic arguments), never an input: the rule takes the other arguments. A
+        // position past the set's width leaves the arguments whole, and the rule refuses the
+        // count by name ([`crate::LegacyConsts`]).
+        let legacy = match facts.callee(item) {
+            Some(c) if !c.legacy_consts.past() => c.legacy_consts,
+            _ => crate::LegacyConsts::NONE,
+        };
+        for (i, v) in site.vs.iter().enumerate() {
+            if legacy.has(i) {
+                continue;
+            }
             let at = match v.at {
                 At::Place(p) => Some(self.info(p)),
                 At::Const => None,

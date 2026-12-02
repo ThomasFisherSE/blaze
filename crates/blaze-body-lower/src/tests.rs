@@ -88,7 +88,7 @@ impl Facts for Plain {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE })
     }
     fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
         None
@@ -766,7 +766,7 @@ impl Facts for RichFacts<'_> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE })
     }
     fn field(&self, k: ItemKey, _: u32, name: Name) -> Option<u32> {
         if self.union_key == Some(k) {
@@ -1067,7 +1067,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
             Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: k == self.ek, is_box: false })
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE })
         }
         fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
         fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
@@ -1424,7 +1424,7 @@ fn async_fn_async_block_and_await_lower_and_verify() {
             }
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE })
         }
         fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
         fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { Some(1) }

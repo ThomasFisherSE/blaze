@@ -534,7 +534,7 @@ mod d119_oracle_parity {
             Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE })
         }
         fn field(&self, k: ItemKey, _: u32, name: Name) -> Option<u32> {
             if self.struct_key == Some(k) {

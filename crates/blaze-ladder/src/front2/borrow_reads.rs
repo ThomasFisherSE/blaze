@@ -298,10 +298,13 @@ pub fn head_read(item: u128, answer: HeadAnswer<'_>) -> Read {
         HeadAnswer::NotMade => h.tag(0),
         HeadAnswer::Made { callee, sig } => {
             h.tag(1);
-            let CalleeFacts { writes_lifetimes, self_ref, c_variadic } = callee;
+            let CalleeFacts { writes_lifetimes, self_ref, c_variadic, legacy_consts } = callee;
             flag(&mut h, writes_lifetimes);
             flag(&mut h, self_ref);
             flag(&mut h, c_variadic);
+            // Which arguments the call rule takes (rule 21): an edit of the attribute moves it.
+            h.u64(legacy_consts.bits());
+            flag(&mut h, legacy_consts.past());
             match sig {
                 Ok(life) => {
                     h.tag(1);

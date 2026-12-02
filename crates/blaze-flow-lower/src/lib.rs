@@ -264,6 +264,53 @@ pub struct CalleeFacts {
     /// A C-variadic foreign fn (`extern "C" fn(..., ...)`): calls may pass extra trailing
     /// arguments beyond the declared formal inputs (each carrying no lifetime slots).
     pub c_variadic: bool,
+    /// `#[rustc_legacy_const_generics(i, ..)]`'s positions: the call's value argument at each
+    /// is the callee's const generic, not an input (blaze-typeck rules/legacy_const.rs), so the
+    /// call rule takes the other arguments only.
+    pub legacy_consts: LegacyConsts,
+}
+
+/// The value-argument positions a call takes as const generics
+/// (`#[rustc_legacy_const_generics(i, ..)]`, stdarch's `_mm_srli_epi64(a, 40)`): a set over the
+/// first 64 positions. A position at 64 or past is kept as [`LegacyConsts::past`], and such a
+/// call's arguments are left whole, so the call rule refuses it by its value count, by name
+/// (no stdarch intrinsic lists one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LegacyConsts {
+    bits: u64,
+    past: bool,
+}
+
+impl LegacyConsts {
+    /// A fn under no such attribute.
+    pub const NONE: LegacyConsts = LegacyConsts { bits: 0, past: false };
+
+    /// The set of `positions`, as the attribute writes them.
+    pub fn of(positions: &[u32]) -> LegacyConsts {
+        let mut set = LegacyConsts::NONE;
+        for &p in positions {
+            match 1u64.checked_shl(p) {
+                Some(bit) => set.bits |= bit,
+                None => set.past = true,
+            }
+        }
+        set
+    }
+
+    /// Whether value argument `i` is a const generic.
+    pub fn has(self, i: usize) -> bool {
+        u32::try_from(i).ok().and_then(|i| 1u64.checked_shl(i)).is_some_and(|bit| self.bits & bit != 0)
+    }
+
+    /// The positions under 64, one bit each (a read's digest).
+    pub fn bits(self) -> u64 {
+        self.bits
+    }
+
+    /// Whether a position at 64 or past is listed.
+    pub fn past(self) -> bool {
+        self.past
+    }
 }
 
 /// The facts the type checker's record does not hold (flow.md section 7: the named questions).
@@ -12094,7 +12141,7 @@ mod region_record_tests {
             None
         }
         fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
-            if self.refused.contains(&k) { None } else { Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false }) }
+            if self.refused.contains(&k) { None } else { Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE }) }
         }
         fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
             None
@@ -12514,7 +12561,7 @@ mod region_record_tests {
                 None
             }
             fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
             }
             fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
                 None

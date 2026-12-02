@@ -201,9 +201,15 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 let def = self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, def)| def);
                 match def {
                     Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
-                    Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
-                        Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
-                        None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
+                    // A constant item: its value as the lowering's caller gave it, the one home of
+                    // written constants (blaze-lower `Types::legacy_term`, `BodyView::legacy_args`);
+                    // a caller that values no argument leaves it to the world's `const_value`.
+                    Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.body.legacy_arg(arg) {
+                        Some(t) => self.lower_len(t, At::Expr(arg)),
+                        None => match self.reads.const_value(item)? {
+                            Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
+                            None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
+                        },
                     },
                     // A path that did not resolve as a value is reported where it is written.
                     None => Ok(self.common.err),

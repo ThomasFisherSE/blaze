@@ -150,7 +150,7 @@ impl Facts for World {
         }))
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
     }
     fn field(&self, adt: ItemKey, _: u32, name: Name) -> Option<u32> {
         let names: &[&str] = if adt == self.b {
@@ -520,7 +520,7 @@ fn associated_type_field_with_zero_slots_passes_one_rule_and_checks_outlives() {
                 Some(region_fixture::all_co(if k == self.slice { 2 } else { 0 }))
             }
             fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
             }
             fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {
                 if adt != self.slice || variant != 0 {
@@ -647,7 +647,7 @@ fn associated_type_field_with_nonzero_slots_still_refuses_positions_not_slots() 
             Some(region_fixture::all_co(if k == self.wrap { 2 } else { 0 }))
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
         }
         fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {
             (adt == self.wrap && variant == 0 && name == Name::of("out")).then_some(0)
@@ -717,7 +717,7 @@ impl Facts for FieldAliasWorld {
         Some(region_fixture::all_co(n))
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: self.writes_lifetimes, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: self.writes_lifetimes, self_ref: false, c_variadic: false, legacy_consts: crate::LegacyConsts::NONE })
     }
     fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {
         if variant != 0 {

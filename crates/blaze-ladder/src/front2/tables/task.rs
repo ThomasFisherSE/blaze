@@ -2687,6 +2687,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
             writes_lifetimes: false,
             self_ref: false,
             c_variadic: self.program.c_variadic(item).is_some(),
+            legacy_consts: blaze_flow_lower::LegacyConsts::of(self.program.legacy_const_generics(item)),
         })
     }
 
