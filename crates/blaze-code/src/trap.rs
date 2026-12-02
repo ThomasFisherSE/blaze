@@ -1,7 +1,8 @@
 //! THE ONE HOME of the trap codes blaze's generated code carries (rule 30), and what each means
 //! when a run dies on one (rule 19: a crash names the thing).
 //!
-//! A trap in a code record is an AArch64 `brk #imm16`: LIR's `trap code` is its own immediate
+//! A trap in a code record is an AArch64 `brk #imm16`, or on x86-64 a `ud1` whose `disp32` is the
+//! code ([`crate::x64::trap`]): LIR's `trap code` is its own immediate
 //! (blaze-emit pass.rs refuses a LIR code at or past [`DIV_ZERO`]), and the emitter's own traps
 //! (`unreachable`, a division's checks) take the codes from [`DIV_ZERO`] up. So the reason a
 //! program stopped on a trap is read from the instruction it stopped on. WHICH construct an
@@ -15,7 +16,7 @@
 //! codes (`RESUMED_TRAP`, `TAG_TRAP`) are held equal to [`ASYNC_RESUMED`] and [`NO_STATE`] by
 //! blaze-emit's trap_codes_tests.rs (blaze-lir depends on no crate that could hold them).
 
-use crate::record::{CodeView, SiteKind, Space, Symbol, TrapRow};
+use crate::record::{Arch, CodeView, SiteKind, Space, Symbol, TrapRow};
 
 /// `core::intrinsics::abort` (and `abort_immediate`), and a zero-sized `offset_from`.
 pub const ABORT: u32 = 0xfe00;
@@ -132,20 +133,27 @@ pub struct TrapAt {
 }
 
 /// What the instruction at `offset` of `view`'s code is, when it is a trap: `None` when the
-/// offset is not inside the code, not 4-aligned, or not a `brk`.
+/// offset is not inside the code, or not a trap of the record's architecture (a 4-aligned `brk`,
+/// an x86-64 `ud1` of [`crate::x64::TRAP_HEAD`]).
 pub fn at(view: &CodeView<'_>, offset: u64) -> Option<TrapAt> {
     let code = view.code();
     let at = usize::try_from(offset).ok()?;
-    if at % 4 != 0 {
-        return None;
-    }
-    let word = u32::from_le_bytes(*code.get(at..)?.first_chunk::<4>()?);
-    let reason = Reason::of(brk(word)?);
-    // A call site is `adrp`, `ldr`, `blr x16`: it ends 12 bytes after its start.
+    let reason = match view.arch() {
+        Arch::Arm64 => {
+            if at % 4 != 0 {
+                return None;
+            }
+            let word = u32::from_le_bytes(*code.get(at..)?.first_chunk::<4>()?);
+            Reason::of(brk(word)?)
+        }
+        Arch::X86_64 => Reason::of(crate::x64::trap_code(code, at)?),
+    };
+    // A call site ends where its call returns to: `adrp`, `ldr`, `blr x16` 12 bytes after its
+    // start; x86-64's `call [rip + disp32]` at its field's end.
     let mut after_call = None;
     for i in 0..view.sites() {
         let site = view.site(i);
-        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len()) == offset {
+        if matches!(site.kind, SiteKind::Call | SiteKind::RipCall) && site.kind.end(site.at) == offset {
             let target = view.target(site.target as usize);
             if target.space == Space::Func || target.space.is_outside() {
                 after_call = Some(target.symbol);

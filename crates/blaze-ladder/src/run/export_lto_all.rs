@@ -195,9 +195,9 @@ pub fn extract_direct_calls(
     for i in 0..view.sites() {
         let site = view.site(i);
         let is_direct_call = match site.kind {
-            SiteKind::Call => true,
+            SiteKind::Call | SiteKind::RipCall | SiteKind::RipJump => true,
             SiteKind::Load => arch != Arch::Arm64 || is_arm64_br_x16(code, site.at.saturating_add(8)),
-            SiteKind::Relro => false,
+            SiteKind::Relro | SiteKind::RipLoad | SiteKind::RipRelro => false,
         };
         if !is_direct_call {
             continue;
