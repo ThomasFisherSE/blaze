@@ -51,7 +51,7 @@ use blaze_mem::Kept;
 use blaze_own::Share;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
-    store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, SegmentId, StoreError, StoreFile, TwoValues},
+    store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, SegmentId, StoreError, StoreFile, TwoValues, Uncarried},
 };
 
 use super::bloom::{BLOOM_ALLOC, BloomBuilder, BloomIndex, BloomMapped, BloomRef, ROOT_BITS_PER_KEY, root_bloom_digest};
@@ -240,19 +240,6 @@ pub const LEASE_NS: u64 = 30 * 60 * 1_000_000_000;
 /// The bytes of segments one [`Liveness::Reached`] slice looks at for their live share, from
 /// a place that moves with each generation: what bounds a slice's reading of indexes.
 pub const SWEEP_BYTES: u64 = 2 * SLICE_BYTES;
-
-/// How many times one commit carries forward records its roots name whose segment a slice
-/// replaced since the command read it ([`Plain::carried`]), before
-/// [`StoreError::SweptUnder`] stops it (rule 18: a retry has a count). Why 3: a round is owed
-/// only when another process's slice flipped between this commit's read and its flip, and a
-/// carried record lies in a segment of this commit's, which no slice can have planned on;
-/// what can still go is a record of ANOTHER segment this commit reuses, swept by a second
-/// slice landing in the next few milliseconds (each command folds at most one slice, after
-/// its answer, from a place that moves with the generation). One round is the expected case,
-/// two is two commands' slices meeting one commit, and a third means cleanup lands faster
-/// than one commit can flip: that is a store being swept by many processes at once, named
-/// by the refusal rather than chased. The rounds cost at most 3 x the carried bytes.
-pub const CARRY_ROUNDS: u32 = 3;
 
 /// The tiers' floor `B`: tier 0 holds segments under `B * G` (4 MiB), tier `t >= 1` those of
 /// `[B * G^t, B * G^(t+1))`. Why 1 MiB: the small commits of an edit loop (a cleanup commit's
@@ -1167,6 +1154,29 @@ pub(crate) enum Plant {
     /// A commit whose roots name a record a slice swept since flips anyway without carrying
     /// it forward: the generation's root names a record no live segment holds (cleanup_tests).
     CarrySkipped,
+    /// A commit looks again for the records its roots reuse only when a root of its view is
+    /// gone from the head, not when another process re-keyed one (the same name naming other
+    /// records): a record only that root kept, swept under the commit, is named anyway
+    /// (cleanup_tests).
+    RekeyedRootIgnored,
+    /// A slice lands though the head names a root key its plan did not judge liveness by (set
+    /// or re-keyed by another process since): what that root reaches may be dropped
+    /// (cleanup_tests).
+    SliceIgnoresNewRoots,
+    /// A slice lands though the head names a live lease its plan did not keep segments whole
+    /// for (another command's first commit wrote it since, its `since` the generation that
+    /// command opened at): a record the slice dropped from a segment that lease covers, which
+    /// the command reuses, is named by its next commit with no carry, its own lease taken as
+    /// proof that only a lossless merge replaced the segment (cleanup_tests).
+    SliceIgnoresNewLeases,
+    /// A slice that aborts removes its copy at once, named by no generation it read, as before:
+    /// another process that wrote the same bytes under the same name (its slice over the same
+    /// segments) and named them since loses a named segment's file (cleanup_tests).
+    AbortedCopyRemoved,
+    /// A commit's carried pointer row is named as the NEWEST row, as every segment a commit
+    /// writes is: a newer value of the name the head holds (pointed by another process since
+    /// this one read it) reads as older than the carried one (cleanup_tests).
+    CarriedPointerNewest,
     /// Reach takes an indexed root's record as a plain root's: the indexes it names are live,
     /// the keys they hold are not (index_tests).
     IndexNotFollowed,
@@ -1234,6 +1244,20 @@ pub(crate) enum Plant {
     /// Planted bug: ignores the same-boot check before probing a lease's PID, proving the DST
     /// oracle catches cross-boot lease reaping (phase_commit_tests DST).
     ReapOtherBootPid,
+}
+
+impl Plant {
+    /// A slice that dropped records does not land on a head naming a root key its plan did not
+    /// see (not [`Plant::SliceIgnoresNewRoots`]).
+    fn slice_checks_new_roots(self) -> bool {
+        self != Plant::SliceIgnoresNewRoots
+    }
+
+    /// A slice that dropped records does not land on a head naming a live lease its plan did
+    /// not keep segments whole for (not [`Plant::SliceIgnoresNewLeases`]).
+    fn slice_checks_new_leases(self) -> bool {
+        self != Plant::SliceIgnoresNewLeases
+    }
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -2074,7 +2098,7 @@ struct Flip<A: Allocator + Clone> {
     carry: bool,
     /// A concurrent budget eviction removed a segment this lazy commit had not yet mapped:
     /// unlock, map all remaining segments of `self.manifest`, and retry the flip so
-    /// [`Plain::missing_from_eviction`] sees and carries every swept record.
+    /// [`Plain::named_but_swept`] sees and carries every swept record.
     map_all_retry: bool,
     /// [`Plant::UnlinkEarly`]: unlinks in flight before the log's write, which waits here.
     early: u32,
@@ -2291,6 +2315,19 @@ pub struct Plain<A: Allocator + Clone> {
     orphans_for_compact: Vec<(u64, bool), A>,
     /// Roots scheduled for LRU eviction by the in-flight compaction slice.
     evict_for_compact: Option<EvictPlan<A>>,
+    /// The keys of the unexpired roots the slice in flight (folded or alone) judged liveness
+    /// by, sorted: its flip drops nothing if the head it lands on names a root key not among
+    /// them (one set or re-keyed by another process since), which may reach what it dropped.
+    slice_planned_roots: Vec<ContentId, A>,
+    /// The live leases of other holders the slice in flight kept segments whole for, `(holder,
+    /// since)`: its flip drops nothing from a segment that a lease not among them covers (one
+    /// written since, back-dated to its holder's open, or moved back to an older `since`).
+    slice_planned_leases: Vec<(u64, u64), A>,
+    /// The carry round being written holds a pointer's row ([`Plain::carry`]).
+    carry_holds_pointer: bool,
+    /// This commit's carried segments that hold a pointer's row: the flip names each as the
+    /// OLDEST row, so a row of the same name the head holds stays newer than the carried one.
+    carried_oldest: Vec<u64, A>,
     /// Length-prefixed UTF-8 names of roots set or renewed by this process (`u16` LE + bytes),
     /// including fresh no-op renewals: never evicted by this process's LRU budget pass.
     touched_roots: Option<blaze_own::Vec<u8, A>>,
@@ -2343,10 +2380,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// next round carries forward ([`Plain::carry`]).
     carrying: Vec<(u64, ContentId), A>,
     /// Keys already carried into `segs` during earlier rounds of the current commit so
-    /// `missing_from_eviction` never carries the same key twice.
+    /// `named_but_swept` never carries the same key twice.
     carried_in_commit: Option<blaze_own::Vec<ContentId, A>>,
-    /// The rounds the commit in flight carried records forward: at most [`CARRY_ROUNDS`].
-    carry_rounds: u32,
     /// Records carried forward by this process's commits, ever ([`Plain::carried`]).
     carried: u64,
     /// Parked commit change waiting for [`Then::RetryCommit`] after concurrent eviction.
@@ -2733,6 +2768,10 @@ impl<A: Allocator + Clone> Plain<A> {
             flip_parked: None,
             orphans_for_compact: Vec::new_in(a()),
             evict_for_compact: None,
+            slice_planned_roots: Vec::new_in(a()),
+            slice_planned_leases: Vec::new_in(a()),
+            carry_holds_pointer: false,
+            carried_oldest: Vec::new_in(a()),
             touched_roots: None,
             late_sync: Vec::new_in(a()),
             unopened: Vec::new_in(a()),
@@ -2753,7 +2792,6 @@ impl<A: Allocator + Clone> Plain<A> {
             touches: Vec::new_in(a()),
             carrying: Vec::new_in(a()),
             carried_in_commit: None,
-            carry_rounds: 0,
             carried: 0,
             retry_commit: None,
             written_here: 0,
@@ -4724,7 +4762,8 @@ impl<A: Allocator + Clone> Plain<A> {
         if let Some(carried) = &mut self.carried_in_commit {
             carried.clear();
         }
-        self.carry_rounds = 0;
+        self.carry_holds_pointer = false;
+        self.carried_oldest.clear();
         // The roots this commit's records were put with: one set after it started is the next's.
         let empty_roots = self.alloc_vec();
         let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
@@ -6999,9 +7038,10 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Keys named by `edits` (new/updated roots) whose committed segment in `self.maps` is no
-    /// longer in `m.segments`, used when a concurrent command LRU-evicted a root and swept its
-    /// segment between this process's open and its commit flip.
-    fn missing_from_eviction(&self, edits: &[RootEdit], m: &Manifest) -> Result<Vec<(u64, ContentId), A>, StoreError> {
+    /// longer in `m.segments`, used when a root of this view is gone from the head (LRU-evicted,
+    /// expired) or re-keyed by another process, and a slice swept a segment, between this
+    /// process's open and its commit flip.
+    fn named_but_swept(&self, edits: &[RootEdit], m: &Manifest) -> Result<Vec<(u64, ContentId), A>, StoreError> {
         let mut present: Vec<u64, &A> = Vec::with_capacity_in(m.segments.len(), &self.alloc);
         present.extend(m.segments.iter().map(|it| it.id));
         present.sort_unstable();
@@ -7104,6 +7144,15 @@ impl<A: Allocator + Clone> Plain<A> {
             Ok(it) => it,
             Err(why) => return self.stop(why),
         };
+        // What the plan judged liveness by: the flip compares the head's roots with it.
+        self.slice_planned_roots.clear();
+        self.slice_planned_roots.extend(self.manifest.roots.iter().filter(|it| it.expires_ns > now_ns).map(|it| it.key));
+        self.slice_planned_roots.sort_unstable();
+        let own_nonce = self.cfg.nonce;
+        let mut planned_leases = core::mem::replace(&mut self.slice_planned_leases, Vec::new_in(self.alloc.clone()));
+        planned_leases.clear();
+        planned_leases.extend(self.manifest.leases.iter().filter(|it| it.holder != own_nonce && self.lease_live(it, now_ns)).map(|it| (it.holder, it.since)));
+        self.slice_planned_leases = planned_leases;
         let mut stats = Sliced { orphans: orphans.len() as u32, merged, ..Sliced::default() };
         let expired_roots = self.manifest.roots.iter().any(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns);
         if candidates.is_empty() {
@@ -7304,6 +7353,12 @@ impl<A: Allocator + Clone> Plain<A> {
         let generation = base.slot.map_or(1, |it| it.generation + 1);
         let mut m = base.manifest;
         m.generation = generation;
+        // A root another process set or re-keyed since the slice in flight was planned (judged
+        // on the head as read, before this flip's own root edits, which `touched` covers): its
+        // reach was not the plan's, so a slice that dropped anything does not land
+        // ([`Plant::SliceIgnoresNewRoots`]).
+        let rooted_since_plan = self.plant() != Plant::SliceIgnoresNewRoots
+            && m.roots.iter().any(|it| it.expires_ns > now_ns && self.slice_planned_roots.binary_search(&it.key).is_err());
         let retire = |m: &mut Manifest, id: u64, log: bool| {
             if !m.retired.iter().any(|it| it.id == id && it.log == log) {
                 m.retired.push(Retired { id, log, since_ns: now_ns, lost: None });
@@ -7355,7 +7410,23 @@ impl<A: Allocator + Clone> Plain<A> {
             ignore_dead_pid || !reclaimed.contains(&it.holder)
         };
         let own_segments = &self.manifest.segments;
-        let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, stats: &mut Sliced| -> bool {
+        // The oldest `since` of a live lease of another holder the slice in flight did not keep
+        // segments whole for: written since its plan (a command's first commit writes its lease
+        // back-dated to the generation it opened at, so it covers segments the plan judged
+        // without it), or moved back to an older `since`. Its holder takes that lease as proof
+        // that nothing it reuses from a covered segment was dropped ([`Plant::SliceIgnoresNewLeases`]).
+        let planned_leases = &self.slice_planned_leases;
+        let leased_since_plan = if !self.plant().slice_checks_new_leases() {
+            None
+        } else {
+            m.leases
+                .iter()
+                .filter(|it| it.holder != own_nonce && is_lease_live(it))
+                .filter(|it| !planned_leases.iter().any(|&(holder, since)| holder == it.holder && since <= it.since))
+                .map(|it| it.since)
+                .min()
+        };
+        let apply_slice =|m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, stats: &mut Sliced| -> bool {
             // As planned: named, here, of the same generation, and touched by no commit since
             // (a root that reuses a record the plan judged dead: [`Plain::reused`]).
             let planned = |id: &u64| own_segments.iter().find(|it| it.id == *id).map(|it| (it.generation, it.touched));
@@ -7377,7 +7448,14 @@ impl<A: Allocator + Clone> Plain<A> {
                     m.roots.iter().any(|it| it.name == name && (it.generation != exp_gen || it.expires_ns != exp_ns))
                 })
             });
-            if evict_conflict || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id))) {
+            let dropped_under_new_roots = rooted_since_plan && stats.dropped > 0;
+            let dropped_under_new_lease = stats.dropped > 0
+                && leased_since_plan.is_some_and(|since| candidates.iter().any(|id| planned(id).is_some_and(|(generation, _)| generation >= since)));
+            if evict_conflict
+                || dropped_under_new_roots
+                || dropped_under_new_lease
+                || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id)))
+            {
                 if copy.is_some_and(|id| m.segments.iter().any(|it| it.id == id)) {
                     *seg = None;
                 }
@@ -7439,10 +7517,19 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut early = self.alloc_vec();
         match &mut flip.change {
             Change::Commit { segs, started_ns, roots } => {
+                // A root of this view gone from the head, or re-keyed there by another process
+                // (its name now reaching other records), may have been all that kept a record
+                // this commit's roots reuse, live in this view and so not among its touches; with
+                // a segment of this view gone too, a slice may have dropped it: every record the
+                // roots name is looked for ([`Plain::named_but_swept`]) and what is gone
+                // carried. A root only renewed keeps its key and reach.
+                let root_moved = |r: &Root| {
+                    !m.roots.iter().any(|cur| cur.name == r.name && (cur.key == r.key || self.plant() == Plant::RekeyedRootIgnored))
+                };
                 let evicted_under = self.cfg.liveness == Liveness::Reached
                     && self.plant() != Plant::CarrySkipped
                     && !roots.is_empty()
-                    && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name))
+                    && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && root_moved(r))
                     && self.manifest.segments.iter().any(|s| s.local && !m.segments.iter().any(|cur| cur.id == s.id));
                 let unmapped_evicted = evicted_under
                     && !self.eager
@@ -7456,7 +7543,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     map_all_retry = true;
                     self.alloc_vec()
                 } else if evicted_under {
-                    match self.missing_from_eviction(roots, &m) {
+                    match self.named_but_swept(roots, &m) {
                         Ok(list) => list,
                         Err(why) => {
                             refused = Some(why);
@@ -7501,16 +7588,18 @@ impl<A: Allocator + Clone> Plain<A> {
                     && self.plant() != Plant::CarrySkipped
                 {
                     // A record this commit's roots name, dead in its view (or whose protecting
-                    // root was concurrently LRU-evicted), was in a segment a slice replaced
+                    // root another process let go of or re-keyed since), was in a segment a slice replaced
                     // since: the slice may have let it go. The command still holds its bytes
                     // (its mapping of the retired file stays valid: the unlink rule below keeps
                     // the file while this process's lease, opened before the retirement, lives,
                     // and a mapping outlives an unlink anyway), so the commit carries it
                     // forward: not flipped now; the records are written into a segment of the
-                    // commit's own, outside the lock, and it flips again ([`Plain::carry`]).
-                    // After [`CARRY_ROUNDS`] the refusal is the stop.
-                    if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
-                        refused = Some(StoreError::SweptUnder { key, segment });
+                    // commit's own, outside the lock, and it flips again ([`Plain::carry`]),
+                    // once for every slice that lands under it: `blaze gc` flips slice after
+                    // slice, so their number is not this commit's to bound; what it carries is
+                    // (THE BOUND, at `carry`).
+                    if !self.cfg.writes.contains(&Namespace::LOCAL) {
+                        refused = Some(StoreError::SweptUnder { key, segment, why: Uncarried::NotWritable });
                     } else {
                         self.carrying.clear();
                         self.carrying.extend(self.touches.iter().filter(|(id, _)| touch_missing(id)).copied());
@@ -7535,6 +7624,17 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     for (seg, _) in segs.iter_mut() {
                         m.retired.retain(|it| !(it.id == seg.id && !it.log));
+                        if self.carried_oldest.contains(&seg.id) && self.plant() != Plant::CarriedPointerNewest {
+                            // A carried pointer's row: named as the OLDEST row, of the oldest
+                            // row's generation (generations stay in row order), so a row of the
+                            // same name the head holds reads as newer. Bytes named already
+                            // keep their place: a row of theirs is the head's already.
+                            if !m.segments.iter().any(|it| it.id == seg.id) {
+                                seg.generation = m.segments.first().map_or(generation, |it| it.generation.min(generation));
+                                m.segments.insert(0, *seg);
+                            }
+                            continue;
+                        }
                         seg.generation = generation;
                         match m.segments.iter().position(|it| it.id == seg.id) {
                             // The same bytes, named already: here again if they were not. A
@@ -7695,9 +7795,22 @@ impl<A: Allocator + Clone> Plain<A> {
         holders.extend(m.leases.iter().map(|it| it.opened_ns));
         if let Some(slice) = folded.as_ref()
             && slice.stats.aborted
-            && let Some((_, file)) = slice.seg.as_ref()
+            && let Some((copy, _)) = slice.seg.as_ref()
+            && !m.segments.iter().any(|it| it.id == copy.id)
+            && self.plant() != Plant::AbortedCopyRemoved
         {
-            // The slice did not land: its copy, named by no generation, is this process's own.
+            // The slice did not land, and no generation names its copy: retired by this
+            // manifest, so the unlink rule takes it a grace period on, under the lock, as it takes
+            // every file. Not removed now: its name is its bytes', and another process may
+            // write the same bytes under it (a slice of `blaze gc` over the same segments) and
+            // name them between this unlock and a removal, which would unlink a named segment
+            // ([`Plant::AbortedCopyRemoved`]). A flip that names them drops the row.
+            retire(&mut m, copy.id, false);
+        } else if let Some(slice) = folded.as_ref()
+            && slice.stats.aborted
+            && let Some((_, file)) = slice.seg.as_ref()
+            && self.plant() == Plant::AbortedCopyRemoved
+        {
             removals.push(file.share());
         }
         m.retired.retain(|it| {
@@ -7915,15 +8028,19 @@ impl<A: Allocator + Clone> Plain<A> {
             self.sliced = Some(stats);
             let then = if refreshed { Then::CompactAborted(stats) } else { Then::Compact(stats) };
             match seg {
-                Some((_, file)) => {
-                    // Never named: this process's own, removed now.
+                Some((_, file)) if self.plant() == Plant::AbortedCopyRemoved => {
                     self.removing.clear();
                     self.removing.push(file.share());
                     effects.push(Effect::Remove { file, tag: self.tag(REMOVE, 0) });
                     self.phase = Phase::Removing { left: 1, then };
                 }
-                None if refreshed => self.map_new(then, effects),
-                None => self.phase = Phase::Ready,
+                // A copy no generation names is left where it is: a file of no generation, which
+                // the next cleanup's listing retires under the lock (if no generation names it by
+                // then) and the unlink rule takes a grace period on. Not removed now: its name is
+                // its bytes', and another process may write the same bytes under it and name
+                // them between this unlock and a removal ([`Plant::AbortedCopyRemoved`]).
+                _ if refreshed => self.map_new(then, effects),
+                _ => self.phase = Phase::Ready,
             }
             return;
         }
@@ -8019,20 +8136,32 @@ impl<A: Allocator + Clone> Plain<A> {
     /// then asked again, naming the commit's segments and it. The records are the commit's
     /// own from then on: no longer reused, so nothing more is checked of them. Counted in
     /// [`Plain::carried`].
+    ///
+    /// THE BOUND (rule 18): a round carries at least one record and only records no earlier
+    /// round of this commit carried (the flip lists touches, which lose what is carried, and
+    /// the eviction's misses, which skip what `carried_in_commit` holds), so one commit's rounds
+    /// are at most the records its roots reuse, however many slices land under it. A round that
+    /// would break that is refused by name ([`Uncarried::NoProgress`]), never run.
     fn carry(&mut self, segs: Vec<(Segment, FileName), A>, started_ns: u64, roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
-        self.carry_rounds += 1;
         let carrying = std::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
+        let carried_before = |key: &ContentId| self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(key).is_ok());
+        if let Some(&(segment, key)) = carrying.iter().find(|(_, key)| carried_before(key)).or(carrying.is_empty().then_some(&(0, ContentId([0; 32])))) {
+            return self.commit_refused(StoreError::SweptUnder { key, segment, why: Uncarried::NoProgress }, roots);
+        }
         let mut out = Batch::new(Namespace::LOCAL);
+        let mut holds_pointer = false;
         for &(segment, key) in carrying.iter() {
             // Each key once: `reused` lists it with the one segment its lookup found.
             let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(key)) else {
                 // Not mapped here any more: nothing to carry from. The typed stop.
-                return self.commit_refused(StoreError::SweptUnder { key, segment }, roots);
+                return self.commit_refused(StoreError::SweptUnder { key, segment, why: Uncarried::NotMapped }, roots);
             };
-            if ReservedTag::Pointer.is(entry.tag) {
-                // A pointer's carried value would read as its newest: not carried.
-                return self.commit_refused(StoreError::SweptUnder { key, segment }, roots);
-            }
+            // A pointer's row is carried too, and its segment named as the oldest row
+            // ([`Plain::carried_oldest`]): a merge keeps a name's newest value alone, so the
+            // row this commit read may be gone only because the head holds a newer one, which
+            // must stay the newest; or the name's last row was swept, and the carried one is
+            // then its value (`carried_oldest`, [`Plant::CarriedPointerNewest`]).
+            holds_pointer |= ReservedTag::Pointer.is(entry.tag);
             if let Err(error) = out.put_known(&entry, self.maps[at].payload(&entry)) {
                 return self.commit_refused(error.into_store(entry.tag), roots);
             }
@@ -8049,6 +8178,7 @@ impl<A: Allocator + Clone> Plain<A> {
             done.dedup();
         }
         self.carried += out.entries.len() as u64;
+        self.carry_holds_pointer = holds_pointer;
         match laid_of(out, self.alloc.clone()) {
             Ok(laid) => {
                 let rest = self.alloc_vec();
@@ -8058,7 +8188,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
     }
 
-    /// Records this process's commits carried forward, ever ([`CARRY_ROUNDS`]): the store's
+    /// Records this process's commits carried forward, ever ([`Plain::carry`]): the store's
     /// count of commits that met a slice landing under them and lost nothing.
     pub fn carried(&self) -> u64 {
         self.carried
@@ -9217,6 +9347,9 @@ impl<A: Allocator + Clone> Plain<A> {
         let seg = (writing.seg, writing.file);
         match why {
             Why::Commit { started_ns, roots, mut rest, mut done } => {
+                if core::mem::take(&mut self.carry_holds_pointer) {
+                    self.carried_oldest.push(seg.0.id);
+                }
                 done.push(seg);
                 if !rest.is_empty() {
                     let next = rest.remove(0);

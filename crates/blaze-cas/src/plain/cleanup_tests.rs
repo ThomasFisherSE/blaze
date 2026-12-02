@@ -4,6 +4,8 @@
 //! reusing the rest by key, an older version of a record now and then), writes one cleanup slice
 //! with no lock ([`Plain::fold_slice`]), lets go of its lease and commits once; three run at a
 //! time. One command commits records and dies holding its lease. The clock moves a minute a wave.
+//! Beside the commands, a history may run `blaze gc` in each wave: a process of its own whose
+//! slices each flip alone, back to back.
 //!
 //! The oracle:
 //! - every record an unexpired root of the head names reads back with its own bytes (the model
@@ -14,15 +16,19 @@
 //!   [`LEASE_NS`] passed, and its records are swept;
 //! - a root past its life is gone;
 //! - no commit is refused: one whose roots name a record a slice swept under it carries the
-//!   record forward (the reach point: records carried > 0);
+//!   record forward (the reach point: records carried > 0), however many of `blaze gc`'s slices
+//!   land under it;
 //! - after 1,000 commands, the store's segment bytes are at most twice the live bytes, plus each
 //!   segment's header and footer and the last command's own segment.
 //!
 //! The controls plant one bug each and show the oracle fails: a reach that skips a root
 //! (`Plant::ReachSkipsRoot`), a slice's segments unlinked while the generation on disk names
 //! them (`Plant::UnlinkEarly`), a lease that never expires (`Plant::LeaseNeverExpires`),
-//! cleanup flipping under the lock on its own (`Plant::SliceFlipsAlone`), and a commit that
-//! flips without carrying what was swept under it (`Plant::CarrySkipped`).
+//! cleanup flipping under the lock on its own (`Plant::SliceFlipsAlone`), a commit that
+//! flips without carrying what was swept under it (`Plant::CarrySkipped`); beside `blaze gc`,
+//! a slice that lands under a root or a lease set since its plan, a commit that looks again only
+//! when a root is gone (not re-keyed), an aborted slice's copy removed at once, and a carried
+//! pointer row named as the newest.
 
 use std::{
     alloc::Global,
@@ -37,13 +43,13 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_keyed::{
-    kind::{Namespace, Tag},
+    kind::{Namespace, ReservedTag, Tag},
     store::{ENTRY, FOOTER, HEADER, StoreError},
 };
 use blaze_mem::Frame;
 
 use super::{
-    core::{GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
+    core::{Batch, GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, Probe, ROOT_LIFE_NS, TAGS},
     format::aligned,
     test_root,
 };
@@ -54,6 +60,30 @@ const OWN: u64 = 1 << 60;
 const TAG: Tag = Tag(1);
 /// Records a checkout's answer names.
 const SLOTS: u32 = 20;
+/// Programs [`Job::AnswerThenRun`] runs, each by two checkouts (`c % 2`).
+const PROGRAMS: usize = 2;
+/// The root every run of `program` re-keys, whatever checkout runs it, as `blaze run`'s
+/// verified cache root is one name for one program.
+fn run_root(program: usize) -> String {
+    format!("run-{program}")
+}
+/// The pointer every run of `program` names under its root, pointed at the run's first
+/// record when the newest value its view holds is another, as `blaze run`'s code pointers are.
+fn pointer(program: usize) -> Key {
+    Key(ContentId::of("plain cleanup test pointer", &[program as u8]))
+}
+/// The target `store`'s newest row of the pointer `name` holds, as a pointer is read
+/// ([`Plain::find_newest`]; [`Plain::get`] probes rows largest first, not newest first). The
+/// store is whole, so no probe asks for a map.
+fn pointed(store: &mut Store<'_>, name: &Key, now: u64) -> Option<Vec<u8>> {
+    let mut effects = Vec::new_in(Global);
+    match store.find_newest(Namespace::LOCAL, name, now, &mut effects) {
+        Ok(Probe::Hit(found)) => Some(store.got(found).bytes.to_vec()),
+        _ => None,
+    }
+}
+/// Records a run's root names.
+const RUN_SLOTS: u32 = 6;
 const CHECKOUTS: u64 = 4;
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -114,6 +144,14 @@ enum Job {
     /// A checkout's: names `records` under `root` for `life_ns`, putting what its view lacks;
     /// with `fold`, one slice before its commit.
     Answer { root: String, records: Vec<u32>, life_ns: u64, fold: bool },
+    /// `blaze run`'s: first commits `scratch`, records no root names (a build's work, kept by
+    /// the lease that commit writes, back-dated to the generation the process opened at, and by
+    /// nothing else), with no root set; then, on the view that commit left it, names `records`
+    /// under `root`, and `run` and the program's [`pointer`] under the root every run of
+    /// `program` re-keys ([`run_root`]), putting what that view lacks and pointing the pointer
+    /// at `run`'s first record unless its view's newest value is that, with `fold` one slice,
+    /// and commits again letting go of its lease.
+    AnswerThenRun { root: String, program: usize, scratch: Vec<u32>, records: Vec<u32>, run: Vec<u32>, fold: bool },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
     /// `blaze gc`: a process of its own that runs up to `slices` compaction slices back to
@@ -124,6 +162,8 @@ enum Job {
 
 enum Step {
     Opening,
+    /// [`Job::AnswerThenRun`]'s first commit (its scratch records, no root) in flight.
+    Answering,
     Folding,
     Committing,
     /// `blaze gc`'s slice in flight.
@@ -139,6 +179,9 @@ struct Proc<'f> {
     effects: Vec<Effect>,
     job: Job,
     step: Step,
+    /// A pointer row this process's next commit writes: `(program, target)`, in `batch`.
+    pointing: Option<(usize, Key)>,
+    batch: Option<Batch>,
 }
 
 struct World<'f> {
@@ -154,8 +197,8 @@ struct World<'f> {
     waits_on_cleanup: u32,
     /// Slices a flip applied.
     slices: u32,
-    /// Commits refused as [`StoreError::SweptUnder`]: only past `CARRY_ROUNDS` slices
-    /// landing under one commit, which a wave of three (two other slices) cannot reach.
+    /// Commits refused as [`StoreError::SweptUnder`]: none, however many slices land under one
+    /// commit (a planted run's count).
     swept_under: u32,
     /// Records commits carried forward, a slice having swept their segment under the commit
     /// (`Plain::carried`): the reach point of the carry.
@@ -169,6 +212,9 @@ struct World<'f> {
     seen: u64,
     /// The nonce of the command that died holding its lease.
     dead: Option<u64>,
+    /// Each program's pointings that landed: `(generation, target)`. While the program's run
+    /// root lives, its pointer reads the target of the newest.
+    pointings: [Vec<(u64, Key)>; PROGRAMS],
 }
 
 impl<'f> World<'f> {
@@ -189,6 +235,7 @@ impl<'f> World<'f> {
             errors: Vec::new_in(Global),
             seen: 0,
             dead: None,
+            pointings: [Vec::new_in(Global), Vec::new_in(Global)],
         }
     }
 
@@ -204,7 +251,8 @@ impl<'f> World<'f> {
 
 fn commit(w: &mut World<'_>, p: &mut Proc<'_>) {
     let now = w.sim.wall_ns();
-    match p.store.commit(&[], now, &mut p.effects) {
+    let batches: Vec<&Batch> = p.batch.iter().collect();
+    match p.store.commit(&batches, now, &mut p.effects) {
         Ok(()) => p.step = Step::Committing,
         Err(why) => {
             w.errors.push(format!("a commit was refused at once: {why}"));
@@ -223,61 +271,68 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
     match p.step {
         Step::Opening => {
             p.store.handed();
-            let (records, root) = match &p.job {
-                Job::Answer { root, records, life_ns, fold } => (records.clone(), Some((root.clone(), *life_ns, *fold))),
-                Job::Dies { records } => (records.clone(), None),
-                Job::Gc { .. } => return gc_slice(w, p),
-            };
-            let mut named = Vec::new_in(w.root);
-            for n in records {
-                let k = key(n);
-                w.model.insert(k, n);
-                if p.store.get(&k).is_none() {
-                    p.store.put(k, Namespace::LOCAL, TAG, &value(n)).expect("a put");
+            match &p.job {
+                Job::Answer { root, records, life_ns, fold } => {
+                    let (root, records, life_ns, fold) = (root.clone(), records.clone(), *life_ns, *fold);
+                    if name_under(w, p, records, &root, life_ns) {
+                        fold_or_commit(w, p, fold);
+                    }
                 }
-                named.push(k);
+                Job::AnswerThenRun { scratch, .. } => {
+                    // The lease kept: this commit writes it, and the run's commit lets it go.
+                    let scratch = scratch.clone();
+                    put_missing(w, p, scratch);
+                    commit(w, p);
+                    if matches!(p.step, Step::Committing) {
+                        p.step = Step::Answering;
+                    }
+                }
+                Job::Dies { records } => {
+                    // Its records committed under its lease, never rooted.
+                    let records = records.clone();
+                    put_missing(w, p, records);
+                    commit(w, p);
+                }
+                Job::Gc { .. } => gc_slice(w, p),
             }
-            let Some((root, life_ns, fold)) = root else {
-                // Dies: its records committed under its lease, never rooted.
-                return commit(w, p);
-            };
-            if let Err(why) = p.store.root_for(&root, &named, life_ns) {
+        }
+        Step::Answering => {
+            if !took_commit(w, p) {
+                w.carried += p.store.carried();
+                p.step = Step::Done;
+                return;
+            }
+            let Job::AnswerThenRun { root, program, records, run, fold, .. } = &p.job else { unreachable!("only a run commits first") };
+            let (root, program, records, run, fold) = (root.clone(), *program, records.clone(), run.clone(), *fold);
+            if !name_under(w, p, records, &root, ROOT_LIFE_NS) {
+                return;
+            }
+            let target = key(run[0]);
+            let mut named = put_missing(w, p, run);
+            // Pointed again only when the newest value this view holds is another; else the
+            // row it holds is reused.
+            let now = w.sim.wall_ns();
+            if pointed(&mut p.store, &pointer(program), now) != Some(target.0.0.to_vec()) {
+                let mut batch = Batch::new(Namespace::LOCAL);
+                batch.put(pointer(program), ReservedTag::Pointer.tag(), &target.0.0).expect("a pointer laid");
+                p.batch = Some(batch);
+                p.pointing = Some((program, target));
+            }
+            named.push(pointer(program));
+            if let Err(why) = p.store.root_for(&run_root(program), &named, ROOT_LIFE_NS) {
                 w.errors.push(format!("a root was refused: {why}"));
                 p.step = Step::Done;
                 return;
             }
-            if fold {
-                match p.store.fold_slice(&mut p.effects) {
-                    Ok(_) => p.step = Step::Folding,
-                    Err(why) => {
-                        w.errors.push(format!("a slice was refused: {why}"));
-                        p.step = Step::Done;
-                    }
-                }
-                return;
-            }
-            p.store.release_lease();
-            commit(w, p);
+            fold_or_commit(w, p, fold);
         }
         Step::Folding => {
             p.store.release_lease();
             commit(w, p);
         }
         Step::Committing => {
-            match p.store.take_committed() {
-                Some(Ok(_)) => {}
-                Some(Err(StoreError::SweptUnder { .. })) => w.swept_under += 1,
-                Some(Err(why)) => w.errors.push(format!("a commit failed: {why}")),
-                None => w.errors.push("a commit ended with no outcome".to_owned()),
-            }
-            // One commit a process: its count is this commit's.
+            took_commit(w, p);
             w.carried += p.store.carried();
-            if let Some(slice) = p.store.take_sliced()
-                && slice.segments > 0
-                && !slice.aborted
-            {
-                w.slices += 1;
-            }
             p.step = Step::Done;
         }
         Step::Compacting => {
@@ -300,6 +355,83 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
         }
         Step::Done => {}
     }
+}
+
+/// Puts what `p`'s view lacks of `records` (the model learns each key): the rest is reused by
+/// key, as a command reuses what the store holds. Their keys.
+fn put_missing<'f>(w: &mut World<'f>, p: &mut Proc<'_>, records: Vec<u32>) -> Vec<Key, &'f Frame> {
+    let mut named = Vec::new_in(w.root);
+    for n in records {
+        let k = key(n);
+        w.model.insert(k, n);
+        if p.store.get(&k).is_none() {
+            p.store.put(k, Namespace::LOCAL, TAG, &value(n)).expect("a put");
+        }
+        named.push(k);
+    }
+    named
+}
+
+/// [`put_missing`], then `records` named under `root` for `life_ns`. Whether the root was
+/// taken (else the refusal is an error and `p` is done).
+fn name_under(w: &mut World<'_>, p: &mut Proc<'_>, records: Vec<u32>, root: &str, life_ns: u64) -> bool {
+    let named = put_missing(w, p, records);
+    if let Err(why) = p.store.root_for(root, &named, life_ns) {
+        w.errors.push(format!("a root was refused: {why}"));
+        p.step = Step::Done;
+        return false;
+    }
+    true
+}
+
+/// With `fold`, one cleanup slice and then (at [`Step::Folding`]) the commit; else the commit
+/// now. The commit lets go of the lease.
+fn fold_or_commit(w: &mut World<'_>, p: &mut Proc<'_>, fold: bool) {
+    if fold {
+        match p.store.fold_slice(&mut p.effects) {
+            Ok(_) => p.step = Step::Folding,
+            Err(why) => {
+                w.errors.push(format!("a slice was refused: {why}"));
+                p.step = Step::Done;
+            }
+        }
+        return;
+    }
+    p.store.release_lease();
+    commit(w, p);
+}
+
+/// The outcome of `p`'s commit counted: refused as swept under, any other failure an error,
+/// a slice it flipped. Whether it landed. (What the process carried is counted when it is done:
+/// [`Plain::carried`] counts all its commits.)
+fn took_commit(w: &mut World<'_>, p: &mut Proc<'_>) -> bool {
+    let landed = match p.store.take_committed() {
+        Some(Ok(committed)) => {
+            if let Some((program, target)) = p.pointing.take() {
+                w.pointings[program].push((committed.generation, target));
+            }
+            true
+        }
+        Some(Err(StoreError::SweptUnder { .. })) => {
+            w.swept_under += 1;
+            false
+        }
+        Some(Err(why)) => {
+            w.errors.push(format!("a commit failed: {why}"));
+            false
+        }
+        None => {
+            w.errors.push("a commit ended with no outcome".to_owned());
+            false
+        }
+    };
+    if let Some(slice) = p.store.take_sliced()
+        && slice.segments > 0
+        && !slice.aborted
+    {
+        w.slices += 1;
+    }
+    landed
 }
 
 /// `blaze gc`'s next slice, while it has any left.
@@ -327,7 +459,7 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
         if matches!(job, Job::Dies { .. }) {
             w.dead = Some(nonce);
         }
-        procs.push(Proc { store, effects, job, step: Step::Opening });
+        procs.push(Proc { store, effects, job, step: Step::Opening, pointing: None, batch: None });
     }
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..10_000_000u32 {
@@ -428,7 +560,7 @@ fn rooted(w: &World<'_>, r: &Store<'_>) ->Result<BTreeSet<Key>, String> {
 
 /// The oracle's first claim: what does not read back of what an unexpired root names.
 fn unreadable(w: &mut World<'_>) -> Vec<String> {
-    let r = match reader(w) {
+    let mut r = match reader(w) {
         Ok(r) => r,
         Err(why) => return vec![why],
     };
@@ -441,6 +573,21 @@ fn unreadable(w: &mut World<'_>) -> Vec<String> {
         let Some(&n) = w.model.get(&k) else { continue };
         if r.get(&k).map(|it| it.bytes.to_vec()) != Some(value(n)) {
             out.push(format!("record {n}, named by an unexpired root, does not read back"));
+        }
+    }
+    // Each program's pointer, while its run root lives (set once, never past its life in a
+    // history, so the pointer's newest row is never swept): it reads the target of the newest
+    // landed commit that pointed it. A carried row of an older value never reads as newer
+    // than a row the head held.
+    let now = w.sim.wall_ns();
+    let roots = r.roots_expiring();
+    for program in 0..PROGRAMS {
+        let Some(&(_, want)) = w.pointings[program].iter().max_by_key(|(generation, _)| *generation) else { continue };
+        if !roots.iter().any(|(name, _, expires_ns)| *name == run_root(program) && *expires_ns > now) {
+            continue;
+        }
+        if pointed(&mut r, &pointer(program), now) != Some(want.0.0.to_vec()) {
+            out.push(format!("the pointer of program {program} does not read the target the newest landed commit that pointed it set"));
         }
     }
     out
@@ -499,39 +646,81 @@ fn dead_records() -> Vec<u32> {
     (9_000_000..9_000_012).collect()
 }
 
-/// `commands` commands of checkouts, `per_wave` at a time, every one folding a slice. With
-/// `gc`, each wave also runs `blaze gc` (a process of up to that many slices, each flipped
-/// alone), and a third of the commands switch their checkout back two versions of every
-/// record, as a branch switched back does: records reused by key from many older segments,
-/// most dead in the commands' view, the most a slice can sweep under a commit.
-fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32>, root: &Frame) -> Outcome {
-    let mut w = World::new(seed, plant, root);
-    let mut rng = Rng(seed);
-    let mut versions = [[0u32; SLOTS as usize]; CHECKOUTS as usize];
-    let mut problems = Vec::new_in(Global);
-    let short = (8_000_000..8_000_010).collect();
-    wave(&mut w, vec![Job::Answer { root: "short".to_owned(), records: short, life_ns: 30 * 60 * 1_000_000_000, fold: false }], None);
-    let mut dead_kept = (0, 0);
-    let (mut ran, mut waves) = (0u32, 0u32);
-    while ran < commands {
+/// The version each checkout's records are at, and each run program's; the commands made.
+struct Checkouts {
+    versions: [[u32; SLOTS as usize]; CHECKOUTS as usize],
+    /// Each program's run records, each program run by two checkouts (`c % 2`).
+    runs: [[u32; RUN_SLOTS as usize]; PROGRAMS],
+    ran: u32,
+}
+
+impl Checkouts {
+    fn new() -> Checkouts {
+        Checkouts { versions: [[0; SLOTS as usize]; CHECKOUTS as usize], runs: [[0; RUN_SLOTS as usize]; PROGRAMS], ran: 0 }
+    }
+
+    /// `n` commands of random checkouts, each changing two of its records (now and then back
+    /// to an older version: a record reused by key, perhaps dead) and folding a slice. With
+    /// `beside_gc`, a third first switch their checkout back two versions of every record, as a
+    /// branch switched back does (records reused by key from many older segments, most dead in
+    /// the commands' view: the most a slice can sweep under a commit), and half are runs
+    /// ([`Job::AnswerThenRun`]): a run's records change now and then and go back now and then
+    /// (a record gone back to is dead in the run's view unless a slice has not swept it yet),
+    /// and its program's pointer with its first record; two checkouts run each program, so runs
+    /// of one program meet in a wave, one pointing while another reuses the row it read.
+    fn commands(&mut self, rng: &mut Rng, n: u32, beside_gc: bool) -> Vec<Job> {
         let mut jobs = Vec::new_in(Global);
-        for _ in 0..per_wave {
+        for _ in 0..n {
             let c = rng.below(CHECKOUTS);
-            if gc.is_some() && rng.below(3) == 0 {
-                for v in versions[c as usize].iter_mut() {
+            let versions = &mut self.versions[c as usize];
+            if beside_gc && rng.below(3) == 0 {
+                for v in versions.iter_mut() {
                     *v = v.saturating_sub(2);
                 }
             }
             for _ in 0..2 {
-                let slot = rng.below(u64::from(SLOTS)) as usize;
-                let v = &mut versions[c as usize][slot];
-                // Now and then back to an older version: a record reused by key, perhaps dead.
+                let v = &mut versions[rng.below(u64::from(SLOTS)) as usize];
                 if *v > 0 && rng.below(4) == 0 { *v -= 1 } else { *v += 1 }
             }
-            let records = (0..SLOTS).map(|slot| record(c, slot, versions[c as usize][slot as usize])).collect();
-            jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold: true });
-            ran += 1;
+            let records = (0..SLOTS).map(|slot| record(c, slot, versions[slot as usize])).collect();
+            if beside_gc && rng.below(2) == 0 {
+                let program = (c % 2) as usize;
+                let run = &mut self.runs[program];
+                match rng.below(8) {
+                    0 | 1 => run[rng.below(u64::from(RUN_SLOTS)) as usize] += 1,
+                    2 => {
+                        let slot = rng.below(u64::from(RUN_SLOTS)) as usize;
+                        run[slot] = run[slot].saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                let run = (0..RUN_SLOTS).map(|slot| record(program as u64 + 10, slot, run[slot as usize])).collect();
+                // Its own: no other command puts them.
+                let scratch = (0..4).map(|i| 7_000_000 + self.ran * 4 + i).collect();
+                jobs.push(Job::AnswerThenRun { root: format!("checkout-{c}"), program, scratch, records, run, fold: true });
+            } else {
+                jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold: true });
+            }
+            self.ran += 1;
         }
+        jobs
+    }
+}
+
+/// `commands` commands of checkouts ([`Checkouts::commands`]), `per_wave` at a time. With
+/// `gc`, each wave also runs `blaze gc` (a process of up to that many slices, each flipped
+/// alone), and the commands are as beside it.
+fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32>, root: &Frame) -> Outcome {
+    let mut w = World::new(seed, plant, root);
+    let mut rng = Rng(seed);
+    let mut checkouts = Checkouts::new();
+    let mut problems = Vec::new_in(Global);
+    let short =(8_000_000..8_000_010).collect();
+    wave(&mut w, vec![Job::Answer { root: "short".to_owned(), records: short, life_ns: 30 * 60 * 1_000_000_000, fold: false }], None);
+    let mut dead_kept = (0, 0);
+    let mut waves = 0u32;
+    while checkouts.ran < commands {
+        let mut jobs = checkouts.commands(&mut rng, per_wave, gc.is_some());
         if waves == 5 {
             jobs.push(Job::Dies { records: dead_records() });
         }
@@ -545,9 +734,12 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32
             problems.extend(unreadable(&mut w));
         }
         if waves == 30 {
-            // 25 minutes after the death: only its lease keeps its records.
-            let r = reader(&mut w).expect("the reader opens");
-            dead_kept.0 = dead_records().into_iter().filter(|n| r.get(&key(*n)).map(|it| it.bytes.to_vec()) == Some(value(*n))).count();
+            // 25 minutes after the death: only its lease keeps its records. A reader that cannot
+            // open is the oracle's finding (a planted run's), as in `unreadable`.
+            match reader(&mut w) {
+                Ok(r) => dead_kept.0 = dead_records().into_iter().filter(|n| r.get(&key(*n)).map(|it| it.bytes.to_vec()) == Some(value(*n))).count(),
+                Err(why) => problems.push(why),
+            }
         }
     }
     problems.extend(unreadable(&mut w));
@@ -561,12 +753,17 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32
     w.sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(1));
     wave(&mut w, vec![Job::Answer { root: "unlink".to_owned(), records: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: false }], None);
     problems.extend(unreadable(&mut w));
-    let r = reader(&mut w).expect("the reader opens");
     let dead = w.dead.expect("a command died holding its lease");
-    let dead_lease_left = r.leases().iter().any(|(holder, _)| *holder == dead);
-    dead_kept.1 = dead_records().into_iter().filter(|n| r.get(&key(*n)).is_some()).count();
-    let short_root_left = r.roots_expiring().iter().any(|(name, _, _)| name == "short");
-    drop(r);
+    let (dead_lease_left, short_root_left) = match reader(&mut w) {
+        Ok(r) => {
+            dead_kept.1 = dead_records().into_iter().filter(|n| r.get(&key(*n)).is_some()).count();
+            (r.leases().iter().any(|(holder, _)| *holder == dead), r.roots_expiring().iter().any(|(name, _, _)| name == "short"))
+        }
+        Err(why) => {
+            problems.push(why);
+            (false, false)
+        }
+    };
     let disk = match bytes(&mut w) {
         Ok(disk) => disk,
         Err(why) => {
@@ -626,8 +823,10 @@ fn a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_t
 #[test]
 fn the_oracle_catches_a_skipped_root_a_lease_that_never_expires_and_cleanup_under_the_lock() {
     let root = test_root();
-    let out = history(2, Plant::ReachSkipsRoot, 240, 3, None, &root);
-    assert!(out.caught(), "the planted reach that skips a root went unseen");
+    // Over seeds until one shows it: whether a slice sweeps the skipped root's records before
+    // a check depends on the history.
+    let out = (2..7).map(|seed| history(seed, Plant::ReachSkipsRoot, 240, 3, None, &root)).find(Outcome::caught);
+    let out = out.expect("the planted reach that skips a root went unseen in seeds 2 to 6");
     println!("cleanup, planted ReachSkipsRoot: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
     let out = history(3, Plant::LeaseNeverExpires, 240, 3, None, &root);
     assert!(out.dead_lease_left || out.dead_kept.1 > 0, "the planted lease that never expires went unseen");
@@ -655,6 +854,10 @@ fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_
     println!("cleanup, planted CarrySkipped: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
 }
 
+/// The histories run beside `blaze gc`, each its own seed (`BLAZE_SIM_SEEDS` does not reach
+/// this hand-rolled history yet: widen the range to search longer).
+const GC_SEEDS: core::ops::Range<u64> = 6..18;
+
 /// The invariant: a command and `blaze gc` running at once both end well. `blaze gc` runs
 /// slice after slice, each flipped alone, so any number of them can land between a command's
 /// read of a record and the flip that roots it; the command's commit carries what they swept
@@ -663,9 +866,9 @@ fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_
 /// aborted), C records carried forward, 0 refused; every rooted record read back`.
 #[test]
 fn commands_beside_blaze_gc_are_never_refused_for_its_slices_and_keep_what_roots_reach() {
-    for seed in 6..10 {
+    for seed in GC_SEEDS {
         let root = test_root();
-        let out = history(seed, Plant::None, 300, 3, Some(64), &root);
+        let out = history(seed, Plant::None, 300, 4, Some(64), &root);
         assert!(out.errors.is_empty(), "seed {seed}: {:?}", out.errors);
         assert!(out.problems.is_empty(), "seed {seed}: {:?}", out.problems);
         assert!(out.gc_slices > 20, "seed {seed}: only {} gc slices replaced segments: gc was not exercised", out.gc_slices);
@@ -674,6 +877,65 @@ fn commands_beside_blaze_gc_are_never_refused_for_its_slices_and_keep_what_roots
         println!(
             "cleanup beside gc (seed {seed}): 300 commands, {} gc slices ({} aborted), {} records carried forward, 0 refused; every rooted record read back",
             out.gc_slices, out.gc_aborted, out.carried
+        );
+    }
+}
+
+/// The controls beside `blaze gc`: a slice that lands though another
+/// process set or re-keyed a root since its plan (`Plant::SliceIgnoresNewRoots`), one that
+/// lands though a run's first commit wrote its lease since (`Plant::SliceIgnoresNewLeases`),
+/// and a commit that looks again for what its roots reuse only when a root of its view is gone,
+/// not re-keyed (`Plant::RekeyedRootIgnored`), each leave an unexpired root naming a record
+/// that does not read; a commit that names its carried pointer row as the newest
+/// (`Plant::CarriedPointerNewest`) leaves a pointer reading an older value than the newest
+/// landed pointing. Each race is rare in a history, so each control searches
+/// [`CONTROL_SEEDS`] and stops at the first seed that catches it (that seed replays it).
+/// Prints `cleanup beside gc, planted X: caught at seed S (U unreadable)` for each. (An
+/// aborted slice's copy removed at once is caught at [`COPY_RACE_SEEDS`].)
+#[test]
+fn the_oracle_catches_slices_under_new_roots_or_leases_a_rekeyed_root_ignored_and_a_newest_carried_pointer_beside_blaze_gc() {
+    let mut uncaught = Vec::new_in(Global);
+    for plant in [Plant::SliceIgnoresNewRoots, Plant::SliceIgnoresNewLeases, Plant::RekeyedRootIgnored, Plant::CarriedPointerNewest] {
+        let caught = CONTROL_SEEDS.map(|seed| (seed, history(seed, plant, 300, 4, Some(64), &test_root()))).find(|(_, out)| !out.problems.is_empty());
+        match caught {
+            Some((seed, out)) => println!("cleanup beside gc, planted {plant:?}: caught at seed {seed} ({} unreadable)", out.problems.len()),
+            None => uncaught.push(plant),
+        }
+    }
+    assert!(uncaught.is_empty(), "planted beside gc and unseen in seeds {CONTROL_SEEDS:?}: {uncaught:?}");
+}
+
+/// The seeds a control searches for the first history that shows its planted bug: wider than
+/// [`GC_SEEDS`], as a planted race lands in few histories.
+const CONTROL_SEEDS: core::ops::Range<u64> = 6..70;
+
+/// Histories beside `blaze gc` in which a slice aborts after another process's slice over the
+/// same segments wrote the same copy under the same name, and that process names it after the
+/// aborted one's unlock: found by searching seeds 70..470 under `Plant::AbortedCopyRemoved`
+/// (the first three it caught), each replayed here. The race needs two processes' plans to
+/// agree byte for byte and their flips to fall either side of the abort, so it lands in few
+/// histories (seed 8 of an earlier version of this history found it first).
+const COPY_RACE_SEEDS: [u64; 3] = [118, 300, 410];
+
+/// The invariant: a slice that aborts never removes its copy, whose name is its bytes': another
+/// process may have written the same bytes under it and name them after this one's unlock. Its
+/// copy is retired under the lock (unlinked a grace period on, once no generation names it) or
+/// left for a later listing, so every record a root names reads back. The control: a slice
+/// that removes its aborted copy at once (`Plant::AbortedCopyRemoved`) unlinks the segment the
+/// other process named, and the next open finds it gone ("is 0 bytes ... changed outside
+/// blaze"). Prints `cleanup, aborted copy kept (seed S): every rooted record read back; planted
+/// AbortedCopyRemoved: caught (...)` for each of [`COPY_RACE_SEEDS`].
+#[test]
+fn an_aborted_slice_keeps_the_copy_another_slice_named_and_its_removal_is_caught() {
+    for seed in COPY_RACE_SEEDS {
+        let healthy = history(seed, Plant::None, 300, 4, Some(64), &test_root());
+        assert!(healthy.errors.is_empty(), "seed {seed}: {:?}", healthy.errors);
+        assert!(healthy.problems.is_empty(), "seed {seed}: {:?}", healthy.problems);
+        let planted = history(seed, Plant::AbortedCopyRemoved, 300, 4, Some(64), &test_root());
+        assert!(!planted.problems.is_empty(), "seed {seed}: the planted slice that removes its aborted copy went unseen");
+        println!(
+            "cleanup, aborted copy kept (seed {seed}): every rooted record read back; planted AbortedCopyRemoved: caught ({})",
+            planted.problems[0]
         );
     }
 }

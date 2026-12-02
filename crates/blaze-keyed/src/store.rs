@@ -514,6 +514,30 @@ impl fmt::Display for RowRefused {
     }
 }
 
+/// Why a commit did not carry forward a record its roots name that a cleanup slice of another
+/// process replaced the segment of ([`StoreError::SweptUnder`]): each is a fact of the store or
+/// of this process, never a count of the slices it met.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Uncarried {
+    /// This store writes no namespace of its own to carry the record into.
+    NotWritable,
+    /// This process holds no mapping of the record: there is nothing to copy it from.
+    NotMapped,
+    /// A round of the carry found only records an earlier round of the same commit carried: no
+    /// progress, so the commit's bound (the records its roots reuse) is broken by a bug.
+    NoProgress,
+}
+
+impl fmt::Display for Uncarried {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Uncarried::NotWritable => "this store writes no namespace of its own to carry it into",
+            Uncarried::NotMapped => "this process holds no mapping of it to carry it from",
+            Uncarried::NoProgress => "a round of the carry found nothing an earlier round had not carried (a bug: each round carries a record not carried before)",
+        })
+    }
+}
+
 /// A failure of the store, by name and class: never a formatted string.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StoreError {
@@ -596,10 +620,11 @@ pub enum StoreError {
     /// A commit's root names the record `key`, which this process read from the segment
     /// `segment`; a cleanup slice of another process replaced that segment since, judging the
     /// record dead in its own view. The commit carries such records forward into a segment of
-    /// its own and flips again; this is the stop after blaze-cas `CARRY_ROUNDS` rounds (or
-    /// when the record cannot be carried: not mapped here, or a pointer), never a flip naming
-    /// a record that may be gone.
-    SweptUnder { key: ContentId, segment: u64 },
+    /// its own and flips again, as many rounds as slices land under it (each round carries a
+    /// record no earlier round did, so the rounds are bounded by what its roots reuse); this is
+    /// the stop when the record cannot be carried (`why`), never a flip naming a record that
+    /// may be gone.
+    SweptUnder { key: ContentId, segment: u64, why: Uncarried },
     /// The indexed root `root` of generation `generation` names the index `index`, which no
     /// segment holds (blaze-cas `Plain::root_through`).
     IndexGone { generation: u64, root: ContentId, index: ContentId },
@@ -689,9 +714,9 @@ impl fmt::Display for StoreError {
             StoreError::RootGone { generation, key } => {
                 write!(f, "the root {key:?} of generation {generation} names a record no segment holds")
             }
-            StoreError::SweptUnder { key, segment } => write!(
+            StoreError::SweptUnder { key, segment, why } => write!(
                 f,
-                "a root of this commit names the record {key:?}, read from segment {segment:016x}, which another process's cleanup slice replaced since, after the commit carried such records forward as many rounds as it may (or this one could not be carried): the commit is not flipped, and the next command makes its records again"
+                "a root of this commit names the record {key:?}, read from segment {segment:016x}, which another process's cleanup slice replaced since, and the commit cannot carry it forward: {why}; the commit is not flipped, and the next command makes its records again"
             ),
             StoreError::IndexGone { generation, root, index } => {
                 write!(f, "the indexed root {root:?} of generation {generation} names the index {index:?}, which no segment holds")
