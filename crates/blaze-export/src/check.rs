@@ -572,7 +572,28 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
                 field(info >> 32 == 0 && addend < tls_memsz, "a TLSDESC relocation", addend)?;
                 tls_relocs += 1;
             }
-            other => return Err(CheckError::Field { what: "a relocation's type", value: other }),
+            // A `tls_index` pair of the file's own module (a native image's general or local
+            // dynamic access): symbol 0, so the loader takes this module; the module's addend 0,
+            // the offset's inside the template.
+            kind if kind == machine.dtp_mod64 => {
+                saw_non_relative = true;
+                file_of(offset, 16, true, "a DTPMOD64 relocation's tls_index")?;
+                if tls_facts.is_none() {
+                    return Err(CheckError::Missing { what: "PT_TLS for a DTPMOD64 relocation" });
+                }
+                field(info >> 32 == 0 && addend == 0, "a DTPMOD64 relocation", addend)?;
+                tls_relocs += 1;
+            }
+            kind if kind == machine.dtp_off64 => {
+                saw_non_relative = true;
+                file_of(offset, 8, true, "a DTPOFF64 relocation's word")?;
+                let Some((_, tls_memsz, _)) = tls_facts else {
+                    return Err(CheckError::Missing { what: "PT_TLS for a DTPOFF64 relocation" });
+                };
+                field(info >> 32 == 0 && addend < tls_memsz, "a DTPOFF64 relocation", addend)?;
+                tls_relocs += 1;
+            }
+            other =>return Err(CheckError::Field { what: "a relocation's type", value: other }),
         }
     }
     if let Some(count) = relacount {

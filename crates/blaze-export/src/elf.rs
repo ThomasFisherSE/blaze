@@ -14,8 +14,9 @@
 //! | data | writable statics, zeroed ones past the file bytes | rw- |
 //! | meta | `.dynsym`, `.dynstr`, the SysV hash, `.rela.dyn` | r-- |
 //!
-//! x86-64's thread-locals are variant II ([`X64_TLS_ROOT`]); a native image is AArch64's alone
-//! (blaze-native lays none for x86-64), so an x86-64 file with one is refused by the export.
+//! x86-64's thread-locals are variant II ([`x64_tls_root`]), AArch64's variant I
+//! ([`tls_root_offset`]); on both, a merged native image's C template comes first in the one
+//! `PT_TLS` and Rust's `ROOT` after it.
 //!
 //! Facts marked "to verify" (by the Linux run test, not written yet: the host test is macOS's):
 //! glibc's `ld.so` accepts the dynamic section's tables in a load after the data; an
@@ -62,11 +63,13 @@ pub(crate) struct ElfMachine {
     pub(crate) abs64: u64,
     pub(crate) tp_off64: u64,
     pub(crate) tls_desc: u64,
+    pub(crate) dtp_mod64: u64,
+    pub(crate) dtp_off64: u64,
 }
 
 /// ELF for the Arm 64-bit Architecture (AArch64), 5.7: `EM_AARCH64` 183; `R_AARCH64_ABS64`
-/// 257, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_RELATIVE` 1027, `R_AARCH64_TLS_TPREL64` 1030,
-/// `R_AARCH64_TLSDESC` 1031.
+/// 257, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_RELATIVE` 1027, `R_AARCH64_TLS_DTPMOD64` 1028,
+/// `R_AARCH64_TLS_DTPREL64` 1029, `R_AARCH64_TLS_TPREL64` 1030, `R_AARCH64_TLSDESC` 1031.
 pub(crate) const AARCH64: ElfMachine = ElfMachine {
     em: 183,
     interp: "/lib/ld-linux-aarch64.so.1",
@@ -75,11 +78,13 @@ pub(crate) const AARCH64: ElfMachine = ElfMachine {
     abs64: 257,
     tp_off64: 1030,
     tls_desc: 1031,
+    dtp_mod64: 1028,
+    dtp_off64: 1029,
 };
 
 /// System V AMD64 psABI 4.4 (table 4.9) and 5.2.1: `EM_X86_64` 62; `R_X86_64_64` 1,
-/// `R_X86_64_GLOB_DAT` 6, `R_X86_64_RELATIVE` 8, `R_X86_64_TPOFF64` 18, `R_X86_64_TLSDESC` 36;
-/// the loader `/lib64/ld-linux-x86-64.so.2`.
+/// `R_X86_64_GLOB_DAT` 6, `R_X86_64_RELATIVE` 8, `R_X86_64_DTPMOD64` 16, `R_X86_64_DTPOFF64` 17,
+/// `R_X86_64_TPOFF64` 18, `R_X86_64_TLSDESC` 36; the loader `/lib64/ld-linux-x86-64.so.2`.
 pub(crate) const X86_64: ElfMachine = ElfMachine {
     em: 62,
     interp: "/lib64/ld-linux-x86-64.so.2",
@@ -88,6 +93,8 @@ pub(crate) const X86_64: ElfMachine = ElfMachine {
     abs64: 1,
     tp_off64: 18,
     tls_desc: 36,
+    dtp_mod64: 16,
+    dtp_off64: 17,
 };
 
 /// The machine of `arch`'s code.
@@ -170,20 +177,53 @@ pub fn plan_for(arch: Arch, native_libraries: Option<&[AString<'_>]>, has_inits:
     Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16, arch }
 }
 
-/// The descriptor's `root` (blaze-code tls.rs) of an x86-64 executable with no native C TLS:
-/// x86-64 places the TLS blocks BELOW the thread pointer (variant II; Drepper, "ELF Handling
-/// For Thread-Local Storage" 3.4.6), the executable's first, ending at `%fs:0`, so `ROOT`
-/// (byte 0 of a `PT_TLS` of [`TLS_ROOT_MEMSZ`] bytes at [`TLS_ROOT_ALIGN`]) is at
-/// `%fs:0 - up(8, 16)`, glibc's `_dl_determine_tlsoffset` for `TLS_TCB_AT_TP`. The word is
-/// blaze-code's Linux form of that negative offset ([`blaze_code::tls::own_root`]), which
-/// blaze-emit's access sequence (pass_x64/mem.rs) sign-extends from bit 62.
-pub(crate) const X64_TLS_ROOT: u64 = {
-    let below = (TLS_ROOT_MEMSZ + TLS_ROOT_ALIGN - 1) & !(TLS_ROOT_ALIGN - 1);
-    match blaze_code::tls::own_root(-(below as i64)) {
-        Some(word) => word,
-        None => panic!("a 16-byte offset fits 63 bits"),
+/// The descriptor's `root` (blaze-code tls.rs) of an x86-64 executable. x86-64 places the TLS
+/// blocks BELOW the thread pointer (variant II; Drepper, "ELF Handling For Thread-Local
+/// Storage" 3.4.6), the executable's first, ending at `%fs:0`: glibc's
+/// `_dl_determine_tlsoffset` for `TLS_TCB_AT_TP` gives the executable's block the offset
+/// `roundup(p_memsz, p_align)` below it (its first byte's misalignment is 0: the writer keeps
+/// `p_vaddr % p_align == 0`). The one `PT_TLS` holds C's template at `[0, c_memsz)` and `ROOT`
+/// at `up(c_memsz, 8)` ([`native_tls`]), so with `memsz = up(c_memsz, 8) + 8` and
+/// `align = max(c_align, 16)`, `ROOT` is at `%fs:0 - roundup(memsz, align) + up(c_memsz, 8)`;
+/// with no C thread-local, `%fs:0 - 16`. The word is blaze-code's Linux form of that negative
+/// offset ([`blaze_code::tls::own_root`]), which blaze-emit's access sequence (pass_x64/mem.rs)
+/// sign-extends from bit 62.
+pub(crate) fn x64_tls_root(natives: Option<&Image<'_>>) -> Result<u64, MergeError> {
+    let (root_at, align) = match native_tls(natives)? {
+        None => (0, TLS_ROOT_ALIGN),
+        Some((c_memsz, c_align)) => (up(c_memsz, 8), c_align.max(TLS_ROOT_ALIGN)),
+    };
+    let block = up(root_at + TLS_ROOT_MEMSZ, align);
+    let offset = i64::try_from(root_at).ok().zip(i64::try_from(block).ok()).map(|(r, b)| r - b);
+    offset
+        .and_then(blaze_code::tls::own_root)
+        .ok_or(MergeError::TooLarge { what: "the thread-local root's offset from the thread pointer (63 bits)", len: block })
+}
+
+/// The native image's C thread-local template (`ThreadData` then `ThreadZero`) as
+/// `(c_memsz, c_align)`, or `None` when it has none.
+fn native_tls(natives: Option<&Image<'_>>) -> Result<Option<(u64, u64)>, MergeError> {
+    let Some(image) = natives else {
+        return Ok(None);
+    };
+    let Some(tdata) = image.region(Region::ThreadData) else {
+        return Err(MergeError::NoRegion { region: Region::ThreadData });
+    };
+    let Some(tbss) = image.region(Region::ThreadZero) else {
+        return Err(MergeError::NoRegion { region: Region::ThreadZero });
+    };
+    let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
+    let tls_end = if tbss.len > 0 { tbss.at + tbss.len } else { tdata.at + tdata.len };
+    let c_memsz = tls_end.saturating_sub(tls_at);
+    if c_memsz == 0 {
+        return Ok(None);
     }
-};
+    let log2 = tdata.align_log2.max(tbss.align_log2);
+    if log2 > 16 {
+        return Err(MergeError::TooLarge { what: "a TLS alignment past a 64 KiB page", len: u64::from(log2) });
+    }
+    Ok(Some((c_memsz, 1u64 << log2)))
+}
 
 /// The descriptor's `root` of an AArch64 executable whose `ROOT` is `offset` bytes above
 /// `tpidr_el0` ([`tls_root_offset`]): blaze-code's Linux form, or the offset refused by name
@@ -206,26 +246,10 @@ pub(crate) fn arm64_tls_root(offset: u64) -> Result<u64, MergeError> {
 ///   `up(c_memsz, 8)`, and `p_align = c_align.max(16)` with `p_vaddr % p_align == 0`, placing
 ///   byte 0 at `tpidr_el0 + p_align` and `ROOT` at `tpidr_el0 + p_align + up(c_memsz, 8)`.
 pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeError> {
-    let Some(image) = natives else {
+    let Some((c_memsz, c_align)) = native_tls(natives)? else {
         return Ok(TLS_ROOT_OFFSET);
     };
-    let Some(tdata) = image.region(Region::ThreadData) else {
-        return Err(MergeError::NoRegion { region: Region::ThreadData });
-    };
-    let Some(tbss) = image.region(Region::ThreadZero) else {
-        return Err(MergeError::NoRegion { region: Region::ThreadZero });
-    };
-    let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
-    let tls_end = if tbss.len > 0 { tbss.at + tbss.len } else { tdata.at + tdata.len };
-    let c_memsz = tls_end.saturating_sub(tls_at);
-    if c_memsz == 0 {
-        return Ok(TLS_ROOT_OFFSET);
-    }
-    let log2 = tdata.align_log2.max(tbss.align_log2);
-    if log2 > 16 {
-        return Err(MergeError::TooLarge { what: "a TLS alignment past a 64 KiB page", len: u64::from(log2) });
-    }
-    let align = (1u64 << log2).max(TLS_ROOT_ALIGN);
+    let align = c_align.max(TLS_ROOT_ALIGN);
     Ok(align + up(c_memsz, 8))
 }
 
@@ -477,6 +501,14 @@ pub fn write_native_par<'a, R: ExportRunner>(
                 }
                 ElfRelaKind::TlsTpRel { offset } => {
                     bytes::u64(&mut meta, machine.tp_off64);
+                    bytes::u64(&mut meta, offset);
+                }
+                ElfRelaKind::TlsModule => {
+                    bytes::u64(&mut meta, machine.dtp_mod64);
+                    bytes::u64(&mut meta, 0);
+                }
+                ElfRelaKind::TlsOffset { offset } => {
+                    bytes::u64(&mut meta, machine.dtp_off64);
                     bytes::u64(&mut meta, offset);
                 }
             }

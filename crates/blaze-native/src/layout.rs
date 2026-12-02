@@ -18,6 +18,16 @@
 //! base, an import's address, a Rust word) is a [`Fixup`]; ELF thread-local GOT entries are
 //! [`TlsReloc`]s.
 //!
+//! x86-64 (System V AMD64 psABI): every pc-relative field is a signed 32 bits of `dest + A - P`
+//! (`dest` the target, its stub or its GOT entry; the addend never chooses the entry); a call
+//! to a Rust word or an import goes through an 8-byte stub (`jmp *cell(%rip)`); a relaxable GOT
+//! load of a place of the image becomes `lea` of the place (psABI B.2), as lld relaxes it. The
+//! thread-local models are kept as the compiler wrote them, since the image is loaded both as a
+//! shared object (run) and inside an executable (export): general and local dynamic through a
+//! `tls_index` pair ([`TlsReloc::Module`]) and `__tls_get_addr`, initial exec through a
+//! `TPOFF64` cell, descriptors through a `TLSDESC` pair; local exec (`TPOFF32`), which only an
+//! executable's own variables take, is refused.
+//!
 //! Precondition: `plan` is what `resolve::plan` made of the same `inputs` (its object, symbol
 //! and input indices index them); a plan that breaks this is a bug of the caller's and panics
 //! at the index.
@@ -36,7 +46,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// descriptor, the unwind index's form). The program's native library record (NATIVE.md 3.1,
 /// W7) folds it into its key; bump it with any change to an image's bytes. 2: the linker's own
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
-pub const LAYOUT_VERSION: u32 = 2;
+/// 3: x86-64 objects are laid; `.init_array.N` sections run in priority order.
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// The page and header room of one platform's images (NATIVE.md W3: macOS 0x4000, 0x4000;
 /// Linux 0x10000, 0x10000 on both architectures), made only by [`Layout::of`], so a layout is
@@ -143,6 +154,11 @@ pub enum Reach {
     /// the rebase carries in `high8`, as non-unique RTTI's bit 63; never in a GOT entry) it is
     /// past the image's end `end`, so the addend is unexplained, and refused (rule 3).
     Rebase { to: u64, addend: i64, end: u64 },
+    /// A relocation of the object's machine that blaze-native does not apply (`name` is its
+    /// psABI name; the reader keeps it as [`RelocKind::Unsupported`]).
+    Unapplied { name: &'static str },
+    /// A thread-local offset (`DTPOFF`) whose target is no variable of the image's TLS template.
+    NotThreadLocal,
 }
 
 impl core::fmt::Display for Reach {
@@ -163,6 +179,8 @@ impl core::fmt::Display for Reach {
                 f,
                 "the pointer's target {to:#x} (its in-place addend {addend:#x}) is, below its top byte (the only tag a rebase carries), past the image's end {end:#x}: no place a rebase names"
             ),
+            Reach::Unapplied { name } => write!(f, "blaze-native does not apply {name} relocations"),
+            Reach::NotThreadLocal => f.write_str("a thread-local offset whose target is no variable of the image's TLS template (.tdata, .tbss)"),
         }
     }
 }
@@ -316,14 +334,15 @@ enum Target {
     Linker { entry: u32, offset: i64 },
 }
 
-/// A GOT entry: a pointer cell, an ELF TLS descriptor pair, an ELF initial-exec offset cell.
+/// A GOT entry: a pointer cell, an ELF TLS descriptor pair, an ELF initial-exec offset cell, an
+/// x86-64 general-dynamic `tls_index` pair of one variable, the image's one local-dynamic pair.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Cell { Plain(Target), TlsDesc(Target), TlsIe(Target) }
+enum Cell { Plain(Target), TlsDesc(Target), TlsIe(Target), TlsGd(Target), TlsLd }
 
 impl Cell {
     fn len(self) -> u64 {
         match self {
-            Cell::TlsDesc(_) => 16,
+            Cell::TlsDesc(_) | Cell::TlsGd(_) | Cell::TlsLd => 16,
             Cell::Plain(_) | Cell::TlsIe(_) => 8,
         }
     }
@@ -340,7 +359,25 @@ const DROPPED: u32 = u32::MAX;
 #[derive(Clone, Copy)]
 struct Fde { function: Target, out: u32, range: u32 }
 
+/// An AArch64 stub or veneer: three instructions.
 const STUB_LEN: u64 = 12;
+/// An x86-64 stub: `jmp *disp32(%rip)` (`ff 25`, 6 bytes) and two `int3`, so stubs stay
+/// 8-byte aligned.
+const X64_STUB_LEN: u64 = 8;
+/// `int3`: the x86-64 filler between code sections and after a stub's jump.
+const X64_INT3: u8 = 0xCC;
+/// x86-64 `mov r64, r/m64` and `lea r64, m`: GOTPCRELX's relaxable load and what it becomes.
+const X64_MOV_LOAD: u8 = 0x8B;
+const X64_LEA: u8 = 0x8D;
+
+/// A stub's length on the platform.
+const fn stub_len(platform: Platform) -> u64 {
+    match platform {
+        Platform::LinuxX86_64 => X64_STUB_LEN,
+        Platform::MacosArm64 | Platform::LinuxArm64 => STUB_LEN,
+    }
+}
+
 const UNWIND_ARM64_MODE_MASK: u32 = 0x0F00_0000;
 const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
 const DWARF_OFFSET_MASK: u32 = 0x00FF_FFFF;
@@ -377,9 +414,32 @@ fn page_field(kind: RelocKind, insn: u32, place: u64, to: u64) -> Result<u32, Re
         | RelocKind::GotRel32
         | RelocKind::TlsDescCall
         | RelocKind::TlsLeHi12
-        | RelocKind::TlsLeLo12 => return Err(Reach::NoCell),
+        | RelocKind::TlsLeLo12
+        | RelocKind::Branch32
+        | RelocKind::GotPcRel32 { .. }
+        | RelocKind::TlsGd32
+        | RelocKind::TlsLd32
+        | RelocKind::DtpOff32
+        | RelocKind::DtpOff64
+        | RelocKind::GotTpOff32
+        | RelocKind::TpOff32
+        | RelocKind::TlsDescPc32
+        | RelocKind::Unsupported { .. } => return Err(Reach::NoCell),
     };
     lo12(insn, to, scale_log2).ok_or(Reach::Misaligned { to, scale_log2 })
+}
+
+/// The order an initializer section's pointers run in, lowest first, as lld's `getPriority`:
+/// `.init_array.N` (GCC's `constructor(N)`, clang's `.init_array.N`, zero-padded or not) runs
+/// at `N`; any other name (`.init_array`, Mach-O's `__mod_init_func`) at 65536, after every
+/// prioritized one. Equal priorities keep the inputs' order.
+fn init_priority(name: &[u8]) -> u32 {
+    const DEFAULT: u32 = 65536;
+    let Some(digits) = name.strip_prefix(b".init_array.") else { return DEFAULT };
+    if digits.is_empty() || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
+        return DEFAULT;
+    }
+    digits.iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0'))
 }
 
 /// Why a target with no image address cannot be reached by a direct field.
@@ -805,6 +865,26 @@ impl<'p, 'a> Lay<'p, 'a> {
         Ok(())
     }
 
+    /// Whether x86-64 relocation `r` of section (o, s), reaching `t`, is a GOT load the layout
+    /// relaxes to the address itself (psABI B.2, as lld relaxes a non-preemptible target): a
+    /// relaxable `GotPcRel32` (GOTPCRELX, REX_GOTPCRELX) on a `mov r64, disp32(%rip)` (opcode
+    /// `8b`, ModRM `mod` 00 `r/m` 101, the field the instruction's last four bytes: addend -4)
+    /// whose target is a place of the image. Its `mov` becomes `lea` and no GOT entry is made.
+    /// The image binds every name it defines to its own definition (nothing preempts one), so
+    /// the address the entry would hold is the place itself. Asked by `collect` and `apply` alike,
+    /// from the object's bytes and the target, so the two agree.
+    fn relaxed(&self, o: u32, s: u32, r: &Reloc, t: Target) -> bool {
+        if r.kind != (RelocKind::GotPcRel32 { relax: true }) || r.addend != -4 {
+            return false;
+        }
+        if !matches!(t, Target::Place { .. } | Target::Common { .. } | Target::Linker { .. }) {
+            return false;
+        }
+        let bytes = self.plan.objects[o as usize].object.sections[s as usize].bytes;
+        let at = r.offset as usize;
+        at >= 2 && bytes.get(at - 2) == Some(&X64_MOV_LOAD) && bytes.get(at - 1).is_some_and(|m| m & 0xC7 == 0x05)
+    }
+
     /// The GOT cells and stubs the relocations need (sorted, deduplicated).
     fn collect(&mut self) -> Result<(), LayoutError<'a>> {
         let mut stubs: AVec<'a, Target> = Vec::new_in(self.alloc);
@@ -838,8 +918,52 @@ impl<'p, 'a> Lay<'p, 'a> {
                     let (t, _) = me.target(o, r.to, r.addend)?;
                     push(&mut cells, Cell::TlsIe(t))?;
                 }
-                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
-                _ => {}
+                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TpOff32 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
+                // x86-64: the addend is the field's distance from its instruction's end, never
+                // part of the target a stub or GOT entry is for.
+                RelocKind::Branch32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    match t {
+                        Target::Rust { .. } => push(&mut stubs, t)?,
+                        Target::Import { .. } => {
+                            push(&mut stubs, t)?;
+                            push(&mut cells, Cell::Plain(t))?;
+                        }
+                        Target::Absolute(_) => return Err(me.far(o, s, r, unreached(t))),
+                        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => {}
+                    }
+                }
+                RelocKind::GotPcRel32 { .. } => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    if !matches!(t, Target::Rust { .. }) && !me.relaxed(o, s, r, t) {
+                        push(&mut cells, Cell::Plain(t))?;
+                    }
+                }
+                RelocKind::TlsGd32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    push(&mut cells, Cell::TlsGd(t))?;
+                }
+                RelocKind::TlsLd32 => push(&mut cells, Cell::TlsLd)?,
+                RelocKind::GotTpOff32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    push(&mut cells, Cell::TlsIe(t))?;
+                }
+                RelocKind::TlsDescPc32 => {
+                    let (t, _) = me.target(o, r.to, 0)?;
+                    push(&mut cells, Cell::TlsDesc(t))?;
+                }
+                RelocKind::Unsupported { name, .. } => return Err(me.far(o, s, r, Reach::Unapplied { name })),
+                RelocKind::Abs64
+                | RelocKind::Abs32
+                | RelocKind::Rel32
+                | RelocKind::Rel64
+                | RelocKind::Delta32 { .. }
+                | RelocKind::Delta64 { .. }
+                | RelocKind::Page21
+                | RelocKind::PageOff12 { .. }
+                | RelocKind::TlsDescCall
+                | RelocKind::DtpOff32
+                | RelocKind::DtpOff64 => {}
             }
             Ok(())
         })?;
@@ -889,23 +1013,32 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
-    fn place(&mut self, region: Region, at: u64) -> u64 {
+    /// Sections keep (pull order, section order), except initializer pointers, which run in
+    /// [`init_priority`] order first.
+    fn place(&mut self, region: Region, at: u64) -> Result<u64, Full> {
         let log2 = self.regions[ri(region)].2.max(self.region_align(region));
         let start = align(at, log2);
         let mut at = start;
         let plan = self.plan;
+        let mut order: AVec<'a, (u32, u32, u32)> = Vec::new_in(self.alloc);
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                let x = self.sec_mut(o as u32, s as u32);
-                if x.class == Class::Lay(region) {
-                    at = align(at, sec.align_log2);
-                    x.at = at;
-                    at += sec.size;
+                if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                    let priority = if region == Region::Inits { init_priority(sec.name) } else { 0 };
+                    push(&mut order, (priority, o as u32, s as u32))?;
                 }
             }
         }
+        // Equal priorities keep the inputs' order: (object, section) is the order they came in.
+        order.sort_unstable();
+        for &(_, o, s) in order.iter() {
+            let sec = &plan.objects[o as usize].object.sections[s as usize];
+            at = align(at, sec.align_log2);
+            self.sec_mut(o, s).at = at;
+            at += sec.size;
+        }
         self.regions[ri(region)] = (start, at - start, log2);
-        at
+        Ok(at)
     }
 
     fn set_region(&mut self, region: Region, start: u64, len: u64, log2: u8) -> u64 {
@@ -1019,7 +1152,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     fn stub(&self, t: Target) -> Option<u64> {
-        self.stubs.binary_search(&t).ok().map(|i| self.stubs_at + STUB_LEN * i as u64)
+        self.stubs.binary_search(&t).ok().map(|i| self.stubs_at + stub_len(self.platform) * i as u64)
     }
 
     fn cell(&self, c: Cell) -> Option<u64> {
@@ -1046,9 +1179,12 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Text: code, stubs, then a veneer per far `Branch26` target.
     fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> {
-        let code_end = self.place(Region::Text, at);
-        self.stubs_at = align(code_end, 2);
-        self.veneers_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
+        let code_end = self.place(Region::Text, at)?;
+        let stub = stub_len(self.platform);
+        // x86-64's stubs are 8-byte slots, 8-aligned; AArch64's instructions, 4-aligned.
+        let stub_log2 = if self.platform == Platform::LinuxX86_64 { 3 } else { 2 };
+        self.stubs_at = align(code_end, stub_log2);
+        self.veneers_at = self.stubs_at + stub * self.stubs.len() as u64;
         let mut far: AVec<'a, u64> = Vec::new_in(self.alloc);
         self.each_reloc(|me, o, s, _, r| {
             if r.kind == RelocKind::Branch26 {
@@ -1202,6 +1338,16 @@ impl<'p, 'a> Lay<'p, 'a> {
         self.put32(at, a);
         self.put32(at + 4, b);
         self.put32(at + 8, BR_X16);
+        Some(())
+    }
+
+    /// Writes one x86-64 stub at `at`: `jmp *disp32(%rip)` reaching the cell `cell`, then two
+    /// `int3`.
+    fn write_x64_stub(&mut self, at: u64, cell: u64) -> Option<()> {
+        let disp = i32::try_from((cell as i64).wrapping_sub(at as i64 + 6)).ok()?;
+        let i = (at - self.file_start) as usize;
+        let d = disp.to_le_bytes();
+        self.bytes[i..i + 8].copy_from_slice(&[0xFF, 0x25, d[0], d[1], d[2], d[3], X64_INT3, X64_INT3]);
         Some(())
     }
 
@@ -1380,8 +1526,76 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let patched = page_field(r.kind, i, place, cell).map_err(|reach| far(self, reach))?;
                 self.put32(place, patched);
             }
-            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from }),
+            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TpOff32 => return Err(LayoutError::TlsLocalExec { from }),
+            // x86-64's pc-relative fields: `dest + A - P` in a signed 32-bit field, `dest` the
+            // target itself, its stub, or its GOT entry (the addend is never part of it).
+            RelocKind::Branch32 => {
+                let (t, name) = self.target(o, r.to, 0)?;
+                let dest = match t {
+                    Target::Rust { .. } | Target::Import { .. } => self.stub(t).ok_or_else(|| far(self, Reach::NoCell))?,
+                    Target::Absolute(value) => return Err(far(self, Reach::Absolute(value))),
+                    Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => self.reached(t, o, s, r, name)?,
+                };
+                self.put_pc32(place, dest, r.addend).map_err(|reach| far(self, reach))?;
+            }
+            RelocKind::GotPcRel32 { .. } => {
+                let (t, name) = self.target(o, r.to, 0)?;
+                let dest = if self.relaxed(o, s, r, t) {
+                    // `mov disp(%rip), %reg` becomes `lea disp(%rip), %reg` of the target itself
+                    // (`relaxed` checked the opcode and the ModRM byte).
+                    let to = self.reached(t, o, s, r, name)?;
+                    let i = (place - 2 - self.file_start) as usize;
+                    self.bytes[i] = X64_LEA;
+                    to
+                } else {
+                    match t {
+                        Target::Rust { word } => self.words_at + 8 * u64::from(word),
+                        _ => self.cell(Cell::Plain(t)).ok_or_else(|| far(self, Reach::NoCell))?,
+                    }
+                };
+                self.put_pc32(place, dest, r.addend).map_err(|reach| far(self, reach))?;
+            }
+            RelocKind::TlsGd32 | RelocKind::TlsLd32 | RelocKind::GotTpOff32 | RelocKind::TlsDescPc32 => {
+                let cell = match r.kind {
+                    RelocKind::TlsLd32 => Cell::TlsLd,
+                    kind => {
+                        let (t, _) = self.target(o, r.to, 0)?;
+                        match kind {
+                            RelocKind::TlsGd32 => Cell::TlsGd(t),
+                            RelocKind::GotTpOff32 => Cell::TlsIe(t),
+                            _ => Cell::TlsDesc(t),
+                        }
+                    }
+                };
+                let at = self.cell(cell).ok_or_else(|| far(self, Reach::NoCell))?;
+                self.put_pc32(place, at, r.addend).map_err(|reach| far(self, reach))?;
+            }
+            RelocKind::DtpOff32 | RelocKind::DtpOff64 => {
+                let (t, name) = self.target(o, r.to, r.addend)?;
+                let Target::Place { object, section: target_section, .. } = t else {
+                    return Err(far(self, Reach::NotThreadLocal));
+                };
+                if !matches!(self.sec(object, target_section).map(|x| x.class), Some(Class::Lay(Region::ThreadData | Region::ThreadZero))) {
+                    return Err(far(self, Reach::NotThreadLocal));
+                }
+                let offset = self.address(t, o, name)?.wrapping_sub(self.tls_start);
+                if r.kind == RelocKind::DtpOff64 {
+                    self.put64(place, offset);
+                } else {
+                    let v = i32::try_from(offset as i64).map_err(|_| far(self, Reach::NotThreadLocal))?;
+                    self.put32(place, v as u32);
+                }
+            }
+            RelocKind::Unsupported { name, .. } => return Err(far(self, Reach::Unapplied { name })),
         }
+        Ok(())
+    }
+
+    /// Writes x86-64's `dest + addend - place` into the signed 32-bit field at `place`.
+    fn put_pc32(&mut self, place: u64, dest: u64, addend: i64) -> Result<(), Reach> {
+        let v = (dest as i64).wrapping_add(addend).wrapping_sub(place as i64);
+        let v = i32::try_from(v).map_err(|_| Reach::Distance { place, to: dest })?;
+        self.put32(place, v as u32);
         Ok(())
     }
 
@@ -1415,20 +1629,34 @@ impl<'p, 'a> Lay<'p, 'a> {
                     // Rust names use their word as the cell; `collect` never makes one.
                     Target::Rust { .. } => {}
                 },
-                Cell::TlsDesc(t) | Cell::TlsIe(t) => {
-                    let Target::Place { object, .. } = t else {
+                Cell::TlsDesc(t) | Cell::TlsIe(t) | Cell::TlsGd(t) => {
+                    let x64 = self.platform == Platform::LinuxX86_64;
+                    let kind = match c {
+                        Cell::TlsDesc(_) if x64 => RelocKind::TlsDescPc32,
+                        Cell::TlsDesc(_) => RelocKind::TlsDescPage21,
+                        Cell::TlsIe(_) if x64 => RelocKind::GotTpOff32,
+                        Cell::TlsIe(_) => RelocKind::TlsIePage21,
+                        _ => RelocKind::TlsGd32,
+                    };
+                    let Target::Place { object, section, .. } = t else {
                         // A thread-local another library defines (or a Rust or absolute name):
                         // `TlsReloc` holds an offset in this image's template, no symbol.
-                        let kind = if let Cell::TlsDesc(_) = c { RelocKind::TlsDescPage21 } else { RelocKind::TlsIePage21 };
                         return Err(self.far_own(kind, b"(a thread-local's GOT entry)", Reach::ThreadLocalOutside));
                     };
+                    if !matches!(self.sec(object, section).map(|x| x.class), Some(Class::Lay(Region::ThreadData | Region::ThreadZero))) {
+                        return Err(self.far_own(kind, b"(a thread-local's GOT entry)", Reach::NotThreadLocal));
+                    }
                     let offset = self.address(t, object, b"")?.wrapping_sub(self.tls_start);
                     let tls = match c {
                         Cell::TlsDesc(_) => TlsReloc::Desc { got_at: at, offset },
-                        _ => TlsReloc::TpRel { got_at: at, offset },
+                        Cell::TlsIe(_) => TlsReloc::TpRel { got_at: at, offset },
+                        _ => TlsReloc::Module { got_at: at, offset },
                     };
                     push(&mut self.tls, tls)?;
                 }
+                // The module's own pair: its block's start, offset 0 (each variable's offset is
+                // the code's own `DTPOFF32`).
+                Cell::TlsLd => push(&mut self.tls, TlsReloc::Module { got_at: at, offset: 0 })?,
             }
         }
         Ok(())
@@ -1471,7 +1699,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
 
     // The read-only segment.
     let mut at = me.place_text(layout.header_reserve)?;
-    at = me.place(Region::Const, at);
+    at = me.place(Region::Const, at)?;
     let eh_at = align(at, 3);
     at = me.set_region(Region::EhFrame, eh_at, me.eh.len() as u64, 3);
     // The unwind index's size needs only the code's addresses and the counts; its contents
@@ -1508,24 +1736,24 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let pointers = me.count_word_pointers()?;
     let name_at = descriptor_at + DESCRIPTOR_LEN;
     let pointer_at = align(name_at + names_len, 3);
-    at = me.place(Region::Data, pointer_at + POINTER_ROW_LEN * u64::from(pointers));
+    at = me.place(Region::Data, pointer_at + POINTER_ROW_LEN * u64::from(pointers))?;
     let data_end = at;
     me.regions[ri(Region::Data)].0 = descriptor_at;
     me.regions[ri(Region::Data)].1 = data_end - descriptor_at;
     me.words_at = align(at, 3);
     at = me.set_region(Region::Words, me.words_at, 8 * plan.words.len() as u64, 3);
-    at = me.place(Region::Inits, at);
+    at = me.place(Region::Inits, at)?;
     let inits_at = me.region_at(Region::Inits);
     let inits = me.regions[ri(Region::Inits)].1 / 8;
-    at = me.place(Region::ThreadVars, at);
+    at = me.place(Region::ThreadVars, at)?;
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
     let tls_log2 = me.region_align(Region::ThreadData).max(me.region_align(Region::ThreadZero));
     me.regions[ri(Region::ThreadData)].2 = tls_log2;
-    at = me.place(Region::ThreadData, at);
+    at = me.place(Region::ThreadData, at)?;
     let init_end = at;
-    at = me.place(Region::ThreadZero, at);
+    at = me.place(Region::ThreadZero, at)?;
     me.tls_start = if me.regions[ri(Region::ThreadData)].1 > 0 { me.region_at(Region::ThreadData) } else { me.region_at(Region::ThreadZero) };
-    at = me.place(Region::Zero, at);
+    at = me.place(Region::Zero, at)?;
     let zero_start = me.region_at(Region::Zero);
     // The winning commons, in name order, after the zero-fill sections.
     for (entry, (_, res)) in plan.names.iter().enumerate() {
@@ -1543,6 +1771,13 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let file_len = (init_end - layout.header_reserve) as usize;
     me.bytes.try_reserve_exact(file_len).map_err(|_| Full)?;
     me.bytes.resize(file_len, 0);
+    if platform == Platform::LinuxX86_64 {
+        // x86-64 code's gaps (alignment between sections, before the stubs) are `int3`, as
+        // lld fills them: a stray jump into one traps where 0 bytes would decode as `add`.
+        let (text_at, text_len, _) = me.regions[ri(Region::Text)];
+        let i = (text_at - layout.header_reserve) as usize;
+        me.bytes[i..i + text_len as usize].fill(X64_INT3);
+    }
     for (o, pulled) in plan.objects.iter().enumerate() {
         for (s, sec) in pulled.object.sections.iter().enumerate() {
             // Every section has a row (classify made one per section).
@@ -1561,18 +1796,24 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let (bytes, eh) = (&mut me.bytes, &me.eh);
     bytes[i..i + n].copy_from_slice(eh);
     // Stubs: a word's stub loads its word; an import's loads its GOT cell.
+    let stub = stub_len(platform);
     let mut k = 0;
     while k < me.stubs.len() {
         let t = me.stubs[k];
-        let stub_at = me.stubs_at + STUB_LEN * k as u64;
+        let stub_at = me.stubs_at + stub * k as u64;
         k += 1;
         let cell = match t {
             Target::Rust { word } => me.words_at + 8 * u64::from(word),
             // `collect` made a cell for every import a stub loads.
             _ => me.cell(Cell::Plain(t)).ok_or(LayoutError::Unplaced { name: b"", from: me.origin(0) })?,
         };
-        if me.write_x16(stub_at, X16_LDR, cell, 3).is_none() {
-            return Err(me.far_own(RelocKind::Page21, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
+        let written = match platform {
+            Platform::LinuxX86_64 => me.write_x64_stub(stub_at, cell),
+            Platform::MacosArm64 | Platform::LinuxArm64 => me.write_x16(stub_at, X16_LDR, cell, 3),
+        };
+        if written.is_none() {
+            let kind = if platform == Platform::LinuxX86_64 { RelocKind::Rel32 } else { RelocKind::Page21 };
+            return Err(me.far_own(kind, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
     let mut k = 0;
@@ -1726,9 +1967,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     frames.sort_unstable_by_key(|f| f.at);
     me.eh_pointers.sort_unstable_by_key(|p| p.at);
     me.fixups.sort_unstable_by_key(|f| f.at);
-    me.tls.sort_unstable_by_key(|t| match *t {
-        TlsReloc::Desc { got_at, .. } | TlsReloc::TpRel { got_at, .. } => got_at,
-    });
+    me.tls.sort_unstable_by_key(|t| t.got_at());
     Ok(Image {
         platform,
         regions,

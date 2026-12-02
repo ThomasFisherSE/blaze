@@ -161,7 +161,6 @@ pub fn export_par<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
-        // blaze-native's x86-64 image names libraries alone (its `Platform::LinuxX86_64`).
         (Some(image), Platform::LinuxX86_64) => {
             if image.platform != NativePlatform::LinuxX86_64 {
                 return Err(ExportError::Native(MergeError::Platform));
@@ -179,9 +178,9 @@ pub fn export_par<'a, R: ExportRunner>(
         }
         Platform::LinuxX86_64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
-            // An x86-64 image holds no C thread-local and no initializer (it is libraries alone),
-            // so `PT_TLS` is `ROOT`'s alone and the root is below `%fs:0` by its own room.
-            (elf::plan_for(Arch::X86_64, libs, false), elf::X64_TLS_ROOT)
+            let has_inits = natives.as_ref().is_some_and(|(image, _)| image.region(NativeRegion::Inits).is_some_and(|r| r.len > 0));
+            let root = elf::x64_tls_root(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
+            (elf::plan_for(Arch::X86_64, libs, has_inits), root)
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };

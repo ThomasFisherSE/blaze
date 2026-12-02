@@ -3,9 +3,7 @@
 //! around a [`blaze_native::image::Image`] that `blaze_native::layout::lay` already laid out at
 //! image-relative addresses with Linux's [`Layout`] (both architectures' is the same page and
 //! header room). The image's platform picks the machine (blaze-export elf.rs `ElfMachine`:
-//! `e_machine` and the relocation kinds); an x86-64 image holds libraries alone (blaze-native's
-//! `Platform::LinuxX86_64`). Nothing here moves a byte of the
-//! image: every region keeps its address, and file offset equals address up to the end of
+//! `e_machine` and the relocation kinds). Nothing here moves a byte of the image: every region keeps its address, and file offset equals address up to the end of
 //! initialized data (`Image::file_start + Image::bytes.len()`).
 //!
 //! PUBLIC SIGNATURE (W7 makes the record with it, W8 loads it):
@@ -59,6 +57,9 @@
 //! - `TlsReloc::Desc` -> `R_AARCH64_TLSDESC` on the Got pair, `TlsReloc::TpRel` ->
 //!   `R_AARCH64_TLS_TPREL64` on the Got cell; both with symbol 0 (the image's own module) and the
 //!   variable's offset in the template as the addend, as lld emits them for a local variable.
+//!   `TlsReloc::Module` (x86-64's general and local dynamic) -> `R_X86_64_DTPMOD64` on the
+//!   pair's first word and `R_X86_64_DTPOFF64` (addend: the offset) on its second, symbol 0.
+//!   (The kinds named are AArch64's; an x86-64 image takes its machine's: elf.rs `ElfMachine`.)
 //! - `FixTo::Word` -> none: the descriptor's pointer rows list the cell (BNL2, blaze-native
 //!   descriptor.rs) and the launcher writes it with the function's one address, its slot's thunk.
 //!
@@ -338,6 +339,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 static_tls = true;
                 (got_at, offset, machine.tp_off64, 8)
             }
+            TlsReloc::Module { got_at, offset } => (got_at, offset, machine.dtp_mod64, 16),
         };
         if !at.is_multiple_of(8) || at < got.at || at + len > got_end {
             return Err(shape("a TLS relocation's cell outside the Got, or not 8-aligned", at));
@@ -345,7 +347,15 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         if offset >= tls_len {
             return Err(shape("a TLS relocation's offset past the TLS template", at));
         }
-        other.push(Rela { at, info: kind, addend: offset as i64 });
+        match *t {
+            // A `tls_index` pair: this module's id, then the variable's offset in its block, both
+            // with symbol 0 (glibc binds a local symbol to the object it is in).
+            TlsReloc::Module { .. } => {
+                other.push(Rela { at, info: machine.dtp_mod64, addend: 0 });
+                other.push(Rela { at: at + 8, info: machine.dtp_off64, addend: offset as i64 });
+            }
+            TlsReloc::Desc { .. } | TlsReloc::TpRel { .. } => other.push(Rela { at, info: kind, addend: offset as i64 }),
+        }
     }
     other.sort_unstable_by_key(|r| (r.at, r.info));
     for pair in other.windows(2) {

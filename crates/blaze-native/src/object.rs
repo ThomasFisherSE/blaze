@@ -99,7 +99,14 @@ pub enum RelocTo {
 }
 
 /// The relocation's computation, named by what it writes (AArch64 ELF ABI's and Mach-O
-/// `ARM64_RELOC_*`'s forms merged where they write the same field the same way).
+/// `ARM64_RELOC_*`'s forms merged where they write the same field the same way; x86-64's
+/// from the System V AMD64 psABI, table "Relocation Types", where `S` is the target, `A` the
+/// addend, `P` the place, `G + GOT` the target's GOT entry and `L` its PLT entry).
+///
+/// x86-64 kinds: `Rel32` (`R_X86_64_PC32`, `S + A - P`), `Rel64` (`PC64`), `Abs64` (`64`),
+/// `Abs32` (`32`, `32S`: refused by the layout), and the variants below whose doc names their
+/// psABI relocation. Their addend holds the distance from the field to the instruction's end
+/// (`-4` for a field the instruction ends with), so it is never part of a GOT entry's target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RelocKind {
     Abs64,
@@ -126,6 +133,38 @@ pub enum RelocKind {
     TlsIeLo12,
     TlsLeHi12,
     TlsLeLo12,
+    /// `R_X86_64_PLT32`, `L + A - P`: a `call`/`jmp` rel32 (or a 32-bit pc-relative datum) whose
+    /// target, when outside the image's code (a Rust word, an import), is its stub.
+    Branch32,
+    /// `R_X86_64_GOTPCREL` (`relax` false), `R_X86_64_GOTPCRELX` and `R_X86_64_REX_GOTPCRELX`
+    /// (`relax` true), `G + GOT + A - P`. A relaxable `mov` (opcode `8b`) whose target is a
+    /// place of the image becomes `lea` (`8d`) of the target itself (psABI B.2 "Optimize
+    /// GOTPCRELX Relocations"); every other form reads its GOT entry.
+    GotPcRel32 { relax: bool },
+    /// `R_X86_64_TLSGD`, `G + GOT + A - P` to the variable's module-and-offset pair
+    /// (`tls_index`, `DTPMOD64` and `DTPOFF64`), the general-dynamic model's `lea` before its
+    /// call to `__tls_get_addr`.
+    TlsGd32,
+    /// `R_X86_64_TLSLD`, `G + GOT + A - P` to the module's own pair (offset 0): local dynamic.
+    TlsLd32,
+    /// `R_X86_64_DTPOFF32`, `S + A` as an offset in the module's TLS block.
+    DtpOff32,
+    /// `R_X86_64_DTPOFF64`, the same in 64 bits.
+    DtpOff64,
+    /// `R_X86_64_GOTTPOFF`, `G + GOT + A - P` to a cell of the variable's thread-pointer offset
+    /// (`TPOFF64`): initial exec.
+    GotTpOff32,
+    /// `R_X86_64_TPOFF32`, the variable's thread-pointer offset in the instruction: local exec,
+    /// which only an executable's own variables take (the layout refuses it: the image is also
+    /// loaded as a shared object).
+    TpOff32,
+    /// `R_X86_64_GOTPC32_TLSDESC`, `G + GOT + A - P` to the variable's TLS descriptor pair
+    /// (`R_X86_64_TLSDESC`); its `call *(%rax)` is [`RelocKind::TlsDescCall`].
+    TlsDescPc32,
+    /// A relocation of the object's machine that blaze-native does not apply, with its number
+    /// and its psABI name: read so the layout refuses it by its member, section, offset and
+    /// target when its section is laid (a section the link drops needs none of it).
+    Unsupported { code: u32, name: &'static str },
 }
 
 /// One relocation: at `offset` in section `section`, write `kind` of `to` plus `addend`.
@@ -189,15 +228,12 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::macho::read(bytes, alloc)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
-            crate::elf::read(bytes, alloc)
+            crate::elf::read(platform, bytes, alloc)
         }
-        // The layout applies AArch64's relocations alone (layout.rs): an x86-64 object is
-        // refused before anything of it is laid out.
-        Platform::LinuxX86_64 => Err(ReadError::Unsupported { what: "an x86-64 relocatable object (blaze-native lays out AArch64 objects alone)", value: 62, at: 18 }),
     }
 }
 
@@ -266,7 +302,9 @@ pub(crate) fn push<T>(into: &mut AVec<'_, T>, value: T) -> Result<(), ReadError>
 /// The bytes a relocation of `kind` writes at its offset.
 pub(crate) fn width(kind: RelocKind) -> usize {
     match kind {
-        RelocKind::Abs64 | RelocKind::Rel64 | RelocKind::Delta64 { .. } => 8,
+        RelocKind::Abs64 | RelocKind::Rel64 | RelocKind::Delta64 { .. } | RelocKind::DtpOff64 => 8,
+        // Its width is unknown: its place is checked as one byte; the layout refuses it.
+        RelocKind::Unsupported { .. } => 1,
         _ => 4,
     }
 }
