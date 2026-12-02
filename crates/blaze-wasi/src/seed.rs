@@ -25,9 +25,12 @@
 //!   the fiber and the call. This is the seed's fiber switch, blaze-graph's `sched::stack` on
 //!   wasm (docs/future/bootstrap.md, "Fibers in the seed").
 //!
-//! Only an embedder whose store implements [`EmbedSeed`] links these: the seed runner, which
-//! enables this crate's `seed` feature (Wasmtime's `async`, which no wasm build of Wasmtime
-//! has). The macro host does not, and its import check refuses the module.
+//! Only an embedder whose store implements [`EmbedSeed`] serves these ([`link`]): the seed
+//! runner, which enables this crate's `seed` feature (Wasmtime's `async`, which no wasm build
+//! of Wasmtime has). Every other host of a wasm64 module of blaze's std (the proc-macro and
+//! build-script hosts) still defines every [`Call`], each served or refused at the call by an
+//! exhaustive `match` of its own: library/wasi_rt reaches them from std's `fs`, so a module
+//! that never writes a file still imports them (crate::surface says why).
 
 #[cfg(feature = "seed")]
 use alloc::{format, vec::Vec};
@@ -51,27 +54,88 @@ pub const MODULE: &str = "blaze_seed";
 /// The ABI's version: what `abi_version()` answers.
 pub const VERSION: u32 = 1;
 
-/// Every function [`link`] defines, under [`MODULE`].
-pub const FUNCTIONS: &[&str] = &[
-    "abi_version",
-    "create_dir",
-    "decommit",
-    "fd_set_times",
-    "fiber_drop",
-    "fiber_new",
-    "fiber_resume",
-    "fiber_suspend",
-    "hard_link",
-    "pread",
-    "pwrite",
-    "remove_dir",
-    "rename",
-    "set_len",
-    "set_times",
-    "symlink",
-    "sync",
-    "unlink",
-];
+/// One of the seed's calls, every function of [`MODULE`]: the one list of them, each with its
+/// name and type ([`Call::signature`]). The wasm side's declarations are checked against it
+/// (tests.rs), and every host defines each one ([`link`] serves them all).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Call {
+    AbiVersion,
+    CreateDir,
+    Decommit,
+    FdSetTimes,
+    FiberDrop,
+    FiberNew,
+    FiberResume,
+    FiberSuspend,
+    HardLink,
+    Pread,
+    Pwrite,
+    RemoveDir,
+    Rename,
+    SetLen,
+    SetTimes,
+    Symlink,
+    Sync,
+    Unlink,
+}
+
+impl Call {
+    /// Every call, once (tests.rs checks it against the enum's variants).
+    pub const ALL: [Call; 18] = [
+        Call::AbiVersion,
+        Call::CreateDir,
+        Call::Decommit,
+        Call::FdSetTimes,
+        Call::FiberDrop,
+        Call::FiberNew,
+        Call::FiberResume,
+        Call::FiberSuspend,
+        Call::HardLink,
+        Call::Pread,
+        Call::Pwrite,
+        Call::RemoveDir,
+        Call::Rename,
+        Call::SetLen,
+        Call::SetTimes,
+        Call::Symlink,
+        Call::Sync,
+        Call::Unlink,
+    ];
+
+    /// Its import name under [`MODULE`].
+    pub const fn name(self) -> &'static str {
+        match self {
+            Call::AbiVersion => "abi_version",
+            Call::CreateDir => "create_dir",
+            Call::Decommit => "decommit",
+            Call::FdSetTimes => "fd_set_times",
+            Call::FiberDrop => "fiber_drop",
+            Call::FiberNew => "fiber_new",
+            Call::FiberResume => "fiber_resume",
+            Call::FiberSuspend => "fiber_suspend",
+            Call::HardLink => "hard_link",
+            Call::Pread => "pread",
+            Call::Pwrite => "pwrite",
+            Call::RemoveDir => "remove_dir",
+            Call::Rename => "rename",
+            Call::SetLen => "set_len",
+            Call::SetTimes => "set_times",
+            Call::Symlink => "symlink",
+            Call::Sync => "sync",
+            Call::Unlink => "unlink",
+        }
+    }
+
+    /// Its type, pointers and sizes at [`W64`](crate::W64).
+    pub const fn signature(self) -> crate::surface::Signature {
+        crate::surface::seed_signature(self)
+    }
+
+    /// Its function type, as a host defines it.
+    pub fn func_type(self, engine: &wasmtime::Engine) -> wasmtime::FuncType {
+        self.signature().func_type::<crate::W64>(engine)
+    }
+}
 
 /// A time argument that leaves the time as it is.
 pub const KEEP: u64 = u64::MAX;
@@ -379,7 +443,7 @@ fn done(answer: Result<(), Errno>) -> Result<i32, Halt> {
     answered(answer, |()| Ok(()))
 }
 
-/// Defines every call of [`FUNCTIONS`] in `l`, under [`MODULE`].
+/// Defines every [`Call`] in `l`, under [`MODULE`], served.
 #[cfg(feature = "seed")]
 pub fn link<T: EmbedSeed>(l: &mut Linker<T>) -> wasmtime::Result<()> {
     let m = MODULE;

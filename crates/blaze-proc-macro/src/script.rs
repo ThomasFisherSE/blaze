@@ -317,59 +317,105 @@ fn imports<W: ScriptWidth>(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
     l.func_wrap(wasi, "fd_filestat_set_size", |mut c: Caller<'_, ScriptHost>, fd: u32, size: u64| {
         with(&mut c, |_, host| errno(host.sandbox.set_size(fd, size)))
     })?;
-    // For 64-bit `wasm64-blaze-wasip1` guests, `library/wasi_rt` issues filesystem mutations
-    // through `blaze_seed` with absolute paths (root preopen fd = 3). Route them straight into
-    // `ScriptSandbox`'s existing `OUT_DIR`-only policy.
-    if W::WASI_MODULE == WASI_64 {
-        const SEED: &str = "blaze_seed";
-        const ROOT_FD: u32 = 3;
-        l.func_wrap(SEED, "create_dir", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
-            with(&mut c, |mem, host| {
-                let path = blaze_wasi::bytes(mem, path, len)?;
-                errno(host.sandbox.create_dir(ROOT_FD, path))
-            })
-        })?;
-        l.func_wrap(SEED, "remove_dir", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
-            with(&mut c, |mem, host| {
-                let path = blaze_wasi::bytes(mem, path, len)?;
-                errno(host.sandbox.remove(ROOT_FD, path, true))
-            })
-        })?;
-        l.func_wrap(SEED, "unlink", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
-            with(&mut c, |mem, host| {
-                let path = blaze_wasi::bytes(mem, path, len)?;
-                errno(host.sandbox.remove(ROOT_FD, path, false))
-            })
-        })?;
-        l.func_wrap(
-            SEED,
-            "rename",
-            |mut c: Caller<'_, ScriptHost>, from: u64, from_len: u64, to: u64, to_len: u64| {
-                with(&mut c, |mem, host| {
-                    let from = blaze_wasi::bytes(mem, from, from_len)?;
-                    let to = blaze_wasi::bytes(mem, to, to_len)?;
-                    errno(host.sandbox.rename(ROOT_FD, from, ROOT_FD, to))
-                })
-            },
-        )?;
-        l.func_wrap(SEED, "hard_link", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u64, _: u64| -> i32 {
-            i32::from(Errno::NOTSUP.0)
-        })?;
-        l.func_wrap(SEED, "symlink", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u64, _: u64| -> i32 {
-            i32::from(Errno::NOTSUP.0)
-        })?;
-        l.func_wrap(SEED, "set_times", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u32, _: u64, _: u64| -> i32 {
-            i32::from(Errno::NOTSUP.0)
-        })?;
-        l.func_wrap(SEED, "fd_set_times", |_: Caller<'_, ScriptHost>, _: u32, _: u64, _: u64| -> i32 {
-            i32::from(Errno::NOTSUP.0)
-        })?;
-        l.func_wrap(SEED, "set_len", |mut c: Caller<'_, ScriptHost>, fd: u32, len: u64| {
-            with(&mut c, |_, host| errno(host.sandbox.set_size(fd, len)))
-        })?;
-        l.func_wrap(SEED, "sync", |mut c: Caller<'_, ScriptHost>, fd: u32, _data_only: u32| {
-            with(&mut c, |_, host| errno(blaze_wasi::System::fd_filetype(&mut host.sandbox, fd).map(|it| it.map(|_| ()))))
-        })?;
+    for (names, errno) in [(SCRIPT_UNSERVED_WASI, Errno::NOTSUP), (SCRIPT_REFUSED_WASI, Errno::PERM)] {
+        for name in names {
+            let Some(sig) = blaze_wasi::surface::preview1(name) else {
+                return Err(wasmtime::Error::msg(format!("`{name}` is not a call of WASI preview 1")));
+            };
+            blaze_wasi::surface::define_errno::<W, ScriptHost>(l, wasi, name, sig, errno)?;
+        }
+    }
+    Ok(())
+}
+
+/// The preview 1 calls a build script may make in kind but the sandbox does not serve: a time
+/// set, a symbolic link (`OUT_DIR` holds files, as `path_link` says above), a positioned read or
+/// write, a renumbered descriptor, an advice, an allocation or a narrowing of rights. A call
+/// answers `ENOTSUP`, which the script sees and handles as on a file system without it. With
+/// [`SCRIPT_REFUSED_WASI`], `blaze_wasi::FUNCTIONS` and the calls [`imports`] serves, these are the
+/// whole of preview 1, so no import of it fails a script's load (script_tests.rs checks it).
+const SCRIPT_UNSERVED_WASI: &[&str] = &[
+    "fd_advise",
+    "fd_allocate",
+    "fd_fdstat_set_rights",
+    "fd_filestat_set_times",
+    "fd_pread",
+    "fd_pwrite",
+    "fd_renumber",
+    "path_filestat_set_times",
+    "path_symlink",
+];
+
+/// The preview 1 calls the sandbox permits a build script none of (rule 9: no socket, no
+/// signal): each answers `EPERM`.
+const SCRIPT_REFUSED_WASI: &[&str] = &["proc_raise", "sock_accept", "sock_recv", "sock_send", "sock_shutdown"];
+
+/// What a build script's call of each of the seed's calls does (module `blaze_seed`, which
+/// library/wasi_rt makes std's `fs` of on 64-bit guests: absolute paths, the root preopen being
+/// descriptor 3). A change to the file system goes to the sandbox's `OUT_DIR`-only policy as its
+/// preview 1 twin does; what the sandbox has no such thing for (a hard or symbolic link, a time
+/// set, a positioned read or write) answers `ENOTSUP`. `abi_version` is answered; `decommit`
+/// zeroes the range, all it promises; a fiber has no `errno` to answer and this host runs none,
+/// so a call of one stops the script, naming it. The `match` is exhaustive: a new seed call
+/// does not build until it is decided.
+fn seed_calls(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
+    use blaze_wasi::{
+        seed::{self, Call},
+        surface,
+    };
+    const ROOT_FD: u32 = blaze_wasi::ROOT_FD;
+    let m = seed::MODULE;
+    for call in Call::ALL {
+        let (name, sig) = (call.name(), call.signature());
+        match call {
+            Call::AbiVersion => {
+                l.func_wrap(m, name, || -> i32 { seed::VERSION as i32 })?;
+            }
+            Call::CreateDir => {
+                l.func_wrap(m, name, |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
+                    with(&mut c, |mem, host| {
+                        let path = blaze_wasi::bytes(mem, path, len)?;
+                        errno(host.sandbox.create_dir(ROOT_FD, path))
+                    })
+                })?;
+            }
+            Call::RemoveDir | Call::Unlink => {
+                let dir = call == Call::RemoveDir;
+                l.func_wrap(m, name, move |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
+                    with(&mut c, |mem, host| {
+                        let path = blaze_wasi::bytes(mem, path, len)?;
+                        errno(host.sandbox.remove(ROOT_FD, path, dir))
+                    })
+                })?;
+            }
+            Call::Rename => {
+                l.func_wrap(m, name, |mut c: Caller<'_, ScriptHost>, from: u64, from_len: u64, to: u64, to_len: u64| {
+                    with(&mut c, |mem, host| {
+                        let from = blaze_wasi::bytes(mem, from, from_len)?;
+                        let to = blaze_wasi::bytes(mem, to, to_len)?;
+                        errno(host.sandbox.rename(ROOT_FD, from, ROOT_FD, to))
+                    })
+                })?;
+            }
+            Call::SetLen => {
+                l.func_wrap(m, name, |mut c: Caller<'_, ScriptHost>, fd: u32, len: u64| {
+                    with(&mut c, |_, host| errno(host.sandbox.set_size(fd, len)))
+                })?;
+            }
+            // As `fd_sync` above: done once the descriptor is known to be one.
+            Call::Sync => {
+                l.func_wrap(m, name, |mut c: Caller<'_, ScriptHost>, fd: u32, _data_only: u32| {
+                    with(&mut c, |_, host| errno(blaze_wasi::System::fd_filetype(&mut host.sandbox, fd).map(|it| it.map(|_| ()))))
+                })?;
+            }
+            Call::HardLink | Call::Symlink | Call::SetTimes | Call::FdSetTimes | Call::Pread | Call::Pwrite => {
+                surface::define_errno::<W64, ScriptHost>(l, m, name, sig, Errno::NOTSUP)?;
+            }
+            Call::Decommit => surface::define_decommit_zeroing(l)?,
+            Call::FiberNew | Call::FiberResume | Call::FiberSuspend | Call::FiberDrop => {
+                surface::define_stop::<W64, ScriptHost>(l, m, name, sig, "build scripts may not make or switch fibers")?;
+            }
+        }
     }
     Ok(())
 }
@@ -418,6 +464,7 @@ impl ScriptRuntime {
         imports::<W64>(&mut linker).map_err(RuntimeError::Link)?;
         blaze_wasi::link::<W32, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
         blaze_wasi::link::<W64, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
+        seed_calls(&mut linker).map_err(RuntimeError::Link)?;
         Ok(ScriptRuntime { engine, linker, code_id, store: store.to_owned() })
     }
 

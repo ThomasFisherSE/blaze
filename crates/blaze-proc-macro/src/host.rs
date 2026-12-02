@@ -389,6 +389,7 @@ impl Runtime {
         imports::<W64>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
         blaze_wasi::link::<W32, Host>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
         blaze_wasi::link::<W64, Host>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
+        seed_calls(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
         Ok(Runtime {
             engine,
             linker,
@@ -891,52 +892,63 @@ pub(crate) const REFUSED_WASI: &[&str] = &[
 /// call answers `ENOTSUP`, a named errno, never a guess at what the call would have done.
 pub(crate) const UNSERVED_WASI: &[&str] = &["fd_advise", "fd_pread", "fd_renumber"];
 
-/// Defines [`REFUSED_WASI`] and [`UNSERVED_WASI`] with preview 1's signatures (`witx`) at
-/// pointer width `W`: a wrong signature would fail the load as the missing import did.
+/// Defines [`REFUSED_WASI`] (`EPERM`) and [`UNSERVED_WASI`] (`ENOTSUP`) at pointer width `W`,
+/// each at its preview 1 type from blaze-wasi's one table (`surface::PREVIEW1`): a wrong type
+/// would fail the load as the missing import did.
 fn refused_wasi<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
-    let wasi = W::WASI_MODULE;
-    let perm = i32::from(blaze_wasi::Errno::PERM.0);
-    let notsup = i32::from(blaze_wasi::Errno::NOTSUP.0);
-    // (fd)
-    for name in ["fd_datasync", "fd_sync", "proc_raise"] {
-        l.func_wrap(wasi, name, move |_: u32| -> i32 { perm })?;
+    use blaze_wasi::{Errno, surface};
+    for (names, errno) in [(REFUSED_WASI, Errno::PERM), (UNSERVED_WASI, Errno::NOTSUP)] {
+        for name in names {
+            let Some(sig) = surface::preview1(name) else {
+                return Err(wasmtime::Error::msg(format!("`{name}` is not a call of WASI preview 1")));
+            };
+            surface::define_errno::<W, Host>(l, W::WASI_MODULE, name, sig, errno)?;
+        }
     }
-    // (fd, to) and (fd, how)
-    for (name, errno) in [("fd_renumber", notsup), ("sock_shutdown", perm)] {
-        l.func_wrap(wasi, name, move |_: u32, _: u32| -> i32 { errno })?;
+    Ok(())
+}
+
+/// What a proc macro's call of each of the seed's calls does (module `blaze_seed`, 64-bit
+/// guests only). library/wasi_rt makes std's `fs` of them, so a module that links
+/// `fs::create_dir` imports `create_dir` though the macro never calls it, and with any of
+/// them undefined no macro of the crate loads (logos-derive 0.16.1, 2026-12-02: "unknown
+/// import: `blaze_seed::create_dir`"). Each is decided as its preview 1 twin is above (rule 9:
+/// the sandbox gives a proc macro no writable file system): a change to a file or folder, a
+/// write or a sync answers `EPERM` (`io::ErrorKind::PermissionDenied`, so the macro's own
+/// handling runs), a positioned read `ENOTSUP` like `fd_pread`. `abi_version` is answered;
+/// `decommit` zeroes the range, all it promises, on the macro's own memory; a fiber has no
+/// `errno` to answer and this host runs none, so a call of one stops the macro, naming it, as
+/// `spawn` does. The `match` is exhaustive: a new seed call does not build until it is decided.
+fn seed_calls(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+    use blaze_wasi::{
+        Errno, W64,
+        seed::{self, Call},
+        surface,
+    };
+    for call in Call::ALL {
+        let (module, name, sig) = (seed::MODULE, call.name(), call.signature());
+        match call {
+            Call::AbiVersion => {
+                l.func_wrap(module, name, || -> i32 { seed::VERSION as i32 })?;
+            }
+            Call::CreateDir
+            | Call::RemoveDir
+            | Call::Unlink
+            | Call::Rename
+            | Call::HardLink
+            | Call::Symlink
+            | Call::SetTimes
+            | Call::FdSetTimes
+            | Call::SetLen
+            | Call::Sync
+            | Call::Pwrite => surface::define_errno::<W64, Host>(l, module, name, sig, Errno::PERM)?,
+            Call::Pread => surface::define_errno::<W64, Host>(l, module, name, sig, Errno::NOTSUP)?,
+            Call::Decommit => surface::define_decommit_zeroing(l)?,
+            Call::FiberNew | Call::FiberResume | Call::FiberSuspend | Call::FiberDrop => {
+                surface::define_stop::<W64, Host>(l, module, name, sig, "proc macros may not make or switch fibers")?;
+            }
+        }
     }
-    // (fd, path, path_len)
-    for name in ["path_create_directory", "path_remove_directory", "path_unlink_file"] {
-        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
-    }
-    // (fd, flags, fd_out)
-    l.func_wrap(wasi, "sock_accept", move |_: u32, _: u32, _: W::Ptr| -> i32 { perm })?;
-    // (fd, size)
-    l.func_wrap(wasi, "fd_filestat_set_size", move |_: u32, _: u64| -> i32 { perm })?;
-    // (fd, offset, len) and (fd, base, inheriting)
-    for name in ["fd_allocate", "fd_fdstat_set_rights"] {
-        l.func_wrap(wasi, name, move |_: u32, _: u64, _: u64| -> i32 { perm })?;
-    }
-    // (fd, offset, len, advice) and (fd, atim, mtim, fst_flags)
-    for (name, errno) in [("fd_advise", notsup), ("fd_filestat_set_times", perm)] {
-        l.func_wrap(wasi, name, move |_: u32, _: u64, _: u64, _: u32| -> i32 { errno })?;
-    }
-    // (fd, iovs, iovs_len, offset, out)
-    for (name, errno) in [("fd_pread", notsup), ("fd_pwrite", perm)] {
-        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr, _: u64, _: W::Ptr| -> i32 { errno })?;
-    }
-    // (fd, flags, path, path_len, atim, mtim, fst_flags)
-    l.func_wrap(wasi, "path_filestat_set_times", move |_: u32, _: u32, _: W::Ptr, _: W::Ptr, _: u64, _: u64, _: u32| -> i32 { perm })?;
-    // (old_fd, old_flags, old_path, old_len, new_fd, new_path, new_len)
-    l.func_wrap(wasi, "path_link", move |_: u32, _: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
-    // (fd, old_path, old_len, new_fd, new_path, new_len) and (fd, ri_data, ri_data_len, ri_flags, ro_datalen, ro_flags)
-    for name in ["path_rename", "sock_recv"] {
-        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
-    }
-    // (old_path, old_len, fd, new_path, new_len)
-    l.func_wrap(wasi, "path_symlink", move |_: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
-    // (fd, si_data, si_data_len, si_flags, so_datalen)
-    l.func_wrap(wasi, "sock_send", move |_: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr| -> i32 { perm })?;
     Ok(())
 }
 
