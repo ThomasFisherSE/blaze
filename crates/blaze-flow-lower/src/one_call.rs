@@ -36,7 +36,7 @@
 use core::alloc::Allocator;
 
 use blaze_borrow::{
-    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner, Refused,
+    Arg, Ask, Bad, BodyCapture, Callee, ClauseIn, Columns, Constraints, Cx, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner, Refused,
     RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances,
 };
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
@@ -126,8 +126,7 @@ pub(crate) struct CallOneScratch<'b, A: Allocator> {
     seen: Vec<u32, A>,
     types: Vec<Arg, A>,
     args: Vec<Arg, A>,
-    body_rows: Vec<(PTy, u32, u32), A>,
-    held: Vec<u32, A>,
+    rows: BodyRows<A>,
     closure_rows: Vec<(u32, PTy, u32, u32, u32, u32), A>,
     closure_regs: Vec<Region, A>,
     sslots: Vec<crate::closure::SigSlot, A>,
@@ -147,8 +146,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
             seen: Vec::new_in(alloc),
             types: Vec::new_in(alloc),
             args: Vec::new_in(alloc),
-            body_rows: Vec::new_in(alloc),
-            held: Vec::new_in(alloc),
+            rows: BodyRows::new_in(alloc),
             closure_rows: Vec::new_in(alloc),
             closure_regs: Vec::new_in(alloc),
             sslots: Vec::new_in(alloc),
@@ -167,8 +165,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
         self.seen.clear();
         self.types.clear();
         self.args.clear();
-        self.body_rows.clear();
-        self.held.clear();
+        self.rows.clear();
         self.closure_rows.clear();
         self.closure_regs.clear();
         self.sslots.clear();
@@ -281,6 +278,8 @@ pub enum MalformedWhy {
     NoParamOrigin,
     /// `Bad::BodyParamsUnread`: a body type's captured parameters not given.
     BodyParamsUnread,
+    /// `Bad::BodyCapturesUnread`: a body type's captures not given.
+    BodyCapturesUnread,
     /// `Bad::NoValue`: a selected impl with no `type` value.
     NoValue,
     /// `Bad::NotOfKind`: a node of another kind than the rule expected.
@@ -305,7 +304,7 @@ pub enum MalformedWhy {
 }
 
 impl MalformedWhy {
-    pub const ALL: [MalformedWhy; 20] = [
+    pub const ALL: [MalformedWhy; 21] = [
         MalformedWhy::ColumnLength,
         MalformedWhy::LifetimePast,
         MalformedWhy::LifetimeArgs,
@@ -317,6 +316,7 @@ impl MalformedWhy {
         MalformedWhy::NoUniversal,
         MalformedWhy::NoParamOrigin,
         MalformedWhy::BodyParamsUnread,
+        MalformedWhy::BodyCapturesUnread,
         MalformedWhy::NoValue,
         MalformedWhy::NotOfKind,
         MalformedWhy::HeaderKids,
@@ -345,6 +345,7 @@ impl MalformedWhy {
             MalformedWhy::NoUniversal => "a caller's region with no origin",
             MalformedWhy::NoParamOrigin => "a caller's type parameter with no origin",
             MalformedWhy::BodyParamsUnread => "a body type's captured parameters not given",
+            MalformedWhy::BodyCapturesUnread => "a body type's captures not given",
             MalformedWhy::NoValue => "a selected impl with no type value",
             MalformedWhy::NotOfKind => "a node of another kind than expected",
             MalformedWhy::HeaderKids => "an alias and its impl's header, children not one for one",
@@ -370,6 +371,7 @@ impl MalformedWhy {
             Bad::NoUniversal { .. } => MalformedWhy::NoUniversal,
             Bad::NoParamOrigin { .. } => MalformedWhy::NoParamOrigin,
             Bad::BodyParamsUnread => MalformedWhy::BodyParamsUnread,
+            Bad::BodyCapturesUnread => MalformedWhy::BodyCapturesUnread,
             Bad::NoValue => MalformedWhy::NoValue,
             Bad::NotOfKind => MalformedWhy::NotOfKind,
             Bad::HeaderKids { .. } => MalformedWhy::HeaderKids,
@@ -911,6 +913,9 @@ impl Owner for CallOwner<'_> {
     fn body_params(&self, body: PTy) -> Option<&[u32]> {
         self.bodies.of(body)
     }
+    fn body_captures(&self, body: PTy) -> Option<&[BodyCapture]> {
+        self.bodies.captures(body)
+    }
 }
 
 /// The clause `Param(p): trait_<..>` among `views` (subject-first, `ExTrait(trait_, [Param(p),
@@ -1222,19 +1227,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
             }
             self.body_slots(site.ty.ty, &mut sc.bodies, e)?;
-            // Also collect any nested body types inside a closure's own signature type so
-            // `caller.count(sig_ty)` knows their slot counts.
-            let mut bi = 0usize;
-            while bi < sc.bodies.len() {
-                let bt = sc.bodies[bi].0;
-                bi += 1;
-                if let PNode::Closure { owner, ordinal, .. } = self.node(bt, e)?
-                    && owner == self.body.owner
-                    && let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
-                {
-                    self.body_slots(sig_ty, &mut sc.bodies, e)?;
-                }
-            }
+            self.close_bodies(&mut sc.bodies, e)?;
         }
         let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
         let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
@@ -1272,18 +1265,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // (`Owner::body_params`, read by the components rule), their `ρ_P` made with the rest;
         // and for each closure of this body, its laid signature column for `Owner::closure_sig`.
         for &(t, total_slots) in sc.bodies.iter() {
-            sc.one.clear();
-            if closures_related {
-                self.captured_params(t, e, &mut sc.one)?;
-            }
-            let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return self.refuse(Form::Bound, e) };
-            for &p in sc.one.iter() {
-                if !sc.seen.contains(&p) {
-                    sc.seen.push(p);
-                }
-                sc.held.push(p);
-            }
-            sc.body_rows.push((t, start, len));
+            self.note_body(t, closures_related, &mut sc.one, &mut sc.seen, &mut sc.rows, e)?;
             if closures_related
                 && let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
                 && owner == self.body.owner
@@ -1414,7 +1396,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
                 heads: &heads,
-                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                bodies: sc.rows.view(),
                 closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: drop_first };
@@ -1493,6 +1475,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
                 }
                 self.body_slots(dest_ty.ty, &mut sc.bodies, e)?;
+                self.close_bodies(&mut sc.bodies, e)?;
             }
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             let owner = self.body.owner;
@@ -1511,16 +1494,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 return Ok(false);
             };
             for &(t, _) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return Ok(false) };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
-                }
-                sc.body_rows.push((t, start, len));
+                self.note_body(t, true, &mut sc.one, &mut sc.seen, &mut sc.rows, e)?;
             }
             let Ok(lifetimes) = self.fresh_slots(&mut sc.col, 0, owner, e) else { return Ok(false) };
             let static_ = self.universal(Region::Static);
@@ -1560,7 +1534,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
                 heads: &heads,
-                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                bodies: sc.rows.view(),
                 closures: ClosureSigs { rows: &[], regs: &[] },
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
@@ -1645,17 +1619,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let arity = FactsArity { facts };
             self.body_slots(from_inner, &mut sc.bodies, e)?;
             self.body_slots(obj, &mut sc.bodies, e)?;
-            let mut bi = 0usize;
-            while bi < sc.bodies.len() {
-                let bt = sc.bodies[bi].0;
-                bi += 1;
-                if let PNode::Closure { owner, ordinal, .. } = self.node(bt, e)?
-                    && owner == self.body.owner
-                    && let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
-                {
-                    self.body_slots(sig_ty, &mut sc.bodies, e)?;
-                }
-            }
+            self.close_bodies(&mut sc.bodies, e)?;
             let caller_base = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             if caller_base.count(from_inner) != Ok(SlotCount::new(from_len)) {
                 return Ok(UnsizeBorrow::Unresolved);
@@ -1664,18 +1628,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             self.note_params(obj, e, &mut sc.seen)?;
             let mut all_closures_laid = true;
             for &(t, total_slots) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
-                    return Ok(UnsizeBorrow::Unresolved);
-                };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
-                }
-                sc.body_rows.push((t, start, len));
+                self.note_body(t, true, &mut sc.one, &mut sc.seen, &mut sc.rows, e)?;
                 if let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
                     && owner == self.body.owner
                     && !sc.closure_rows.iter().any(|r| r.0 == ordinal)
@@ -1846,7 +1799,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         Typed { ty: c.ty(), col: c.as_slice() }
                     }),
                     heads: &heads,
-                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    bodies: sc.rows.view(),
                     closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
                 };
                 let mut sink = BufferedSink {
@@ -1938,6 +1891,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 self.body_slots(a, &mut sc.bodies, e)?;
             }
             self.body_slots(field_ty.ty, &mut sc.bodies, e)?;
+            self.close_bodies(&mut sc.bodies, e)?;
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
             if caller.count(field_ty.ty) != Ok(SlotCount::new(want)) {
@@ -1960,18 +1914,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             self.note_params(field_ty.ty, e, &mut sc.seen)?;
             for &(t, _) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(bstart), Ok(blen)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
-                    return Ok(None);
-                };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
-                }
-                sc.body_rows.push((t, bstart, blen));
+                self.note_body(t, true, &mut sc.one, &mut sc.seen, &mut sc.rows, e)?;
             }
             let Ok(start) = u32::try_from(self.origs.len()) else { return Ok(None) };
             let Ok(field_col_start) = u32::try_from(sc.col.len()) else { return Ok(None) };
@@ -2019,7 +1962,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         Typed { ty: c.ty(), col: c.as_slice() }
                     }),
                     heads: &heads,
-                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    bodies: sc.rows.view(),
                     closures: ClosureSigs { rows: &[], regs: &[] },
                 };
                 let mut sink = BufferedSink {
@@ -2357,6 +2300,63 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         }
     }
 
+    /// Into `bodies` (each body type a call's types hold, [`Lower::body_slots`]), every body type
+    /// those hold in turn: in a closure's signature type, and in each capture's type (a closure
+    /// capturing a closure), so the caller's table ([`BodyTypes`]) counts every slot the rule's
+    /// walks reach, the components walk through each capture ([`Owner::body_captures`]).
+    /// Bounded: `body_slots` adds a body type once, and a body has finitely many.
+    fn close_bodies(&self, bodies: &mut Vec<(PTy, SlotCount), A>, e: ExprId) -> Result<(), Refusal> {
+        let ck = self.ck;
+        let mut bi = 0usize;
+        while bi < bodies.len() {
+            let bt = bodies[bi].0;
+            bi += 1;
+            if let PNode::Closure { owner, ordinal, .. } = self.node(bt, e)?
+                && owner == self.body.owner
+                && let Some(&sig_ty) = ck.closures.column::<2>().get(ordinal as usize)
+            {
+                self.body_slots(sig_ty, bodies, e)?;
+            }
+            if let Some(expr) = self.body_expr(bt, e)? {
+                for f in ck.env_fields_by::<blaze_typeck::Places>(expr) {
+                    let Some(t) = f.place_ty(ck) else { return self.refuse(Form::Malformed, e) };
+                    self.body_slots(t, bodies, e)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Body type `t`'s rows for the rule's [`Owner`]: the caller's type parameters its captures
+    /// hold (when `params`, [`Lower::captured_params`], each noted in `seen` too) for
+    /// [`Owner::body_params`], and its captures in the order its own slots lay them (grain.rs
+    /// `captured_slots`, lib.rs `closure_value`) for [`Owner::body_captures`].
+    fn note_body(&self, t: PTy, params: bool, one: &mut Vec<u32, A>, seen: &mut Vec<u32, A>, rows: &mut BodyRows<A>, e: ExprId) -> Result<(), Refusal> {
+        one.clear();
+        if params {
+            self.captured_params(t, e, one)?;
+        }
+        let (Ok(start), Ok(len)) = (u32::try_from(rows.held.len()), u32::try_from(one.len())) else { return self.refuse(Form::Bound, e) };
+        for &p in one.iter() {
+            if seen.scan_for(&p).is_none() {
+                seen.push(p);
+            }
+            rows.held.push(p);
+        }
+        rows.params.push((t, start, len));
+        let ck = self.ck;
+        let Ok(cstart) = u32::try_from(rows.caps.len()) else { return self.refuse(Form::Bound, e) };
+        if let Some(expr) = self.body_expr(t, e)? {
+            for f in ck.env_fields_by::<blaze_typeck::Places>(expr) {
+                let Some(ty) = f.place_ty(ck) else { return self.refuse(Form::Malformed, e) };
+                rows.caps.push(BodyCapture { ty, by_ref: f.how != blaze_typeck::CaptureKind::ByValue });
+            }
+        }
+        let Ok(cend) = u32::try_from(rows.caps.len()) else { return self.refuse(Form::Bound, e) };
+        rows.captures.push((t, cstart, cend - cstart));
+        Ok(())
+    }
+
     /// Each type parameter of the caller that body type `t` holds BY ITS CAPTURES, at any
     /// depth (a captured value's type, a captured closure's own captures), into `out`, no
     /// repeats. The Reference, "Closure types": a closure is `'static` only where its captured
@@ -2417,15 +2417,52 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
 /// The caller's type parameters each body type among a call's types holds by its captures
 /// ([`Lower::captured_params`]): `(body type, start, len)` into `held`.
+/// And each body type's captures in its slots' order: `(body type, start, len)` into `caps`.
+/// A view of [`BodyRows`].
 struct BodyParams<'s> {
     rows: &'s [(PTy, u32, u32)],
     held: &'s [u32],
+    cap_rows: &'s [(PTy, u32, u32)],
+    caps: &'s [BodyCapture],
 }
 
 impl<'s> BodyParams<'s> {
     fn of(&self, t: PTy) -> Option<&'s [u32]> {
         let &(_, start, len) = self.rows.iter().find(|r| r.0 == t)?;
         self.held.get(start as usize..start.checked_add(len)? as usize)
+    }
+
+    fn captures(&self, t: PTy) -> Option<&'s [BodyCapture]> {
+        let &(_, start, len) = self.cap_rows.iter().find(|r| r.0 == t)?;
+        self.caps.get(start as usize..start.checked_add(len)? as usize)
+    }
+}
+
+/// The rows of each body type among a call's types ([`Lower::note_body`]), which the rule's
+/// [`Owner`] answers [`Owner::body_params`] and [`Owner::body_captures`] from.
+pub(crate) struct BodyRows<A: Allocator> {
+    /// `(body type, start, len)` into `held`.
+    params: Vec<(PTy, u32, u32), A>,
+    held: Vec<u32, A>,
+    /// `(body type, start, len)` into `caps`.
+    captures: Vec<(PTy, u32, u32), A>,
+    caps: Vec<BodyCapture, A>,
+}
+
+impl<A: Allocator + Copy> BodyRows<A> {
+    fn new_in(alloc: A) -> Self {
+        BodyRows { params: Vec::new_in(alloc), held: Vec::new_in(alloc), captures: Vec::new_in(alloc), caps: Vec::new_in(alloc) }
+    }
+
+    fn clear(&mut self) {
+        self.params.clear();
+        self.held.clear();
+        self.captures.clear();
+        self.caps.clear();
+    }
+
+    fn view(&self) -> BodyParams<'_> {
+        BodyParams { rows: &self.params, held: &self.held, cap_rows: &self.captures, caps: &self.caps }
     }
 }
 

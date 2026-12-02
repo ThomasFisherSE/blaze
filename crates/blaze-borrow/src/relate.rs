@@ -88,6 +88,15 @@ pub struct ClosureSig<'c> {
     pub col: &'c [Region],
 }
 
+/// One capture of a body type of the caller ([`Owner::body_captures`]), as the body type's own
+/// slots lay it: a by-reference capture the reference's one slot first, then the slots of
+/// `ty`, the captured variable's type in the caller's table (`Cx::types`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyCapture {
+    pub ty: PTy,
+    pub by_ref: bool,
+}
+
 /// The caller: the body whose flow is being built.
 pub trait Owner {
     fn item(&self) -> ItemKey;
@@ -129,6 +138,11 @@ pub trait Owner {
     /// slot, so `body: 'r` asks `ρ_P: 'r` through this (rustc: a closure's outlives
     /// components are its upvar types).
     fn body_params(&self, body: PTy) -> Option<&[u32]>;
+    /// The captures of `body`, a body type of the caller, in the order its own slots lay them
+    /// ([`BodyCapture`]); the slots after the last capture's are the closure signature's its
+    /// owner binds, or the async block's output's. `None`: not given, and a components walk
+    /// reaching `body` is refused ([`Bad::BodyCapturesUnread`]).
+    fn body_captures(&self, body: PTy) -> Option<&[BodyCapture]>;
 }
 
 /// What the call rule reads and where it writes.
@@ -2223,6 +2237,47 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(false)
     }
 
+    /// `body: 'r` for `body`, a body type of the caller on the caller's slots: rustc's components
+    /// of a closure or a coroutine are its upvar types (`compute_components`), so each capture is
+    /// walked by its own type ([`Owner::body_captures`]): a by-reference capture's reference
+    /// slot outlives `'r`, then the captured type's components do. A captured trait object
+    /// thus gives only its object lifetime (`dyn Tr + 'o: 'r` iff `'o: 'r`), never the slots
+    /// its predicates' `for<..>` binds, which may hold a call's canonical placeholder
+    /// (`Constraints::dyn_placeholder`). The slots after the captures (the closure signature's
+    /// its owner binds, an async block's output) each outlive `'r`, as every own slot did.
+    fn body_components(&mut self, cur: Side<'c>, region: Reg, depth: u32) -> Result<(), Refused> {
+        let owner: &'c dyn Owner = self.owner;
+        let caps = owner.body_captures(cur.ty).ok_or(self.malformed(cur.ty, Bad::BodyCapturesUnread))?;
+        let own = self.fits(cur)?;
+        let mut rest = cur.slots;
+        let mut at = 0u32;
+        for cap in caps {
+            if cap.by_ref {
+                match self.slot(cur, at)? {
+                    RegAt::Known(Reg::Bound { .. }) => {}
+                    RegAt::Known(r) => self.outlives(cur.ty, r, region)?,
+                    RegAt::Unbound { param, .. } => return Err(self.malformed(cur.ty, Bad::Unconstrained { index: param })),
+                }
+                let one = SlotCount::new(1);
+                rest = rest.split(one).ok_or(self.malformed(cur.ty, Bad::ColumnLength { want: one, got: rest.len().unwrap_or(SlotCount::ZERO) }))?.1;
+                at += 1;
+            }
+            let n = self.tab(cur.slots).count(cap.ty).map_err(|u| self.count_err(u))?;
+            let (here, tail) = rest.split(n).ok_or(self.malformed(cur.ty, Bad::ColumnLength { want: n, got: rest.len().unwrap_or(SlotCount::ZERO) }))?;
+            self.components(Side { ty: cap.ty, slots: here }, region, depth + 1)?;
+            rest = tail;
+            at = at.checked_add(n.get()).ok_or(self.malformed(cur.ty, Bad::StepBound))?;
+        }
+        for k in at..own.get() {
+            match self.slot(cur, k)? {
+                RegAt::Known(Reg::Bound { .. }) => {}
+                RegAt::Known(r) => self.outlives(cur.ty, r, region)?,
+                RegAt::Unbound { param, .. } => return Err(self.malformed(cur.ty, Bad::Unconstrained { index: param })),
+            }
+        }
+        Ok(())
+    }
+
     fn components(&mut self, s: Side<'c>, region: Reg, depth: u32) -> Result<(), Refused> {
         let base_sp = self.comp_sp;
         let res = self.components_loop(s, region, depth, base_sp);
@@ -2305,6 +2360,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             let rho = owner.param(p).ok_or(self.malformed(cur.ty, Bad::NoParamOrigin { param: p }))?;
                             self.outlives(cur.ty, Reg::Origin(rho), region)?;
                         }
+                        self.body_components(cur, region, d)?;
+                        continue;
                     }
                     _ => {}
                 }

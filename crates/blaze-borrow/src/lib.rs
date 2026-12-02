@@ -50,7 +50,7 @@ pub use inst::{
     Arg, Ask, Callee, Clause, ClauseIn, EnvId, Envs, GenericArgs, ImplHead, ImplValue, Inst, Late, NotSelected, RpititTarget, Selected,
     Selection, SelfShape, Side, Sig, Slots, Typed, ValueKind, instantiate, instantiate_into, split_fn_col, split_fn_col_into,
 };
-pub use relate::{ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
+pub use relate::{BodyCapture, ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
 pub use sink::FlowConstraints;
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
@@ -131,6 +131,9 @@ pub enum Bad {
     /// A body type of the caller (a closure, an async block's future) whose captures' type
     /// parameters the caller did not give ([`crate::relate::Owner::body_params`]).
     BodyParamsUnread,
+    /// A body type of the caller whose captures the caller did not give
+    /// ([`crate::relate::Owner::body_captures`]).
+    BodyCapturesUnread,
     /// A selected impl with no `type` value where one was asked.
     NoValue,
     /// A node the rule expected of another kind (a clause's trait reference not an `ExTrait`).
