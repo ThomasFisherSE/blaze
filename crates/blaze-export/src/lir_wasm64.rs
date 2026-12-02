@@ -2471,6 +2471,7 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
                     | b"llvm.aarch64.dmb"
                     | b"llvm.aarch64.dsb"
                     | b"llvm.aarch64.hint"
+                    | b"llvm.x86.sse2.pause"
                     | b"blaze.prefetch.r1"
                     | b"blaze.prefetch.w1"
                     | b"llvm.prefetch"

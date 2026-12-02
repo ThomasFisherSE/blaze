@@ -478,3 +478,76 @@ fn routines_are_called_through_their_words() {
     f(dst.as_mut_ptr(), src.as_ptr());
     assert_eq!(dst, src);
 }
+
+/// `f(a) = { <name>(<imm>); a }`: `llvm.x86.sse2.pause` takes no operand, an aarch64 barrier
+/// its immediate.
+fn hinting(name: &str, imm: Option<u64>) -> Func<Global> {
+    one(&[Ty::I64], Ty::I64, |b, v| {
+        let params: &[blaze_lir::builder::Param] = match imm {
+            Some(_) => &[blaze_lir::builder::Param::of(Ty::I32)],
+            None => &[],
+        };
+        let sig = b.sig(blaze_lir::func::Conv::C, blaze_lir::builder::Variadic::No, params, &[]);
+        let id = b.intrinsic(name, sig);
+        match imm {
+            Some(imm) => {
+                let imm = b.iconst(Ty::I32, u128::from(imm));
+                b.target_intrinsic(id, &[imm]);
+            }
+            None => {
+                b.target_intrinsic(id, &[]);
+            }
+        }
+        v[0]
+    })
+}
+
+/// The code `func` emits for `isa`, or the emitter's refusal.
+fn code_for(func: &Func<Global>, isa: Isa) -> Result<Vec<u8>, crate::record::RecordEmitError> {
+    let alloc = Alloc::global();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let (record, _, _) = emit_record_up_to(verified, &NoNames, &RoutinePlaces::NONE, isa, BULK_INLINE_MOST, alloc)?;
+    let sealed = record.seal().expect("the record seals");
+    let mut bytes = AVec::new_in(alloc);
+    sealed.encode(&mut bytes);
+    Ok(CodeView::read(&bytes).expect("the record reads back").code().to_vec())
+}
+
+/// core's `hint::spin_loop` on x86-64 is stdarch's `_mm_pause`, `llvm.x86.sse2.pause`: the
+/// x86-64 Reference tier emits it as `pause` (`F3 90`) and the function runs and agrees with
+/// the evaluator, which gives it no effect. Each architecture refuses the other's hint by
+/// name. Control: with pass_x64's `Op::TargetIntrinsic` arm refusing every name (as before
+/// it), `code_for` here is `Err` and the first `expect` fails.
+#[test]
+fn spin_loop_pause_runs_and_other_architectures_hints_are_refused() {
+    let pause = hinting("llvm.x86.sse2.pause", None);
+    let code = code_for(&pause, X64).expect("x86-64 lowers `pause`");
+    assert!(code.windows(2).any(|w| w == [0xf3, 0x90]), "no `pause` in {code:02x?}");
+    for a in [0, 7, u64::MAX] {
+        agrees(&pause, &[u128::from(a)]);
+    }
+    let arm64 = Isa { arch: Arch::Arm64, lse: true, os: Os::Linux };
+    let refused = code_for(&pause, arm64).expect_err("aarch64 has no `pause`");
+    assert!(
+        matches!(
+            refused,
+            crate::record::RecordEmitError::Emit(crate::EmitError::Unsupported {
+                op: Op::TargetIntrinsic,
+                why: "a target intrinsic blaze has no aarch64 encoding for",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let isb = hinting("llvm.aarch64.isb", Some(15));
+    let refused = code_for(&isb, X64).expect_err("x86-64 has no `isb`");
+    assert!(
+        matches!(
+            refused,
+            crate::record::RecordEmitError::Emit(crate::EmitError::Unsupported { op: Op::TargetIntrinsic, why, .. })
+                if why.starts_with("a target intrinsic blaze has no x86-64 encoding for")
+        ),
+        "{refused:?}"
+    );
+    println!("pause at {:?} of {} bytes", code.windows(2).position(|w| w == [0xf3, 0x90]), code.len());
+}

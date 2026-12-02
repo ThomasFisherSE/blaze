@@ -3962,7 +3962,8 @@ mod tests {
 
     /// Strips ONLY no-effect `TargetIntrinsic("blaze.prefetch.r1", _)` instructions from a verified
     /// function so the `emit_prefetch: true` output can also be executed directly in `eval::run_in`
-    /// (whose `eval/target.rs` only whitelists `llvm.aarch64.{isb,dmb,dsb,hint}`).
+    /// (whose `eval/target.rs` only whitelists `llvm.aarch64.{isb,dmb,dsb,hint}` and
+    /// `llvm.x86.sse2.pause`).
     fn strip_prefetch_intrinsics(view: View<'_>) -> Func<TestHeap> {
         let mut func = view.to_func_in(TestHeap);
         clear_code_columns(&mut func);

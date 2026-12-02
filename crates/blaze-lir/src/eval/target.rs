@@ -1,12 +1,13 @@
 //! `target_intrinsic` in the reference evaluator (THREADS.md D1).
 //!
-//! The four target intrinsics blaze builds (blaze-build `intrinsics::target::Target`, the one
-//! home of the set; blaze-lir sits below blaze-build and cannot name it, so the names are
-//! listed here and blaze-build's test runs this evaluator on what it builds) are the aarch64
-//! barriers and hints: `isb`, `dmb`, `dsb` and `hint`. They order or pace the processor and
-//! have no meaning in the evaluator's single-threaded abstract machine: each tier must equal
-//! the evaluator in observable results, and none of the four changes a value or a byte of
-//! memory. So each runs as no effect. Any other name is refused, never guessed.
+//! The five barrier and hint intrinsics blaze builds (blaze-build `intrinsics::target::Target`,
+//! the one home of the set; blaze-lir sits below blaze-build and cannot name it, so the names
+//! are listed here and blaze-build's test runs this evaluator on what it builds) are the
+//! aarch64 barriers and hints `isb`, `dmb`, `dsb` and `hint`, and x86-64's spin-loop hint
+//! `pause`. They order or pace the processor and have no meaning in the evaluator's
+//! single-threaded abstract machine: each tier must equal the evaluator in observable results,
+//! and none of the five changes a value or a byte of memory. So each runs as no effect. Any
+//! other name is refused, never guessed.
 
 use core::alloc::Allocator;
 
@@ -17,8 +18,9 @@ use crate::Op;
 mod tests;
 
 /// The link names the evaluator runs as no effect: blaze-build `Target::link_name` of each of
-/// `ALL`.
-pub(super) const NO_EFFECT: [&[u8]; 4] = [b"llvm.aarch64.isb", b"llvm.aarch64.dmb", b"llvm.aarch64.dsb", b"llvm.aarch64.hint"];
+/// `ALL` and of `Target::X86Pause`.
+pub(super) const NO_EFFECT: [&[u8]; 5] =
+    [b"llvm.aarch64.isb", b"llvm.aarch64.dmb", b"llvm.aarch64.dsb", b"llvm.aarch64.hint", b"llvm.x86.sse2.pause"];
 
 /// Reflected IEEE 802.3 CRC-32 polynomial (`crc32b`/`crc32x`).
 const CRC32_IEEE_POLY: u32 = 0xEDB8_8320;
@@ -91,7 +93,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
         Err(EvalError::Unsupported {
             inst,
             op: Op::TargetIntrinsic,
-            what: "a target intrinsic other than `llvm.aarch64.{isb,dmb,dsb,hint}` (the instruction's row names it)",
+            what: "a target intrinsic other than `llvm.aarch64.{isb,dmb,dsb,hint}` and `llvm.x86.sse2.pause` (the instruction's row names it)",
         })
     }
 }
