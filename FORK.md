@@ -236,25 +236,29 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/script-git-common-cell` (on `script-git-worktree`) | A linked worktree's reads of the shared git folder had no cell, so the script ran again on every command. | yes | 4 new tests, a simulation with plant controls |
 | `patch/fact-shim-optout` (on `script-host-tools-optout`) | The native fact shim ignored the opt-out; both routes now take the pkg-config decision from one function. | **no**: extends the opt-out | shim tests |
 | `patch/script-link-probe-host` (on `fact-shim-optout`, with `script-link-probe` merged in) | `BLAZE_SANDBOX=off:ld` answers a link probe from this machine's libraries. | **no**: extends the opt-out | `blaze-proc-macro` 17, `blaze-build-script` 13 |
+| `patch/uring-ring-sizing` (from `fork-base`) | Rings sized 512/1024 so the kernel needs two order-3 blocks, not an order-7 and an order-6; the ENOMEM message names the real cause; ring counters in `--stats`. | yes | `uring::tests` 49 (short `TMPDIR`) |
+| `patch/uring-driver-per-root` (from `fork-base`) | One driver ring per root instead of one per `Io::beside`/`Fs::home` call; the proc-macro runner's panic on a refused ring is a typed error. | yes | `io/tests.rs`; a simulation of a refused second tree, with a planted bug |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
 
-**blaze can fail to start with "io_uring_setup failed with ENOMEM".** This is intermittent:
-the same `check --workers 3` has both failed and passed minutes apart. blaze-core `uring.rs`
-makes one SQPOLL ring per driver (`ENTRIES` 4096, `COMPLETIONS` 16384). Each needs roughly
-256–512 KiB of physically contiguous memory.
+**io_uring rings and memory (fixed by `patch/uring-ring-sizing` and `patch/uring-driver-per-root`).**
+Before them, blaze could fail with "io_uring_setup failed with ENOMEM", at start or mid-run
+(once as a panic of the proc-macro runner after 45 s).
 
-- **The cause is most likely memory fragmentation, not `RLIMIT_MEMLOCK`.** On kernel 7.3 a raw
-  `io_uring_setup` probe (`fork/tools/uringprobe`, run with `4096 16384 138`) made 64 such rings under the
-  8 MiB memlock limit. While `check` was failing, `/proc/buddyinfo` showed no free blocks of
-  1 MiB or more, and `compact_fail` was about half of `compact_stall`. An earlier reading
-  that "memlock allows about 5 rings" was taken under the same memory pressure and was wrong.
-- blaze's message suggests raising memlock. That doesn't apply on kernels from 5.12 on.
-- **What to do:** retry, or free memory or compact it (`echo 1 > /proc/sys/vm/compact_memory`, as
-  root). Fewer workers means fewer rings, so `--workers 3` fails less often than 4.
-- **A blaze-side fix is upstream's call:** smaller rings, or naming fragmentation in the
-  error. Retrying quietly would break its "no fallback" rule.
+- **Cause (Linux 7.3 sources):** the kernel allocates a ring's rings and its submission entries
+  each as one block of physically contiguous pages. blaze's 4096/16384 ring asked for an order-7
+  (512 KiB) and an order-6 (256 KiB) block. Above order 3 the page allocator compacts once and
+  gives up. Memory being cut into pieces refused it, not memlock: `RLIMIT_MEMLOCK` is not charged
+  for rings from 5.12. On this host, old-size rings failed in 43 of 479 samples over 2 hours;
+  new-size rings failed in none.
+- **Now:** rings are 512/1024, two order-3 (32 KiB) blocks, which fail only when memory is
+  gone. A command opens 2–5 driver rings, not 7–18. A refused driver in the proc-macro runner
+  is a typed error. An ENOMEM message names the blocks and `memory.max`.
+- `--workers 3` no longer matters for this, and retrying or compacting memory is not needed.
+- Still open: several native build-script and fetch sites create a ring each, and one cleanup
+  path skips quietly when its ring cannot be made.
+- blaze-core's socket tests need a short `TMPDIR` (a Unix socket path is at most 108 bytes).
 
 **`std::env::consts::ARCH` does not build under blaze on any target.** `STD_ENV_ARCH` is
 not carried (see the comment above `STD_SCRIPT_CFG`). The fixture uses
