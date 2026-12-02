@@ -15,8 +15,10 @@
 //! - GNU names: a short name ends with `/`; the member named `//` holds the long names, each
 //!   ended by `/\n`, and a member named `/<decimal>` takes its name at that offset of the table;
 //! - symbol indexes (`/`, `/SYM64/` in GNU; `__.SYMDEF`, `__.SYMDEF SORTED`, `__.SYMDEF_64`,
-//!   `__.SYMDEF_64 SORTED` in BSD) are skipped and never trusted: resolution indexes the members'
-//!   own symbol tables (piece W2).
+//!   `__.SYMDEF_64 SORTED` in BSD) are skipped by [`read`] and never trusted by resolution, which
+//!   indexes the members' own symbol tables (piece W2). [`symbol_index`] reads the GNU index for
+//!   the one question it answers: which names a linker would pull a member for (GNU ld and lld
+//!   pull members by it, and refuse an archive of members without one).
 //!
 //! Members come out in archive order, which is the order resolution walks them.
 
@@ -135,6 +137,82 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Archive<'a>, ArErro
         members.try_push(Member { name, offset: at32, bytes: body }).map_err(|_| ArError::Alloc)?;
     }
     Ok(Archive { members })
+}
+
+/// What an archive's symbol index says a linker can pull from it.
+pub enum Index<'a> {
+    /// The names the GNU index (`/`, or `/SYM64/`) lists, sorted, each once.
+    Listed(AVec<'a, &'a [u8]>),
+    /// No member at all (glibc 2.34's `libpthread.a` is the global header alone): nothing is
+    /// defined, and a linker takes it.
+    Empty,
+    /// Members and no index: GNU ld and lld refuse the archive ("archive has no index; run
+    /// ranlib to add one").
+    Missing,
+}
+
+impl Index<'_> {
+    /// Whether a linker can pull a member of the archive for `name`.
+    pub fn defines(&self, name: &[u8]) -> bool {
+        match self {
+            Index::Listed(names) => names.binary_search(&name).is_ok(),
+            Index::Empty | Index::Missing => false,
+        }
+    }
+}
+
+/// The archive's GNU symbol index, read in place: the first member, `/` (32-bit big-endian
+/// count and offsets) or `/SYM64/` (64-bit), then the names, each ended by a NUL (the System V
+/// form GNU `ar` writes; ar(5)). A BSD index (`__.SYMDEF ..`) is refused by name; the offsets
+/// are not read.
+pub fn symbol_index<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Index<'a>, ArError> {
+    if bytes.starts_with(THIN_HEADER) {
+        return Err(ArError::Thin);
+    }
+    if !bytes.starts_with(GLOBAL_HEADER) {
+        return Err(ArError::NotAnArchive);
+    }
+    let at = GLOBAL_HEADER.len();
+    if bytes.len() == at {
+        return Ok(Index::Empty);
+    }
+    let at32 = offset32(at);
+    let header = bytes.get(at..at + HEADER_LEN).ok_or(ArError::Truncated { at: at32 })?;
+    if &header[58..60] != FMAG {
+        return Err(ArError::Header { at: at32, why: "ar_fmag is not \"`\\n\"" });
+    }
+    let size = decimal(&header[48..58]).ok_or(ArError::Header { at: at32, why: "ar_size is not a decimal number" })?;
+    let data = bytes.get(at + HEADER_LEN..).and_then(|rest| rest.get(..size)).ok_or(ArError::Truncated { at: at32 })?;
+    let raw = trim_end(&header[0..16], b' ');
+    let word = match raw {
+        b"/" => 4,
+        b"/SYM64/" => 8,
+        raw if raw.starts_with(b"__.SYMDEF") || raw.starts_with(b"#1/__.SYMDEF") => {
+            return Err(ArError::Header { at: at32, why: "a BSD symbol index (`__.SYMDEF`), which is not read" });
+        }
+        _ => return Ok(Index::Missing),
+    };
+    let bad = ArError::Header { at: at32, why: "a GNU symbol index whose count, offsets or names run past its member" };
+    let number = |at: usize| -> Option<usize> {
+        let field = data.get(at..at + word)?;
+        let mut value: u64 = 0;
+        for &b in field {
+            value = (value << 8) | u64::from(b);
+        }
+        usize::try_from(value).ok()
+    };
+    let count = number(0).ok_or(bad)?;
+    let names_at = count.checked_add(1).and_then(|n| n.checked_mul(word)).ok_or(bad)?;
+    let mut names = data.get(names_at..).ok_or(bad)?;
+    let mut listed: AVec<'a, &'a [u8]> = Vec::try_with_capacity_in(count, alloc).map_err(|_| ArError::Alloc)?;
+    for _ in 0..count {
+        let end = names.iter().position(|&b| b == 0).ok_or(bad)?;
+        listed.try_push(&names[..end]).map_err(|_| ArError::Alloc)?;
+        names = &names[end + 1..];
+    }
+    listed.sort_unstable();
+    listed.dedup();
+    Ok(Index::Listed(listed))
 }
 
 /// `at` as a 32-bit offset: the archive was checked to be under 4 GiB, so every offset in it

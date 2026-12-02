@@ -5,10 +5,12 @@
 //!
 //! | module | what |
 //! |---|---|
-//! | [`ar`] | `ar` archives, BSD (`#1/len` names) and GNU (`//` long-name table) forms; symbol indexes skipped, thin archives refused |
+//! | [`ar`] | `ar` archives, BSD (`#1/len` names) and GNU (`//` long-name table) forms; symbol indexes skipped by the member reader and read alone by [`ar::symbol_index`], thin archives refused |
 //! | [`object`] | the one object model both formats are read into, and [`object::read`], which dispatches by the platform and the magic |
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
 //! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
+//! | [`elf_dyn`] | ELF64 little-endian `ET_DYN` shared libraries: `DT_SONAME`, `DT_NEEDED`, and the names a plain reference binds to (default symbol versions) |
+//! | [`ld_script`] | the GNU linker scripts that stand for a library (`GROUP`, `INPUT`, `AS_NEEDED`): glibc's `libc.so`, `libm.so` |
 //!
 //! Sans-IO: bytes in, tables out, every name and section's bytes borrowed from the input in place.
 //! Every offset is bounds-checked before a read; a form the readers do not handle is refused by
@@ -25,8 +27,10 @@
 pub mod ar;
 pub mod descriptor;
 pub mod elf;
+pub mod elf_dyn;
 pub mod image;
 pub mod layout;
+pub mod ld_script;
 pub mod libraries;
 pub mod macho;
 pub mod object;
