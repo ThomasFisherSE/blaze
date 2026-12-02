@@ -9,10 +9,10 @@
 //! default triple string is `arm64-apple-darwin23.6.0`, the release builder's).
 //!
 //! Expected from `lanecheck.sh blaze-build-script test fact_pins`:
-//! `test blaze-build-script: exit 0; 4 passed, 0 failed`.
+//! `test blaze-build-script: exit 0; 6 passed, 0 failed`.
 
 use crate::{
-    fact_pins::{AppleUserland, CLANG_GUEST_DIR, FactPinsError, UserlandError, apple_userland, fact_pins, linux_fact_pins},
+    fact_pins::{AppleUserland, CLANG_GUEST_DIR, FactPinsError, UserlandError, apple_userland, fact_pins, is_pinned_linux, linux_fact_pins},
     facts::{FactRefused, answer, question},
 };
 use blaze_pins::CLANG_JSON as PIN;
@@ -98,7 +98,23 @@ fn linux_fact_pins_answers_clang_and_pkg_config_and_refuses_sw_vers() {
     let sw = question("sw_vers", &["-productVersion"]).expect("a fact");
     assert_eq!(answer(&sw, &pins, alloc), Err(FactRefused::NoAppleUserland));
     assert_eq!(
-        linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
-        Some(FactPinsError::NoTriple { target: "x86_64-unknown-linux-gnu" })
+        linux_fact_pins(PIN, "riscv64gc-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
+        Some(FactPinsError::NoTriple { target: "riscv64gc-unknown-linux-gnu" })
     );
+}
+
+/// x86-64 Linux has the derived facts' pins as aarch64 Linux does: its clang's default triple,
+/// and the host list the command's spawn setting asks names it.
+#[test]
+fn x86_64_linux_has_fact_pins() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let owned = linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).expect("x86-64 linux pins");
+    assert_eq!(
+        owned.clang_version_text.as_str(),
+        "clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin\n"
+    );
+    for host in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        assert!(is_pinned_linux(host), "{host}");
+    }
+    assert!(!is_pinned_linux("aarch64-apple-darwin"));
 }
