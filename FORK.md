@@ -164,8 +164,11 @@ the patch that answers each:
 
 Each is a known stop between today and a large Bevy workspace building and running.
 
-1. **`libudev-sys`'s link probe.** Its build script links a snippet with `-l udev` to see whether
-   a symbol exists; blaze answers compile probes but not link probes.
+1. **Build scripts need `BLAZE_SANDBOX=off:pkg-config,ld`.** With both, no build script is
+   stopped and scripts are kept between runs. Open: switching the opt-out from on to off once
+   stopped the whole command with an engine error in Bodies (`engine_bodies.rs` `groups`); C
+   compile-and-link probes are not answered; whether the C crates' records hold linker-usable
+   outputs was not confirmed.
 2. **Proc-macro span positions.** `bsn!` asks `Span::call_site()` for its file, line and column,
    and blaze refuses. Since `patch/macro-module-failure-blocks-callers`, one refused macro call
    in a dependency blocks everything downstream of it.
@@ -227,6 +230,12 @@ three `blaze-cli` tests; `blaze-ladder` `front2_local_inner_hygiene` (does not c
 | `patch/consteval-pointer-values` (from `fork-base`) | A fn item cast to a raw pointer in a constant (`static FN: AtomicPtr<()> = AtomicPtr::new(f as *mut ())`, memchr's dispatch) was refused as "a pointer used as an integer". It is now one relocated word. | yes | `blaze-consteval` `tests/pointer_values.rs` |
 | `patch/code-record-revert-reuse` (from `fork-base`) | A program's root named only the last run's code, so a cleanup sweep deleted an earlier text's records and reverting an edit compiled again. The root now keeps 7 earlier generations. | yes | `store/reach_tests.rs` (simulation, with a planted bug) |
 | `patch/consteval-simd-lanes` (on `consteval-simd-splat`) | Const eval of `simd_extract`/`insert`, lane arithmetic, comparisons and `simd_bitmask`. | yes | `blaze-consteval` `tests/simd_lanes.rs` |
+| `patch/proc-macro-tests-local-inner` (from `fork-base`) | `blaze-proc-macro`'s lib tests did not compile at the base (`local_inner` missing at `server.rs:1167`). | yes (upstream main has it) | the tests compile |
+| `patch/elf-shared-reader` (from `fork-base`) | `blaze-native` reads a shared library's dynamic symbols, a linker script and an archive's symbol index. | yes | `blaze-native` 34 |
+| `patch/script-link-probe` (on `elf-shared-reader`) | A build script's rustc compile-and-link probe (`-l udev`, does the symbol exist) was `CannotAnswerYet`. Decided in the sandbox, resolving the link as GNU ld does. The snippet is read by a narrow text grammar; C link probes are not covered. | yes | `blaze-build-script` lib 165 |
+| `patch/script-git-common-cell` (on `script-git-worktree`) | A linked worktree's reads of the shared git folder had no cell, so the script ran again on every command. | yes | 4 new tests, a simulation with plant controls |
+| `patch/fact-shim-optout` (on `script-host-tools-optout`) | The native fact shim ignored the opt-out; both routes now take the pkg-config decision from one function. | **no**: extends the opt-out | shim tests |
+| `patch/script-link-probe-host` (on `fact-shim-optout`, with `script-link-probe` merged in) | `BLAZE_SANDBOX=off:ld` answers a link probe from this machine's libraries. | **no**: extends the opt-out | `blaze-proc-macro` 17, `blaze-build-script` 13 |
 | `main` only: the `fork:` commits | Fork bookkeeping: this file, `fork/`, the AGENTS.md line. **Never propose.** | no | `rules check` |
 
 ## Host notes (this desktop)
