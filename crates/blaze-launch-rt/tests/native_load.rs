@@ -145,7 +145,7 @@ fn lib_system() -> Linked<'static> {
 fn image() -> Image<'static> {
     let a = alloc();
     let mut regions: AVec<'static, Placed> = Vec::new_in(a);
-    let rows: [(Region, u64, u64, u8); 12] = [
+    let rows: [(Region, u64, u64, u8); 13] = [
         (Region::Text, START, 12, 2),
         (Region::Const, START + 12, 0, 0),
         (Region::EhFrame, START + 12, 0, 3),
@@ -154,6 +154,7 @@ fn image() -> Image<'static> {
         (Region::Data, DATA_AT, 48, 3),
         (Region::Words, WORDS_AT, 8, 3),
         (Region::Inits, INITS_AT, 8, 3),
+        (Region::Finis, ZERO_AT, 0, 3),
         (Region::ThreadVars, ZERO_AT, 0, 3),
         (Region::ThreadData, ZERO_AT, 0, 0),
         (Region::ThreadZero, ZERO_AT, 0, 0),

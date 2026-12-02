@@ -807,7 +807,7 @@ fn linux_native_image(
     };
 
     let mut regions: AVec<'static, NativePlaced> = Vec::new_in(alloc);
-    let rows: [(Region, u64, u64, u8); 12] = [
+    let rows: [(Region, u64, u64, u8); 13] = [
         (Region::Text, 0x1_0000, 8, 2),
         (Region::Const, 0x1_0008, 0, 0),
         (Region::EhFrame, 0x1_0008, 32, 3),
@@ -816,6 +816,7 @@ fn linux_native_image(
         (Region::Data, 0x3_0000, 0x68, 3),
         (Region::Words, 0x3_0068, 8, 3),
         (Region::Inits, 0x3_0070, 8, 3),
+        (Region::Finis, 0x3_0078, 0, 3),
         (Region::ThreadVars, 0x3_0078, 0, 3),
         (Region::ThreadData, if with_tls { tdata_at } else { 0x3_0078 }, tdata_len, tls_align_log2),
         (Region::ThreadZero, tbss_at, tbss_len, tls_align_log2),

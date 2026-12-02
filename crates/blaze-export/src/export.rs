@@ -6,7 +6,6 @@ use core::fmt;
 
 use blaze_code::record::{Arch, Symbol};
 use blaze_native::Platform as NativePlatform;
-use blaze_native::image::Region as NativeRegion;
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::eh_out::{Outside, eh_room_with, eh_sections_with};
@@ -172,15 +171,15 @@ pub fn export_par<'a, R: ExportRunner>(
         Platform::MacosArm64 => (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64),
         Platform::LinuxArm64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
-            let has_inits = natives.as_ref().is_some_and(|(image, _)| image.region(NativeRegion::Inits).is_some_and(|r| r.len > 0));
-            let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for(Arch::Arm64, libs, has_inits), elf::arm64_tls_root(root_off).map_err(ExportError::Native)?)
+            let image = natives.as_ref().map(|(image, _)| *image);
+            let root_off = elf::tls_root_offset(image).map_err(ExportError::Native)?;
+            (elf::plan_for(Arch::Arm64, libs, image), elf::arm64_tls_root(root_off).map_err(ExportError::Native)?)
         }
         Platform::LinuxX86_64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
-            let has_inits = natives.as_ref().is_some_and(|(image, _)| image.region(NativeRegion::Inits).is_some_and(|r| r.len > 0));
-            let root = elf::x64_tls_root(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for(Arch::X86_64, libs, has_inits), root)
+            let image = natives.as_ref().map(|(image, _)| *image);
+            let root = elf::x64_tls_root(image).map_err(ExportError::Native)?;
+            (elf::plan_for(Arch::X86_64, libs, image), root)
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };

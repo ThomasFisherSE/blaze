@@ -46,8 +46,9 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// descriptor, the unwind index's form). The program's native library record (NATIVE.md 3.1,
 /// W7) folds it into its key; bump it with any change to an image's bytes. 2: the linker's own
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
-/// 3: x86-64 objects are laid; `.init_array.N` sections run in priority order.
-pub const LAYOUT_VERSION: u32 = 3;
+/// 3: x86-64 objects are laid; `.init_array.N` sections run in priority order. 4: ELF term
+/// pointers (`.fini_array`) are laid in the `Finis` region.
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// The page and header room of one platform's images (NATIVE.md W3: macOS 0x4000, 0x4000;
 /// Linux 0x10000, 0x10000 on both architectures), made only by [`Layout::of`], so a layout is
@@ -284,9 +285,9 @@ fn push<T>(v: &mut AVec<'_, T>, value: T) -> Result<(), Full> {
     v.try_push(value).map_err(|_| Full)
 }
 
-const REGIONS: [Region; 12] = [
+const REGIONS: [Region; 13] = [
     Region::Text, Region::Const, Region::EhFrame, Region::UnwindInfo, Region::Got, Region::Data,
-    Region::Words, Region::Inits, Region::ThreadVars, Region::ThreadData, Region::ThreadZero, Region::Zero,
+    Region::Words, Region::Inits, Region::Finis, Region::ThreadVars, Region::ThreadData, Region::ThreadZero, Region::Zero,
 ];
 
 fn ri(region: Region) -> usize {
@@ -299,10 +300,11 @@ fn ri(region: Region) -> usize {
         Region::Data => 5,
         Region::Words => 6,
         Region::Inits => 7,
-        Region::ThreadVars => 8,
-        Region::ThreadData => 9,
-        Region::ThreadZero => 10,
-        Region::Zero => 11,
+        Region::Finis => 8,
+        Region::ThreadVars => 9,
+        Region::ThreadData => 10,
+        Region::ThreadZero => 11,
+        Region::Zero => 12,
     }
 }
 
@@ -429,13 +431,15 @@ fn page_field(kind: RelocKind, insn: u32, place: u64, to: u64) -> Result<u32, Re
     lo12(insn, to, scale_log2).ok_or(Reach::Misaligned { to, scale_log2 })
 }
 
-/// The order an initializer section's pointers run in, lowest first, as lld's `getPriority`:
-/// `.init_array.N` (GCC's `constructor(N)`, clang's `.init_array.N`, zero-padded or not) runs
-/// at `N`; any other name (`.init_array`, Mach-O's `__mod_init_func`) at 65536, after every
-/// prioritized one. Equal priorities keep the inputs' order.
-fn init_priority(name: &[u8]) -> u32 {
+/// The place of an initializer or term pointer section in its array, lowest first, as lld's
+/// `getPriority`: `.init_array.N` and `.fini_array.N` (GCC's `constructor(N)` and
+/// `destructor(N)`, zero-padded or not) at `N`; any other name (`.init_array`, `.fini_array`,
+/// Mach-O's `__mod_init_func`) at 65536, after every prioritized one. Equal priorities keep the
+/// inputs' order. The loader runs `.fini_array` last first, so a term function of a lower `N`
+/// runs later, as GCC documents for `destructor(N)`.
+fn array_priority(name: &[u8]) -> u32 {
     const DEFAULT: u32 = 65536;
-    let Some(digits) = name.strip_prefix(b".init_array.") else { return DEFAULT };
+    let Some(digits) = name.strip_prefix(b".init_array.").or_else(|| name.strip_prefix(b".fini_array.")) else { return DEFAULT };
     if digits.is_empty() || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
         return DEFAULT;
     }
@@ -505,7 +509,7 @@ struct Lay<'p, 'a> {
     veneers: AVec<'a, u64>,
     commons: AVec<'a, (u32, u64)>,
     /// (at, len, align_log2) per region, in `REGIONS` order.
-    regions: [(u64, u64, u8); 12],
+    regions: [(u64, u64, u8); REGIONS.len()],
     stubs_at: u64,
     veneers_at: u64,
     words_at: u64,
@@ -575,7 +579,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                     SectionKind::ThreadVars => Class::Lay(Region::ThreadVars),
                     SectionKind::InitPointers => Class::Lay(Region::Inits),
                     SectionKind::TermPointers if sec.size == 0 => Class::Skip,
-                    SectionKind::TermPointers => return Err(LayoutError::TermFunctions { from: self.origin(o as u32) }),
+                    // ELF: the image's own `.fini_array`, which the loader runs. Mach-O: dyld
+                    // runs no `__mod_term_func`, so nothing would.
+                    SectionKind::TermPointers => match self.platform {
+                        Platform::LinuxArm64 | Platform::LinuxX86_64 => Class::Lay(Region::Finis),
+                        Platform::MacosArm64 => return Err(LayoutError::TermFunctions { from: self.origin(o as u32) }),
+                    },
                     SectionKind::EhFrame => Class::EhFrame,
                     // Its rows are read from `Object::unwind`.
                     SectionKind::CompactUnwind | SectionKind::Skip => Class::Skip,
@@ -583,9 +592,10 @@ impl<'p, 'a> Lay<'p, 'a> {
                         return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
                     }
                 };
-                // Initializer pointers are 8-byte cells laid back to back (Image::inits counts
-                // them): a size or alignment that breaks that is refused by the section's name.
-                if class == Class::Lay(Region::Inits) && (sec.size % 8 != 0 || sec.align_log2 > 3) {
+                // Initializer and term pointers are 8-byte cells laid back to back (Image::inits
+                // counts them; `DT_FINI_ARRAYSZ` is the Finis length): a size or alignment that
+                // breaks that is refused by the section's name.
+                if matches!(class, Class::Lay(Region::Inits | Region::Finis)) && (sec.size % 8 != 0 || sec.align_log2 > 3) {
                     return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
                 }
                 push(&mut self.secs, Sec { class, at: NOT_PLACED })?;
@@ -992,7 +1002,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let plan = self.plan;
         let mut most = match region {
             Region::Text | Region::UnwindInfo => 2,
-            Region::Got | Region::Data | Region::Words | Region::Inits | Region::ThreadVars => 3,
+            Region::Got | Region::Data | Region::Words | Region::Inits | Region::Finis | Region::ThreadVars => 3,
             _ => 0,
         };
         for (o, pulled) in plan.objects.iter().enumerate() {
@@ -1013,8 +1023,8 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
-    /// Sections keep (pull order, section order), except initializer pointers, which run in
-    /// [`init_priority`] order first.
+    /// Sections keep (pull order, section order), except initializer and term pointers, which
+    /// are laid in [`array_priority`] order first.
     fn place(&mut self, region: Region, at: u64) -> Result<u64, Full> {
         let log2 = self.regions[ri(region)].2.max(self.region_align(region));
         let start = align(at, log2);
@@ -1024,7 +1034,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
                 if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
-                    let priority = if region == Region::Inits { init_priority(sec.name) } else { 0 };
+                    let priority = if matches!(region, Region::Inits | Region::Finis) { array_priority(sec.name) } else { 0 };
                     push(&mut order, (priority, o as u32, s as u32))?;
                 }
             }
@@ -1368,7 +1378,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let insn = |me: &Self| me.get32(place);
         match r.kind {
             RelocKind::Abs64 => {
-                if !matches!(sec.class, Class::Lay(Region::Data | Region::Inits | Region::ThreadVars | Region::ThreadData)) {
+                if !matches!(sec.class, Class::Lay(Region::Data | Region::Inits | Region::Finis | Region::ThreadVars | Region::ThreadData)) {
                     return Err(refuse_section);
                 }
                 let (t, name) = self.target(o, r.to, r.addend)?;
@@ -1682,7 +1692,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         cell_at: Vec::new_in(alloc),
         veneers: Vec::new_in(alloc),
         commons: Vec::new_in(alloc),
-        regions: [(0, 0, 0); 12],
+        regions: [(0, 0, 0); REGIONS.len()],
         stubs_at: 0,
         veneers_at: 0,
         words_at: 0,
@@ -1745,6 +1755,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     at = me.place(Region::Inits, at)?;
     let inits_at = me.region_at(Region::Inits);
     let inits = me.regions[ri(Region::Inits)].1 / 8;
+    at = me.place(Region::Finis, at)?;
     at = me.place(Region::ThreadVars, at)?;
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
     let tls_log2 = me.region_align(Region::ThreadData).max(me.region_align(Region::ThreadZero));

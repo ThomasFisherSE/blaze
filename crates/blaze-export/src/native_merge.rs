@@ -238,9 +238,10 @@ pub(crate) struct ElfTls {
     pub align: u64,
 }
 
-/// Native `DT_INIT_ARRAY` metadata on ELF (when `Region::Inits` is non-empty).
+/// A native pointer array on ELF: `DT_INIT_ARRAY` (a non-empty `Region::Inits`) or
+/// `DT_FINI_ARRAY` (a non-empty `Region::Finis`), at `vaddr` of the executable, `len` bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ElfInits {
+pub(crate) struct ElfPointers {
     pub vaddr: u64,
     pub len: u64,
 }
@@ -276,7 +277,10 @@ pub struct MergedElf<'a, 'i> {
     /// Distinct `DT_NEEDED` sonames in image order, `libc.so.6` and `libm.so.6` excluded.
     pub libraries: AVec<'a, AString<'a>>,
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when `Region::Inits` is non-empty.
-    pub(crate) inits: Option<ElfInits>,
+    pub(crate) inits: Option<ElfPointers>,
+    /// `DT_FINI_ARRAY` / `DT_FINI_ARRAYSZ` when `Region::Finis` is non-empty: the loader runs
+    /// them, last first, when the program exits.
+    pub(crate) finis: Option<ElfPointers>,
     /// Native C TLS template when `.tdata` / `.tbss` is non-empty.
     pub(crate) tls: Option<ElfTls>,
     /// True when any `TlsReloc::TpRel` is present (`DF_STATIC_TLS`).
@@ -582,19 +586,23 @@ pub fn merge_elf<'a, 'i>(
         None
     };
 
-    // Initializers: `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when non-empty.
-    let inits_reg = region(Region::Inits)?;
-    let inits = if inits_reg.len > 0 {
-        if !inits_reg.at.is_multiple_of(8) || !inits_reg.len.is_multiple_of(8) {
-            return Err(MergeError::Shape { what: "Inits not 8-byte aligned or sized", at: inits_reg.at });
+    // Initializers and term functions: `DT_INIT_ARRAY` / `DT_FINI_ARRAY` (and their sizes) when
+    // non-empty, each an array of 8-byte cells in the writable file bytes (rebased at load).
+    let pointers = |r: Region, misshapen: &'static str, outside: &'static str| -> Result<Option<ElfPointers>, MergeError> {
+        let reg = region(r)?;
+        if reg.len == 0 {
+            return Ok(None);
         }
-        if inits_reg.at < got_at || inits_reg.at + inits_reg.len > init_end {
-            return Err(MergeError::Shape { what: "Inits outside writable file bytes", at: inits_reg.at });
+        if !reg.at.is_multiple_of(8) || !reg.len.is_multiple_of(8) {
+            return Err(MergeError::Shape { what: misshapen, at: reg.at });
         }
-        Some(ElfInits { vaddr: inits_reg.at + shift, len: inits_reg.len })
-    } else {
-        None
+        if reg.at < got_at || reg.at + reg.len > init_end {
+            return Err(MergeError::Shape { what: outside, at: reg.at });
+        }
+        Ok(Some(ElfPointers { vaddr: reg.at + shift, len: reg.len }))
     };
+    let inits = pointers(Region::Inits, "Inits not 8-byte aligned or sized", "Inits outside writable file bytes")?;
+    let finis = pointers(Region::Finis, "Finis not 8-byte aligned or sized", "Finis outside writable file bytes")?;
 
     // ELF C names carry no leading underscore.
     let word_at = resolve_words(laid, image, exports, false, alloc)?;
@@ -686,6 +694,7 @@ pub fn merge_elf<'a, 'i>(
         other,
         libraries,
         inits,
+        finis,
         tls,
         static_tls,
     })

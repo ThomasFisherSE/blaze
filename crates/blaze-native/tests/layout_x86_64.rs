@@ -299,3 +299,34 @@ fn init_array_priorities_run_in_order() {
     assert_eq!([at(0), at(1), at(2)], [Some(FixTo::rebase(text + 2)), Some(FixTo::rebase(text + 1)), Some(FixTo::rebase(text))], "101, 200, then plain");
     println!("init_array_priorities_run_in_order: 101, 200, plain at {inits:#x}");
 }
+
+/// ELF term pointers (`.fini_array`, `.fini_array.N`) are laid in `Finis` as lld lays them:
+/// sorted by `getPriority` as initializers are (the loader runs the array last first, so the
+/// highest priority runs last), each cell rebased to its function; nothing is counted as an
+/// initializer. TWIN: on macOS a term pointer section (`__mod_term_func`) is refused by its
+/// input, as dyld runs none. Prints `fini_array_is_laid_in_priority_order: 101, 200, plain at <addr>`.
+#[test]
+fn fini_array_is_laid_in_priority_order() {
+    let code = bytes(&[&[0xC3, 0xC3, 0xC3]]);
+    let terms = || {
+        object(
+            &[
+                section(b".text", SectionKind::Code, 4, code, 0..0),
+                section(b".fini_array", SectionKind::TermPointers, 3, bytes(&[&[0u8; 8]]), 0..1),
+                section(b".fini_array.200", SectionKind::TermPointers, 3, bytes(&[&[0u8; 8]]), 1..2),
+                section(b".fini_array.101", SectionKind::TermPointers, 3, bytes(&[&[0u8; 8]]), 2..3),
+            ],
+            &[sym(b"plain", Def::In { section: 0, offset: 0 }, Bind::Local), sym(b"p200", Def::In { section: 0, offset: 1 }, Bind::Local), sym(b"p101", Def::In { section: 0, offset: 2 }, Bind::Local)],
+            &[reloc(1, 0, RelocKind::Abs64, 0, 0), reloc(2, 0, RelocKind::Abs64, 1, 0), reloc(3, 0, RelocKind::Abs64, 2, 0)],
+        )
+    };
+    let image = laid(&plan(terms(), &[], &[], &[]));
+    let (text, _) = region(&image, Region::Text);
+    let (finis, finis_len) = region(&image, Region::Finis);
+    assert_eq!((finis_len, image.inits, region(&image, Region::Inits).1), (24, 0, 0), "three term cells, no initializer");
+    let at = |k: u64| image.fixups.iter().find(|f| f.at == finis + 8 * k).map(|f| f.to);
+    assert_eq!([at(0), at(1), at(2)], [Some(FixTo::rebase(text + 2)), Some(FixTo::rebase(text + 1)), Some(FixTo::rebase(text))], "101, 200, then plain");
+    let refused = lay(&plan(terms(), &[], &[], &[]), &inputs(), Layout::of(blaze_native::Platform::MacosArm64), a()).err();
+    assert_eq!(refused, Some(LayoutError::TermFunctions { from: ORIGIN }), "macOS: dyld runs no term functions");
+    println!("fini_array_is_laid_in_priority_order: 101, 200, plain at {finis:#x}");
+}

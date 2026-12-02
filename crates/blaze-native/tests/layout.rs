@@ -438,8 +438,9 @@ fn unwind_info_round_trips() {
     println!("unwind_info_round_trips: 2 entries, personality {:#x}, lsda ({:#x}, {:#x}), end {:#x}", u(personalities), u(lsdas), u(lsdas + 4), u(end));
 }
 
-/// NATIVE.md 3.4: `__mod_term_func`/`.fini_array` are refused `TermFunctions` (C++ registers
-/// destructors with `__cxa_atexit`, which works in a loaded image).
+/// NATIVE.md 3.4: `__mod_term_func` is refused `TermFunctions` on macOS, where dyld runs none
+/// (C++ registers destructors with `__cxa_atexit`, which works in a loaded image); ELF's
+/// `.fini_array` is laid (layout_x86_64.rs `fini_array_is_laid_in_priority_order`).
 /// Prints "term_functions_refused: TermFunctions { from: Origin { package: "t@0.1.0", file: "libt.a" } }".
 #[test]
 fn term_functions_refused() {
