@@ -5276,7 +5276,7 @@ fn main() -> i32 {
         let mut state = MakerState::new(
             &lazy,
             main_key,
-            Isa { lse: true, os: Os::MacOs },
+            Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             OverflowChecks::Off,
             blaze_build::UbChecks::Off,
             blaze_build::Panic::Unwind,

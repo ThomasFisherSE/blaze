@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, Target, TrapRow, TrapSource, Word};
+use blaze_code::record::{Arch, CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, Target, TrapRow, TrapSource, Word};
 use blaze_lir::Verified;
 use blaze_lir::legalize::LegalizeError;
 use blaze_own::Alloc;
@@ -30,6 +30,7 @@ use crate::{
 /// piece 0's, moved whole to crates/blaze-tier/src/names.rs (rule 30), so every tier names
 /// outside references one way.
 pub use blaze_tier::{Named, Names, Outside};
+use blaze_tier::TierError;
 
 /// Why a function was not emitted as a code record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +50,11 @@ pub enum RecordEmitError {
     /// The build's trap source `ordinal` names an `unreachable` past the function's
     /// `unreachables` (blaze-code record.rs `TrapSource`): the build and the function disagree.
     TrapOrdinal { ordinal: u32, unreachables: u32 },
+    /// No tier emits this function for `arch`: `why` names the form the one tier there
+    /// cannot describe (x86-64 has Sota and no Reference tier yet).
+    NoTier { arch: Arch, why: &'static str },
+    /// The tier for `arch` refused the function (an instruction it does not lower).
+    Refused { arch: Arch, refusal: TierError },
 }
 
 impl fmt::Display for RecordEmitError {
@@ -60,6 +66,8 @@ impl fmt::Display for RecordEmitError {
             RecordEmitError::CAddend { of, addend } => write!(f, "data holds the address of {of}, a C name, plus {addend}: a C name is bound by `dlsym` alone, with no addend"),
             RecordEmitError::Legalize(why) => why.fmt(f),
             RecordEmitError::TrapOrdinal { ordinal, unreachables } => write!(f, "the build's trap source names `unreachable` {ordinal}, and the function has {unreachables}: the build's trap table and its function are out of step"),
+            RecordEmitError::NoTier { arch, why } => write!(f, "no tier emits this function for {}: {why}", arch.name()),
+            RecordEmitError::Refused { arch, refusal } => write!(f, "the {} tier refused the function: {refusal}", arch.name()),
         }
     }
 }

@@ -25,11 +25,10 @@ use blaze_own::{AVec, Alloc};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
-    bulk_tests::bulk,
     pass::sites::UNALIGNED_ADDRESS,
     record::emit_record_up_to,
     reloc_tests::reader,
-    tests::{ISA, callee, caller_of, one, sum_func},
+    tests::{ISA, bulk, callee, caller_of, one, sum_func},
 };
 
 /// The symbol the tests give `of`: the hash of its `Debug` text.
@@ -384,9 +383,8 @@ mod runs {
     use super::{ByPlace, encode, inst, sealed_of, symbol};
     use crate::{
         Outside, RelocTo, Routine, Via,
-        bulk_tests::bulk,
         reloc_tests::reader,
-        tests::{ISA, callee, caller_of, emitted, one, run, sum_func},
+        tests::{ISA, bulk, callee, caller_of, emitted, one, run, sum_func},
     };
 
     unsafe extern "C" {
@@ -566,7 +564,7 @@ mod runs {
         });
         let alloc = Alloc::global();
         let Ok(verified) = blaze_lir::verify(func.view()) else { panic!("func verifies") };
-        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { lse: true, os: crate::Os::Linux }, alloc) else {
+        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
             panic!("emit_record must accept Named::WeakC and Named::C");
         };
         let Ok(sealed) = rec.seal() else { panic!("record must seal") };

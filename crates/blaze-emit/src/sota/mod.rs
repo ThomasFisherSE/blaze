@@ -754,6 +754,128 @@ impl<F: Tier> Tier for Sota<F> {
     }
 }
 
+/// Why the x86-64 Sota emitter does not take `view`, before it is asked: what it cannot yet
+/// describe in a code record, so that a record it makes is a true one.
+///
+/// - A call: a panic may unwind through the function, and the emitter describes no frame (its
+///   `Emitted::frame` is 0, "cannot be unwound through"), so the platform's unwinder would stop
+///   at it and end the program instead of running the caller's cleanups.
+/// - Own data holding an address or a source position: the emitter copies a data row's bytes
+///   into the relro part and writes no relro word or position slot for it.
+fn x64_sota_cannot_describe(view: &blaze_lir::View<'_>) -> Option<&'static str> {
+    for inst in 0..view.len() {
+        match view.op(inst) {
+            Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => {
+                if (view.head.attrs & FnAttrs::NOUNWIND) == 0 {
+                    return Some("a call a panic may unwind through, in a function whose frame the x86-64 Sota tier does not describe");
+                }
+            }
+            Op::DataAddr => {
+                let rec = view.reference(view.operands(inst).reference());
+                if rec.kind == RefKind::Data as u32
+                    && (!view.data_relocs_of(blaze_lir::func::DataId(rec.place)).is_empty()
+                        || !view.data_positions_of(blaze_lir::func::DataId(rec.place)).is_empty())
+                {
+                    return Some("own data holding an address or a source position (the x86-64 Sota tier copies a row's bytes alone)");
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The x86-64 record of `func`: the Sota emitter's, when it takes the function and its record
+/// can say everything the function needs ([`x64_sota_cannot_describe`]); otherwise refused by
+/// name. x86-64 has no Reference tier yet, so there is no second emitter to hand it to.
+fn emit_x64_record<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let view = func.view();
+    if let Some(why) = x64_sota_cannot_describe(&view) {
+        return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why });
+    }
+    let emitted = x86_64::emit_sota_x64(view, names, CallMode::GotSlot, machine.features, alloc)
+        .map_err(|refusal| RecordEmitError::Refused { arch: Arch::X86_64, refusal })?;
+    let (record, insts) = x64_emitted_to_code_record(emitted, traps, alloc)
+        .ok_or(RecordEmitError::NoTier { arch: Arch::X86_64, why: "an x86-64 Sota record whose relocations are not import or relro sites" })?;
+    // Every trap source the build gave names a row of the record; the Sota tier writes `ud2`
+    // with no row, so a source left without one is refused rather than dropped.
+    if record.traps.len() != traps.len() {
+        return Err(RecordEmitError::NoTier { arch: Arch::X86_64, why: "a trap source (a `#[track_caller]` `unreachable`) the x86-64 Sota tier writes no trap row for" });
+    }
+    Ok((record, insts, Called::NONE, CallClobbers::C_ABI_X64))
+}
+
+/// Converts an x86-64 Sota [`Emitted`] record (made in [`CallMode::GotSlot`]) into blaze-code's
+/// [`CodeRecord`] of [`Arch::X86_64`]: each `GotPc32` relocation (addend -4, at a `disp32`
+/// field) a site whose kind its instruction's head names (`call [rip]`, `jmp [rip]`, `mov r64,
+/// [rip]`: blaze-code x64.rs), each `Pc32` to the own relro part a `RipRelro` site. `None` when a
+/// relocation is any other (a direct `call rel32`, an addend no site holds), a frame or a pad is
+/// set, or a target is out of range: the caller refuses the function by name.
+fn x64_emitted_to_code_record<'a>(emitted: Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) -> Option<(CodeRecord<'a>, u32)> {
+    if emitted.frame != 0 || !emitted.pads.is_empty() {
+        return None;
+    }
+    let mut rec = CodeRecord::for_arch(blaze_code::record::Arch::X86_64, alloc);
+    let insts = u32::try_from(emitted.code.len()).ok()?;
+    rec.code = emitted.code;
+    rec.relro = emitted.relro;
+    rec.code_align = emitted.code_align;
+    rec.relro_align = emitted.relro_align;
+    rec.positions = emitted.position_slots;
+    for source in traps {
+        for row in emitted.traps.iter().filter(|t| t.site == Some((0, source.ordinal))) {
+            rec.traps.push(TrapRow { at: row.at, kind: source.kind, site: source.site, held: row.held, subject: source.subject });
+        }
+    }
+    let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
+    for t in emitted.targets.iter() {
+        if t.space.is_outside() {
+            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol)?;
+            let start_idx = usize::try_from(start).ok()?;
+            let end_idx = usize::try_from(start.checked_add(len)?).ok()?;
+            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx)?).ok()?;
+            target_remap.push(if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) });
+        } else {
+            target_remap.push(rec.target(*t));
+        }
+    }
+    for w in emitted.words.iter() {
+        let target = if w.target == OWN_CODE || w.target == OWN_RELRO { w.target } else { *target_remap.get(usize::try_from(w.target).ok()?)? };
+        rec.words.push(Word { at: w.at, target, addend: w.addend });
+    }
+    for r in emitted.relocs.iter() {
+        if r.in_relro {
+            return None;
+        }
+        let at = usize::try_from(r.at).ok()?;
+        match r.kind {
+            RelocKind::GotPc32 if r.addend == -4 => {
+                let head = rec.code.get(at.checked_sub(3)?..at)?;
+                let kind = match (head[1], head[2]) {
+                    (0xFF, 0x15) => SiteKind::RipCall,
+                    (0xFF, 0x25) => SiteKind::RipJump,
+                    (blaze_code::x64::MOV, _) => SiteKind::RipLoad,
+                    _ => return None,
+                };
+                let target = *target_remap.get(usize::try_from(r.target).ok()?)?;
+                rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
+            }
+            RelocKind::Pc32 if r.target == OWN_RELRO => {
+                let addend = u32::try_from(r.addend.checked_add(4)?).ok()?;
+                rec.sites.push(Site { at: r.at, kind: SiteKind::RipRelro, target: NO_TARGET, addend });
+            }
+            _ => return None,
+        }
+    }
+    Some((rec, insts))
+}
+
 /// Converts a `Sota`-emitted AArch64 [`Emitted`] record into `blaze-code`'s [`CodeRecord`] (`bzcode07`)
 /// for direct use by `blaze-ladder` (`blaze run` / `blaze test`) on AArch64, wiring `TrapSource`
 /// rows to the exact emitted `brk #BRK_UNREACHABLE` offsets.
@@ -1384,7 +1506,11 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
     let machine = opts.machine;
+    if machine.arch == Arch::X86_64 {
+        return emit_x64_record(func, names, machine, traps, alloc);
+    }
     let isa = Isa {
+        arch: Arch::Arm64,
         lse: (machine.features & Machine::LSE) != 0,
         os: match machine.os {
             blaze_tier::Os::MacOs => crate::Os::MacOs,
@@ -1510,12 +1636,19 @@ pub fn emit_sota_record_measured<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    // An x86-64 record of this path is portable (its key names the triple alone): the base
+    // instruction set, no feature bit.
+    let features = match isa.arch {
+        Arch::Arm64 => {
+            (if isa.lse { Machine::LSE } else { 0 })
+                | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 })
+        }
+        Arch::X86_64 => 0,
+    };
     let os = match isa.os {
         crate::Os::MacOs => blaze_tier::Os::MacOs,
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
-    let machine = Machine { arch: Arch::Arm64, os, features };
+    let machine = Machine { arch: isa.arch, os, features };
     emit_sota_record_with_profile(func, names, routines, machine, EmitProfile::Fast, traps, alloc)
 }

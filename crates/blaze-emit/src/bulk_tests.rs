@@ -13,7 +13,7 @@ use blaze_lir::{
 
 use crate::{
     BULK_INLINE_MOST, Code, RelocTo, Routine, emit_inline_up_to,
-    tests::{ISA, run},
+    tests::{ISA, bulk, run},
 };
 
 unsafe extern "C" {
@@ -39,33 +39,6 @@ fn emitted_up_to(func: &Func<Global>, most: u64) -> Code<Global> {
 
 fn calls_a_routine(code: &Code<Global>) -> bool {
     code.relocs.iter().any(|r| matches!(r.to, RelocTo::Routine(_)))
-}
-
-/// `f(dst, src) = op(dst, src, len)`, `len` a constant (or, for `None`, `f(dst, src, len)`).
-pub(crate) fn bulk(op: Op, len: Option<u64>) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
-    let src_ty = match op {
-        Op::Memset => Ty::I8,
-        _ => Ty::PTR,
-    };
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::PTR), Param::of(src_ty), Param::of(Ty::I64)],
-        &[Param::of(Ty::I64)],
-    );
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let (dst, src, given) = (b.param(Ty::PTR), b.param(src_ty), b.param(Ty::I64));
-    let n = match len {
-        Some(n) => b.iconst(Ty::I64, u128::from(n)),
-        None => given,
-    };
-    b.bulk(op, Flags::NONE, dst, src, n, MemAttrs::default());
-    let zero = b.iconst(Ty::I64, 0);
-    b.ret(&[zero]);
-    b.finish_checked().expect("builds")
 }
 
 const LENS: [u64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129];

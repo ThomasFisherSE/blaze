@@ -474,6 +474,7 @@ pub(crate) fn isa() -> Result<Isa, ParentError> {
         return Err(ParentError::NotAarch64);
     }
     Ok(Isa {
+        arch: blaze_emit::Arch::Arm64,
         lse: true,
         os: match cfg!(target_os = "macos") {
             true => Os::MacOs,

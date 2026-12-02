@@ -179,6 +179,10 @@ pub(crate) fn run<A: Allocator>(
     reach: Reach,
     scratch: blaze_own::Alloc<'_>,
 ) -> Result<(), EmitError> {
+    // The pass writes AArch64 instructions alone: any other core is refused, never emitted.
+    if isa.arch != crate::Arch::Arm64 {
+        return Err(EmitError::Signature { why: "the Reference pass emits AArch64 alone" });
+    }
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }

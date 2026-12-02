@@ -350,10 +350,17 @@ pub const MOVE_INLINE_MOST: u64 = 64;
 /// What the target core has, as far as the code this tier makes depends on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Isa {
-    /// FEAT_LSE (Armv8.1): the atomic memory operations and `cas`.
+    /// The instruction set: which emitter makes the code, and the architecture its record
+    /// carries (blaze-code record.rs `Arch`).
+    pub arch: Arch,
+    /// FEAT_LSE (Armv8.1): the atomic memory operations and `cas`. AArch64's alone: an x86-64
+    /// `Isa` holds `false` (its atomics are `lock`-prefixed instructions of the base set).
     pub lse: bool,
     pub os: Os,
 }
+
+/// The instruction sets the emitters make code for (one home: blaze-code's record `Arch`).
+pub use blaze_tier::Arch;
 
 /// The operating system the code runs under, as far as the code depends on it (thread-locals).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

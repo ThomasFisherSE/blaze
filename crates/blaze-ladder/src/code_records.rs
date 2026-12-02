@@ -196,11 +196,13 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
+/// The target triple of the code `isa` describes: its core and its system.
 pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+    match (isa.arch, isa.os) {
+        (blaze_emit::Arch::Arm64, Os::MacOs) => "aarch64-apple-darwin",
+        (blaze_emit::Arch::Arm64, Os::Linux) => "aarch64-unknown-linux-gnu",
+        (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
+        (blaze_emit::Arch::X86_64, Os::Linux) => "x86_64-unknown-linux-gnu",
     }
 }
 
@@ -613,12 +615,18 @@ pub fn make_entry_with_vtables<'a, 'd>(
 /// features (`LSE`, plus `DOTPROD | CRC32` on `Os::MacOs`), and on macOS arm64 probes `sysctlbyname`
 /// (via safe `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and
 /// `FEAT_SHA3` so exported binaries use the host CPU's full native ISA.
+///
+/// On x86-64 the machine is the baseline (`x86-64`, SSE2): no feature bit is probed, so the
+/// exported program runs on any x86-64 core and its bytes do not depend on the building host.
 pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
     use blaze_tier::{Arch, Machine, Os as TierOs};
     let os = match isa.os {
         Os::MacOs => TierOs::MacOs,
         Os::Linux => TierOs::Linux,
     };
+    if isa.arch == Arch::X86_64 {
+        return Machine { arch: Arch::X86_64, os, features: 0 };
+    }
     let mut features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
