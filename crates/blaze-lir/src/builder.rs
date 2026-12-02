@@ -234,6 +234,89 @@ pub enum RegKind {
     Class,
 }
 
+/// The architecture an `asm!` block is written for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AsmTarget {
+    Aarch64,
+    X86_64,
+}
+
+/// The value a discarded output (`out(<reg>) _`) holds: the whole register, so all of it
+/// counts as written.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Discarded {
+    /// A general register: 64 bits.
+    Word,
+    /// A vector register: `<2 x i64>`.
+    Vector,
+}
+
+/// The width of a discarded output of `reg` (a class or a register's name, by `kind`) on
+/// `target`, or `None` for a class or name not tabled here. The Reference ("Register operands",
+/// "Register names"): AArch64's `reg` and `x`/`w` registers (and `lr`) are 64 bits, `vreg`,
+/// `vreg_low16` and `v`/`q`/`d`/`s`/`h`/`b` registers 128; x86-64's `reg`, `reg_abcd` and
+/// `reg_byte` and its general registers in every width are 64 bits, `xmm_reg` and
+/// `xmm0`..`xmm15` 128. x86-64's `ymm`/`zmm`/`k` classes and registers are not tabled (the
+/// emitter has no AVX-512 or 256-bit operands).
+pub fn discarded_asm_output(target: AsmTarget, reg: &str, kind: RegKind) -> Option<Discarded> {
+    let wide = match (target, kind) {
+        (AsmTarget::Aarch64, RegKind::Class) => match reg {
+            "reg" => false,
+            "vreg" | "vreg_low16" => true,
+            _ => return None,
+        },
+        (AsmTarget::Aarch64, RegKind::Reg) => match reg.as_bytes().first() {
+            _ if reg == "lr" => false,
+            Some(b'x' | b'w') => false,
+            Some(b'v' | b'q' | b'd' | b's' | b'h' | b'b') => true,
+            _ => return None,
+        },
+        (AsmTarget::X86_64, RegKind::Class) => match reg {
+            "reg" | "reg_abcd" | "reg_byte" => false,
+            "xmm_reg" => true,
+            _ => return None,
+        },
+        (AsmTarget::X86_64, RegKind::Reg) => match x86_register(reg)? {
+            X86File::Gpr => false,
+            X86File::Xmm => true,
+        },
+    };
+    Some(if wide { Discarded::Vector } else { Discarded::Word })
+}
+
+enum X86File {
+    Gpr,
+    Xmm,
+}
+
+/// The file of an x86-64 register name rustc accepts in `asm!` (`rax`, `eax`, `ax`, `al`, `ah`,
+/// `r8`..`r15` with `d`/`w`/`b`, `xmm0`..`xmm15`), or `None`.
+fn x86_register(reg: &str) -> Option<X86File> {
+    const GPR: [&str; 36] = [
+        "rax", "eax", "ax", "al", "ah", "rbx", "ebx", "bx", "bl", "bh", "rcx", "ecx", "cx", "cl", "ch", "rdx", "edx", "dx", "dl", "dh",
+        "rsi", "esi", "si", "sil", "rdi", "edi", "di", "dil", "rbp", "ebp", "bp", "bpl", "rsp", "esp", "sp", "spl",
+    ];
+    if GPR.contains(&reg) {
+        return Some(X86File::Gpr);
+    }
+    // A register number as written: decimal, no sign, no leading zero, at most `most`.
+    let number = |digits: &str, most: u8| {
+        let canonical = digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
+        digits.parse::<u8>().ok().filter(|&n| canonical && n <= most)
+    };
+    if let Some(rest) = reg.strip_prefix('r') {
+        let digits = rest.trim_end_matches(['d', 'w', 'b']);
+        let suffix = &rest[digits.len()..];
+        if suffix.len() <= 1 && number(digits, 15).is_some_and(|n| n >= 8) {
+            return Some(X86File::Gpr);
+        }
+    }
+    if let Some(digits) = reg.strip_prefix("xmm") {
+        return number(digits, 15).map(|_| X86File::Xmm);
+    }
+    None
+}
+
 /// An `asm!` operand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AsmOperand<'a> {

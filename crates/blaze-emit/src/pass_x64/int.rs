@@ -447,6 +447,15 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
                     }
                     return Ok(());
                 }
+                // An `asm` result of three to eight outputs: member `k` at word `k`.
+                if crate::pass::frame::is_asm_multi(self.view, pair.index()) {
+                    if k >= self.words_of(pair) || self.words_of(Value(inst as u32)) != 1 {
+                        return Err(unsupported(inst, op, "a member of an `asm` result that is not one of its one-word outputs"));
+                    }
+                    self.ldw(RAX, pair, k);
+                    self.st(RAX, inst);
+                    return Ok(());
+                }
                 if k > 1 || self.words_of(pair) != 2 || self.words_of(Value(inst as u32)) != 1 {
                     return Err(unsupported(inst, op, "a member of a compound that is not a pair of one-word values"));
                 }

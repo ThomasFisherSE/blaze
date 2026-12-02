@@ -99,6 +99,21 @@ enum CellClass {
     W16 = 2,
     /// Three 64-bit words for a wide `{i128, iN}` pair (32-byte stride, 16-aligned).
     W24 = 3,
+    /// Eight 64-bit words for an `asm` result of three to [`ASM_MEMBERS_MOST`] one-word
+    /// outputs, member `k` at word `k` (64 bytes, 16-aligned).
+    W64 = 4,
+}
+
+/// The most outputs (members of its result) an `asm` block's cell holds.
+pub(crate) const ASM_MEMBERS_MOST: usize = 8;
+
+/// Whether `inst` is an `asm` block whose result is a compound of three to
+/// [`ASM_MEMBERS_MOST`] members: its cell is a [`CellClass::W64`] one, member `k` at word `k`.
+pub(crate) fn is_asm_multi(view: View<'_>, inst: usize) -> bool {
+    let ty = view.ty(Value(u32_of(inst)));
+    view.op(inst) == Op::Asm
+        && ty.compound_row().is_some()
+        && (3..=ASM_MEMBERS_MOST).contains(&view.members(ty).len())
 }
 
 /// Compact cell layout produced by [`layout_cells`] for `pass.rs`.
@@ -315,6 +330,8 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
         let ty = view.ty(Value(inst_u32));
         let c = if ty == Ty::NONE {
             CellClass::None
+        } else if is_asm_multi(view, inst) {
+            CellClass::W64
         } else if wide::is_wide_pair(view, ty) {
             CellClass::W24
         } else if ty == Ty::I128
@@ -468,9 +485,11 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     let mut free_w8: Vec<u32, A> = Vec::new_in(alloc);
     let mut free_w16: Vec<u32, A> = Vec::new_in(alloc);
     let mut free_w24: Vec<u32, A> = Vec::new_in(alloc);
+    let mut free_w64: Vec<u32, A> = Vec::new_in(alloc);
     let mut count_w8: u32 = 0;
     let mut count_w16: u32 = 0;
     let mut count_w24: u32 = 0;
+    let mut count_w64: u32 = 0;
 
     for pos in 0..n {
         let pos_u32 = u32_of(pos);
@@ -484,6 +503,7 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 CellClass::W8 => free_w8.push(done.slot),
                 CellClass::W16 => free_w16.push(done.slot),
                 CellClass::W24 => free_w24.push(done.slot),
+                CellClass::W64 => free_w64.push(done.slot),
                 CellClass::None => {}
             }
         }
@@ -509,6 +529,11 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                     count_w24 += 1;
                     s
                 }),
+                CellClass::W64 => free_w64.pop().unwrap_or_else(|| {
+                    let s = count_w64;
+                    count_w64 += 1;
+                    s
+                }),
                 CellClass::None => continue,
             };
             set_u32(&mut assigned, v, slot);
@@ -517,8 +542,9 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     // 6. Map per-class indices to exact aligned byte offsets:
-    //    [W16 (16-aligned)] [W24 (16-aligned, 32B stride)] [W8 (8-aligned)].
-    let base_w16: u64 = 0;
+    //    [W64 (16-aligned)] [W16 (16-aligned)] [W24 (16-aligned, 32B stride)] [W8 (8-aligned)].
+    let base_w64: u64 = 0;
+    let base_w16: u64 = base_w64 + u64::from(count_w64) * 64;
     let base_w24: u64 = base_w16 + u64::from(count_w16) * 16;
     let base_w8: u64 = base_w24 + u64::from(count_w24) * 32;
     let end: u64 = base_w8 + u64::from(count_w8) * 8;
@@ -540,6 +566,9 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 let off = u32_of_u64(base_w24 + u64::from(slot) * 32);
                 set_u32(&mut cell_at, v, off);
                 set_u32(&mut wide_pair_at, v, off + 16);
+            }
+            CellClass::W64 => {
+                set_u32(&mut cell_at, v, u32_of_u64(base_w64 + u64::from(slot) * 64));
             }
         }
     }

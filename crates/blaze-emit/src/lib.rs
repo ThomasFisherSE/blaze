@@ -192,6 +192,8 @@ use blaze_lir::{Op, Verified};
 
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
 mod asm;
+/// The x86-64 `asm!` template assembler and its form table (pass_x64/asm.rs lowers the block).
+mod asm_x64;
 mod compose;
 mod enc;
 mod enc_probe;
@@ -235,6 +237,11 @@ mod tests;
 
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod pass_x64_run_tests;
+
+/// x86-64 `asm!` blocks run: `cpuid`'s `rbx` swap, `lock xadd`, labels, `sqrtsd`, `paddd`,
+/// AT&T `bt`, the modifiers, `rdtsc` (pass_x64/asm.rs, asm_x64.rs).
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod asm_x64_run_tests;
 
 #[cfg(test)]
 mod record_tests;

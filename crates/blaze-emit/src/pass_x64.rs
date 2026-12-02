@@ -42,7 +42,9 @@
 //! `ud1 eax, [eax + code]` (blaze-code x64.rs `trap`): a LIR `trap`'s code, and the emitter's own
 //! (division by zero, a signed division's overflow, `unreachable`).
 //!
-//! Refused by name: `asm!`, naked functions, a C-variadic definition, vector operations (made
+//! `asm!` blocks are assembled by blaze's own x86-64 assembler (pass_x64/asm.rs, asm_x64.rs).
+//!
+//! Refused by name: `asm!` with `label` operands, naked functions, a C-variadic definition, vector operations (made
 //! scalar by legalize before this pass), the conversions of `f16` (no F16C in the base set), the
 //! machine register reads, and the atomics of an `i128` (no `cmpxchg16b` in the base set).
 
@@ -63,6 +65,7 @@ use crate::pass::sites::{Form, SiteRow, SiteTo};
 use crate::sota::enc_x64::{self as x, Cc, R8, R9, R10, R11, RAX, RBP, RCX, RDI, RDX, RSI, RSP, XReg};
 use crate::{EmitError, Isa, RelocTo, Routine};
 
+mod asm;
 mod call;
 mod float;
 mod int;
@@ -374,11 +377,13 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
         self.width_of(inst, op, Value(inst as u32))
     }
 
-    /// The displacement from `rsp` of word `w` of `value`'s cell (word 2 a wide pair's flag).
+    /// The displacement from `rsp` of word `w` of `value`'s cell (word 2 a wide pair's flag;
+    /// words 2..8 an `asm` result's members past the second, pass/frame.rs `W64`).
     fn word_at(&self, value: usize, w: u32) -> i32 {
         let off = match w {
             0 | 1 => self.cell_at[value] + 8 * w,
-            _ => self.wide_pair_at[value],
+            _ if self.wide_pair_at[value] != NONE => self.wide_pair_at[value],
+            _ => self.cell_at[value] + 8 * w,
         };
         (self.out + off) as i32
     }
@@ -388,6 +393,7 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
         let ty = self.view.ty(value);
         match ty.compound_row() {
             Some(_) if self.wide_pair_at[value.index()] != NONE => 3,
+            Some(_) if frame::is_asm_multi(self.view, value.index()) => self.view.members(ty).len() as u32,
             Some(_) => 2,
             None if ty == Ty::I128 => 2,
             None => FloatWidth::of(ty).map_or(1, FloatWidth::words),
@@ -816,7 +822,8 @@ impl<'a, 'c, A: Allocator + Clone> Pass<'a, 'c, A> {
                 let (start, len) = self.call_import(RelocTo::Routine(Routine::UnwindResume));
                 self.call_row(start, len, None, true);
             }
-            Op::Asm | Op::AsmBr => return Err(unsupported(inst, op, "an `asm!` block on x86-64 (the Reference tier assembles no x86-64)")),
+            Op::Asm => self.asm(inst, op)?,
+            Op::AsmBr => return Err(unsupported(inst, op, "an `asm!` block with `label` operands on x86-64")),
             Op::Suspend | Op::Cancelled => {
                 return Err(unsupported(inst, op, "a suspend reached the emitter: the coroutine pass did not run"));
             }

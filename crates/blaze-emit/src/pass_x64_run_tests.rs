@@ -24,7 +24,7 @@ use crate::routines::RoutinePlaces;
 use crate::tests::{FUEL, edges, mask, one};
 use crate::{Arch, BULK_INLINE_MOST, Isa, Os};
 
-const X64: Isa = Isa { arch: Arch::X86_64, lse: false, os: Os::Linux };
+pub(crate) const X64: Isa = Isa { arch: Arch::X86_64, lse: false, os: Os::Linux };
 
 unsafe extern "C" {
     fn fmod(a: f64, b: f64) -> f64;
@@ -96,7 +96,7 @@ impl Words for Table {
 }
 
 /// `func` emitted for x86-64, sealed, read back and placed at the addresses it runs at.
-fn placed(func: &Func<Global>) -> Executable {
+pub(crate) fn placed(func: &Func<Global>) -> Executable {
     let alloc = Alloc::global();
     let view = func.view();
     let verified = blaze_lir::verify(view).expect("the test's function is LIR");
@@ -503,7 +503,7 @@ fn hinting(name: &str, imm: Option<u64>) -> Func<Global> {
 }
 
 /// The code `func` emits for `isa`, or the emitter's refusal.
-fn code_for(func: &Func<Global>, isa: Isa) -> Result<Vec<u8>, crate::record::RecordEmitError> {
+pub(crate) fn code_for(func: &Func<Global>, isa: Isa) -> Result<Vec<u8>, crate::record::RecordEmitError> {
     let alloc = Alloc::global();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let (record, _, _) = emit_record_up_to(verified, &NoNames, &RoutinePlaces::NONE, isa, BULK_INLINE_MOST, alloc)?;
