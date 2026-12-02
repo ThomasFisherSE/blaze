@@ -617,7 +617,7 @@ impl<'f> SyncLazyTrees<'f> {
     pub(crate) fn refused(&self) -> Option<&'static str> {
         #[cfg(test)]
         if pack_home_fault::take() {
-            return Some("tree 0 of the crate list, `<home>/.blaze/v2/toolchain`: no driver over the home: io_uring_setup failed with ENOMEM (planted: body_types.rs `pack_home_fault`)");
+            return Some(pack_home_fault::WORDS);
         }
         self.refused.get().copied()
     }
@@ -734,34 +734,71 @@ fn map_pack_in_dir(
 }
 
 /// The tests' machine fault (engine_owed_machine_tests.rs): while `refuse` is set, the command's
-/// packs answer refused ([`SyncLazyTrees::refused`]), as when a pack folder of the home was not
-/// opened on a host where the second driver over the home cannot start (`io_uring_setup`
-/// failing with ENOMEM under memory fragmentation: bstd fs.rs `HomeWhy::Open`), and each task
+/// packs answer refused ([`SyncLazyTrees::refused`]) and every tree a job reads answers absent
+/// (job_texts.rs `Packs`), as when a pack folder of the home was not opened on a host where the
+/// second driver over the home cannot start (`io_uring_setup` failing with ENOMEM under memory
+/// fragmentation: bstd fs.rs `HomeWhy::Open`): a body then meets no text of a dependency (a
+/// head "could not be written (NoText)", a path's "dependency source not read"), and each task
 /// that asks after its run fails for it. The simulation's home shares the checkout's one driver
 /// and its checks open no pack of the home, so only a plant can refuse it here.
 #[cfg(test)]
 pub(crate) mod pack_home_fault {
     std::thread_local! {
         static REFUSE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static ANSWERED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         static REFUSED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        static READS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     }
+
+    /// How many reads asked the home on this thread so far, refused or not: what a check's
+    /// reads are measured by, to refuse part way into one.
+    pub(crate) fn reads() -> u32 {
+        READS.get()
+    }
+
+    /// What a refused pack says while the fault is set.
+    pub(crate) const WORDS: &str = "tree 0 of the crate list, `<home>/.blaze/v2/toolchain`: no driver over the home: io_uring_setup failed with ENOMEM (planted: body_types.rs `pack_home_fault`)";
 
     /// Refuse (or open again) the home's pack folder from now on, on this thread.
     pub(crate) fn set(refuse: bool) {
-        REFUSE.set(refuse);
+        set_after(refuse, 0);
     }
 
-    /// How many opens were refused on this thread so far.
+    /// As [`set`], the home answering `answered` more reads first: a check whose packs open for
+    /// its first stages and are refused part way (the stored answer that stood on a checkout's
+    /// first `build --release`: its names whole, its bodies without a dependency's text).
+    pub(crate) fn set_after(refuse: bool, answered: u32) {
+        REFUSE.set(refuse);
+        ANSWERED.set(answered);
+    }
+
+    /// Whether the home refuses now, counting nothing (job_texts.rs `Packs::refused`: a
+    /// question after the reads, not a read).
+    pub(crate) fn refusing() -> bool {
+        REFUSE.get() && ANSWERED.get() == 0
+    }
+
+    /// How many reads were refused on this thread so far.
     pub(crate) fn refused() -> u32 {
         REFUSED.get()
     }
 
-    pub(super) fn take() -> bool {
-        let refuse = REFUSE.get();
-        if refuse {
-            REFUSED.set(REFUSED.get().saturating_add(1));
+    /// Whether this read is refused, counting it ([`refused`]).
+    pub(crate) fn take() -> bool {
+        READS.set(READS.get().saturating_add(1));
+        if !REFUSE.get() {
+            return false;
         }
-        refuse
+        match ANSWERED.get() {
+            0 => {
+                REFUSED.set(REFUSED.get().saturating_add(1));
+                true
+            }
+            left => {
+                ANSWERED.set(left - 1);
+                false
+            }
+        }
     }
 }
 
@@ -982,6 +1019,11 @@ impl<'n> LazyTrees<'n> {
                 None
             }
         }
+    }
+
+    /// The first tree asked that could not be opened, by its words ([`TreesSeen::refused`]).
+    pub(crate) fn refused(&self) -> Option<&'static str> {
+        self.seen.refused()
     }
 }
 

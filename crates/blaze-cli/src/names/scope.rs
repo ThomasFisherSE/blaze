@@ -819,6 +819,11 @@ fn resolve_metered(
             crate::work::Extras::none(),
         ),
     };
+    // A pack the machine or the home refused under this crate (job_texts.rs `Packs::refused`)
+    // answered its texts as absent: a dependency's root "is not read", a module file absent.
+    // No cell its read list holds moves when the pack opens again, so the answer, failed or
+    // not, is right for this request only: owed (`Resolved::owed`).
+    let packs_refused = texts.packs.refused().is_some();
     // The drive names a module file by its slot (`x.rs` for `x/mod.rs` too, sweep.rs): a
     // read of either place is a read of the slot's `Surface`.
     let (mut read, mut lacked): (std::vec::Vec<String, Global>, std::vec::Vec<String, Global>) = (std::vec::Vec::new(), std::vec::Vec::new());
@@ -864,7 +869,7 @@ fn resolve_metered(
         }
         None => crate::work::failed_out(),
     };
-    Resolution::Made { resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, owed: false, failed_calls, module_missing, test_marks, expansions }, ok, unresolved, oracle }
+    Resolution::Made { resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, owed: packs_refused, failed_calls, module_missing, test_marks, expansions }, ok, unresolved, oracle }
 }
 
 /// The crate's comparison, owned on `kept`: its counts, and a line for each disagreement its

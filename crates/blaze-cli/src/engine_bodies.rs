@@ -8278,7 +8278,13 @@ fn join_slices<'a, 'b, 'f>(
         joined.messages.extend_from_slice(message);
         joined.found.push((0, rule, at, joined.messages.len()));
     }
-    buffer.push(Outcome::made(&entry.task, out, defines, reads, findings, failed), Stands::ByReads);
+    // A slice right for this request only (`run_stretch_with`: a pack refused under it) makes
+    // the entry's row so too.
+    let stands = match slices.iter().any(|(out, _, _)| !out.owed.is_empty()) {
+        true => Stands::OwedNextRequest,
+        false => Stands::ByReads,
+    };
+    buffer.push(Outcome::made(&entry.task, out, defines, reads, findings, failed), stands);
     Ok((buffer, ran, joined))
 }
 
@@ -9457,7 +9463,16 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let ns = clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
-        out.push(result.done, result.stands);
+        // A pack the machine or the home refused this request (job_texts.rs `Packs::refused`)
+        // answered its texts as absent: a dependency's head then "could not be written
+        // (NoText)", a path's segment "dependency source not read", and no cell this row reads
+        // moves when the pack opens again. What the body made of it is right for this request
+        // only: owed (blaze-engine invariant 13), entered again by the next request, and no
+        // certificate stands on it.
+        match opened.sources.0.packs.refused() {
+            Some(_) => crate::engine_tasks::push_owed(out, result.done),
+            None => out.push(result.done, result.stands),
+        }
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
         if driver.after_body(stopped, clock) {

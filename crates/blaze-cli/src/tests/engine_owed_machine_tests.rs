@@ -7,9 +7,13 @@
 //! a fact of the task's key: every later run with the same ask stood on the stopped answer and
 //! printed its "not checked" notes again, forever.
 //!
-//! The fault is planted at the one opener of the home's packs (body_types.rs
-//! `pack_home_fault`): the simulation's home shares the checkout's one driver, so no second
-//! driver can fail to start here. A child of main.rs's tests, over its helpers.
+//! The fault is planted where the home's packs answer (body_types.rs `pack_home_fault`, and each
+//! text a job reads through job_texts.rs `Packs`): the simulation's home shares the checkout's
+//! one driver, so no second driver can fail to start here. It refuses from a check's first read
+//! or part way into it, after the reads its names took: a member's code then meets no text of a
+//! dependency, the shape of the answer that stood on a checkout's first `build --release`
+//! (bodies "not checked" for a core head that "could not be written (NoText)", `println!`'s
+//! path "dependency source not read"). A child of main.rs's tests, over its helpers.
 
 use super::*;
 
@@ -47,19 +51,32 @@ fn said(io: &Io) -> (Checked, (Option<u8>, u32, std::vec::Vec<std::string::Strin
 fn stopped_runs_answer_as_a_fresh_home(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     let fresh_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
     tree(&fresh_io);
+    let first = crate::body_types::pack_home_fault::reads();
     let (_, fresh) = said(&fresh_io);
+    // A whole check's reads of the home: the fault refuses from any of them on.
+    let whole = u64::from(crate::body_types::pack_home_fault::reads() - first);
     let io = Io::simulated(SimWorld::new(tape.next_u64("sim seed"), Limits::USUAL));
     tree(&io);
     let mut stopped_last = false;
     for step in 0..tape.range(2..7, "checks") {
         let fault = tape.coin("the home's packs refused");
-        crate::body_types::pack_home_fault::set(fault);
+        // From the check's first read, or part way: after the reads its names took, with its
+        // bodies still to read a dependency's text.
+        let answered = if fault { u32::try_from(tape.range(0..whole.max(1), "reads the home answers before it refuses")).unwrap_or(u32::MAX) } else { 0 };
+        crate::body_types::pack_home_fault::set_after(fault, answered);
         let before = crate::body_types::pack_home_fault::refused();
         let (home, seen) = said(&io);
         crate::body_types::pack_home_fault::set(false);
         let stopped = crate::body_types::pack_home_fault::refused() > before;
         if stopped {
             tape.reached("a check the machine stopped");
+        }
+        // The shape of the stored answer that stood on a checkout whose first `build --release`
+        // met a refused pack: a member's code that met no text of a dependency (there a head
+        // "could not be written (NoText)" and `println!`'s "dependency source not read"; here
+        // `b`'s `vec!`, std's, not in its scope).
+        if fault && seen.2.iter().any(|words| words.contains("NoText") || words.contains("dependency source not read") || words.starts_with("`vec`")) {
+            tape.reached("a member's code that met no dependency's text");
         }
         if fault {
             stopped_last = stopped;
@@ -79,7 +96,7 @@ fn stopped_runs_answer_as_a_fresh_home(tape: &blaze_sim::Tape) -> Result<(), bla
     Ok(())
 }
 
-const REACHES: &[&str] = &["a check the machine stopped", "a calm check after a stopped one"];
+const REACHES: &[&str] = &["a check the machine stopped", "a member's code that met no dependency's text", "a calm check after a stopped one"];
 
 /// The invariant: a result the machine stopped is owed, never a certificate: after any
 /// sequence of checks, some stopped part way by a refused pack folder, every calm check of the
