@@ -8,7 +8,7 @@ use blaze_native::Platform;
 use blaze_native::ar::{self, ArError};
 use blaze_native::object::{self, Bind, Def, Point, ReadError, Reloc, RelocKind, RelocTo, SectionKind, UnwindRow};
 use blaze_own::Alloc;
-use obj::{Ar, ElfSection, ElfSymbol, MachSection, MachSymbol, elf, elf_group, elf_rela, elf_symtab, macho, reloc_word};
+use obj::{Ar, EM_X86_64, ElfSection, ElfSymbol, MachSection, MachSymbol, elf, elf_for, elf_group, elf_rela, elf_symtab, macho, reloc_word};
 
 fn words(insns: &[u32]) -> obj::Bytes {
     let mut v = obj::bytes();
@@ -245,19 +245,77 @@ fn refuses_thin() {
     assert_eq!(refused, ArError::Thin);
 }
 
-/// blaze-native's x86-64 image holds libraries alone: the layout applies AArch64's relocations,
-/// so an x86-64 relocatable object is refused by name before anything of it is read, and a Linux
-/// layout keeps the platform it was made for (the two Linux layouts share their page and header
-/// room). Expected: `Unsupported` naming the x86-64 object; `Layout::of` returning each platform.
+/// System V AMD64 psABI, "Relocation Types": `R_X86_64_PLT32` (4), `REX_GOTPCRELX` (42),
+/// `GOTPCREL` (9), `TLSGD` (19), `DTPOFF32` (21), `PC32` (2), `32` (10), `SIZE32` (32), and
+/// `NONE` (0, "none": no field, so no relocation). An x86-64 object reads on Linux x86-64 with
+/// each code as its kind; a code the layout does not apply keeps its psABI name; a number the
+/// table does not define is refused here; each Linux platform takes its own machine alone
+/// (gABI `e_machine`: `EM_X86_64` 62, `EM_AARCH64` 183). The GNU property note is never laid.
+/// A Linux layout keeps the platform it was made for (the two Linux layouts share their page
+/// and header room). Without the x86-64 reader: `Unsupported` for every x86-64 object.
 #[test]
-fn refuses_x86_64_objects_by_name() {
+fn reads_x86_64_objects_and_refuses_the_other_machine() {
     let alloc = Alloc::global();
-    let file = elf(&[ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &[0xC3], link: 0, info: 0, entsize: 0 }]);
-    let refused = object::read(Platform::LinuxX86_64, &file, alloc).err().expect("an x86-64 object is refused");
-    assert!(
-        matches!(refused, ReadError::Unsupported { what, value: 62, at: 18 } if what.contains("x86-64 relocatable object")),
-        "{refused:?}"
-    );
+    let symbols = [
+        ElfSymbol { name: b"", info: 0x03, other: 0, shndx: 1, value: 0, size: 0 },
+        ElfSymbol { name: b"puts", info: 0x10, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"counter", info: 0x10, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"tv", info: 0x06, other: 0, shndx: 3, value: 0, size: 4 },
+    ];
+    let (symtab, strtab) = elf_symtab(&symbols);
+    let text = [0x90u8; 32];
+    let x86 = |codes: &[(u64, u32, u32, i64)]| {
+        let rela = elf_rela(codes);
+        let sections = [
+            ElfSection { name: b".text", kind: 1, flags: 0x6, align: 16, bytes: &text, link: 0, info: 0, entsize: 0 },
+            ElfSection { name: b".rela.text", kind: 4, flags: 0x40, align: 8, bytes: &rela, link: 5, info: 1, entsize: 24 },
+            ElfSection { name: b".tbss", kind: 8, flags: 0x403, align: 4, bytes: &[0u8; 4], link: 0, info: 0, entsize: 0 },
+            ElfSection { name: b".note.gnu.property", kind: 7, flags: 0x2, align: 8, bytes: &[0u8; 16], link: 0, info: 0, entsize: 0 },
+            ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &symtab, link: 6, info: 4, entsize: 24 },
+            ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &strtab, link: 0, info: 0, entsize: 0 },
+        ];
+        elf_for(EM_X86_64, &sections)
+    };
+    let file = x86(&[
+        (1, 2, 4, -4),
+        (4, 3, 32, 0),
+        (8, 3, 42, -4),
+        (12, 3, 9, -4),
+        (16, 4, 19, -4),
+        (20, 4, 21, 0),
+        (24, 1, 2, 4),
+        (26, 0, 0, 0),
+        (28, 3, 10, 0),
+    ]);
+    let object = object::read(Platform::LinuxX86_64, &file, alloc).expect("the x86-64 object reads");
+    let kinds: std::vec::Vec<SectionKind> = object.sections.iter().map(|s| s.kind).collect();
+    use SectionKind::{Code, Skip, ThreadZero};
+    assert_eq!(kinds, [Skip, Code, Skip, ThreadZero, Skip, Skip, Skip, Skip]);
+    let r = |offset, kind, to, addend| Reloc { section: 1, offset, kind, to, addend };
+    let want = [
+        r(1, RelocKind::Branch32, RelocTo::Symbol(2), -4),
+        r(4, RelocKind::Unsupported { code: 32, name: "R_X86_64_SIZE32" }, RelocTo::Symbol(3), 0),
+        r(8, RelocKind::GotPcRel32 { relax: true }, RelocTo::Symbol(3), -4),
+        r(12, RelocKind::GotPcRel32 { relax: false }, RelocTo::Symbol(3), -4),
+        r(16, RelocKind::TlsGd32, RelocTo::Symbol(4), -4),
+        r(20, RelocKind::DtpOff32, RelocTo::Symbol(4), 0),
+        r(24, RelocKind::Rel32, RelocTo::Section(1), 4),
+        r(28, RelocKind::Abs32, RelocTo::Symbol(3), 0),
+    ];
+    assert_eq!(&object.relocs[..], &want[..], "R_X86_64_NONE at 26 leaves no relocation");
+
+    // 99 is no code of psABI's table: refused by number.
+    let unknown = x86(&[(0, 2, 99, 0)]);
+    let refused = object::read(Platform::LinuxX86_64, &unknown, alloc).err().expect("code 99 is refused");
+    assert!(matches!(refused, ReadError::Unsupported { what: "elf reloc", value: 99, .. }), "{refused:?}");
+
+    // Each Linux platform takes its own machine alone.
+    let refused = object::read(Platform::LinuxArm64, &file, alloc).err().expect("an x86-64 object is not Linux arm64's");
+    assert!(matches!(refused, ReadError::Unsupported { what, value: 62, at: 18 } if what.contains("EM_AARCH64")), "{refused:?}");
+    let arm = elf(&[ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &[0; 4], link: 0, info: 0, entsize: 0 }]);
+    let refused = object::read(Platform::LinuxX86_64, &arm, alloc).err().expect("an AArch64 object is not Linux x86-64's");
+    assert!(matches!(refused, ReadError::Unsupported { what, value: 183, at: 18 } if what.contains("EM_X86_64")), "{refused:?}");
+
     use blaze_native::layout::Layout;
     for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
         assert_eq!(Layout::of(platform).platform(), platform);

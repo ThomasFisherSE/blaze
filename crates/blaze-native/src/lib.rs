@@ -8,7 +8,7 @@
 //! | [`ar`] | `ar` archives, BSD (`#1/len` names) and GNU (`//` long-name table) forms; symbol indexes skipped by the member reader and read alone by [`ar::symbol_index`], thin archives refused |
 //! | [`object`] | the one object model both formats are read into, and [`object::read`], which dispatches by the platform and the magic |
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
-//! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
+//! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64` and `EM_X86_64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
 //! | [`elf_dyn`] | ELF64 little-endian `ET_DYN` shared libraries: `DT_SONAME`, `DT_NEEDED`, and the names a plain reference binds to (default symbol versions) |
 //! | [`ld_script`] | the GNU linker scripts that stand for a library (`GROUP`, `INPUT`, `AS_NEEDED`): glibc's `libc.so`, `libm.so` |
 //!
@@ -40,11 +40,8 @@ pub mod tbd;
 pub mod unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted
-/// (Mach-O on macOS, ELF on Linux) and the architecture.
-///
-/// [`Platform::LinuxX86_64`] names an image of LIBRARIES ALONE: the layout's relocations are
-/// AArch64's, so [`object::read`] refuses every x86-64 relocatable object by name, and an image
-/// for it holds `DT_NEEDED` sonames and nothing laid out.
+/// (Mach-O on macOS, ELF on Linux) and the architecture (AArch64, or x86-64 on
+/// [`Platform::LinuxX86_64`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     MacosArm64,

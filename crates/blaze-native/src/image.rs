@@ -8,9 +8,11 @@
 //! finds each by its name.
 //!
 //! What a region holds:
-//! - `Text`: the members' code in (pull order, section order); then one 12-byte stub per Rust
-//!   word or import a branch reaches (`adrp x16, cell@PAGE; ldr x16, [x16, cell@PAGEOFF];
-//!   br x16`); then one 12-byte veneer per far branch target (`adrp x16; add x16; br x16`).
+//! - `Text`: the members' code in (pull order, section order; an x86-64 gap between sections is
+//!   `int3`); then one stub per Rust word or import a branch reaches: on AArch64 12 bytes
+//!   (`adrp x16, cell@PAGE; ldr x16, [x16, cell@PAGEOFF]; br x16`), on x86-64 8 bytes
+//!   (`jmp *cell(%rip)`, two `int3`); then, on AArch64, one 12-byte veneer per far branch
+//!   target (`adrp x16; add x16; br x16`; x86-64's rel32 reaches the whole image).
 //! - `Const`: read-only data with no absolute pointer, C strings, exception tables.
 //! - `EhFrame`: the members' call frame information, CIEs deduplicated, FDEs of dropped COMDAT
 //!   sections left out.
@@ -18,7 +20,8 @@
 //!   `PT_GNU_EH_FRAME` at it).
 //! - `Got` (on a new page: the writable segment starts here): one 8-byte cell per distinct
 //!   target a GOT reloc, a branch to an import or a compact unwind personality reaches; on ELF
-//!   also a 16-byte pair per TLS descriptor and a cell per initial-exec TLS offset.
+//!   also a 16-byte pair per TLS descriptor, a cell per initial-exec TLS offset, and on x86-64
+//!   a 16-byte `tls_index` pair per general-dynamic variable and one for local dynamic.
 //! - `Data` (on a new page after a non-empty `Got`): the descriptor `__blaze_native_v1` first
 //!   (BNL2, descriptor.rs: the word, init and pointer counts, their image-relative addresses
 //!   and the names table's), then its names table (word order), then its pointer rows (one per
@@ -90,11 +93,23 @@ impl FixTo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fixup { pub at: u64, pub to: FixTo } // a 64-bit pointer at image address `at`
 
-/// ELF only: `Desc` a TLS descriptor pair at `got_at` (`R_AARCH64_TLSDESC`), `TpRel` a cell at
-/// `got_at` holding the thread-pointer offset (`R_AARCH64_TLS_TPREL64`, `DF_STATIC_TLS`); both
-/// of the variable at `offset` in the image's TLS template.
+/// ELF only: `Desc` a TLS descriptor pair at `got_at` (`R_AARCH64_TLSDESC`,
+/// `R_X86_64_TLSDESC`), `TpRel` a cell at `got_at` holding the thread-pointer offset
+/// (`R_AARCH64_TLS_TPREL64`, `R_X86_64_TPOFF64`, `DF_STATIC_TLS`), `Module` a `tls_index` pair
+/// at `got_at` that `__tls_get_addr` reads (x86-64's general and local dynamic models: the
+/// image's module id, `R_X86_64_DTPMOD64`, then the offset, `R_X86_64_DTPOFF64`; local dynamic's
+/// pair has offset 0); each of the variable at `offset` in the image's TLS template.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TlsReloc { Desc { got_at: u64, offset: u64 }, TpRel { got_at: u64, offset: u64 } } // ELF only
+pub enum TlsReloc { Desc { got_at: u64, offset: u64 }, TpRel { got_at: u64, offset: u64 }, Module { got_at: u64, offset: u64 } } // ELF only
+
+impl TlsReloc {
+    /// The GOT entry's address.
+    pub const fn got_at(self) -> u64 {
+        match self {
+            TlsReloc::Desc { got_at, .. } | TlsReloc::TpRel { got_at, .. } | TlsReloc::Module { got_at, .. } => got_at,
+        }
+    }
+}
 
 pub struct Image<'a> {
     pub platform: Platform,

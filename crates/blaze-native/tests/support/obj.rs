@@ -242,9 +242,18 @@ pub fn elf_group(flags: u32, members: &[u32]) -> Bytes {
     v
 }
 
+/// `e_machine` of AArch64 and of x86-64.
+pub const EM_AARCH64: u16 = 183;
+pub const EM_X86_64: u16 = 62;
+
 /// An ELF64 AArch64 `ET_REL`: section 0 is the null header, `sections` are 1.., and
 /// `.shstrtab` is appended as the last section.
 pub fn elf(sections: &[ElfSection<'_>]) -> Bytes {
+    elf_for(EM_AARCH64, sections)
+}
+
+/// [`elf`] for the machine `machine` (`e_machine`).
+pub fn elf_for(machine: u16, sections: &[ElfSection<'_>]) -> Bytes {
     let mut shstrtab = bytes();
     shstrtab.push(0);
     let mut names = Vec::new_in(Alloc::global());
@@ -272,7 +281,7 @@ pub fn elf(sections: &[ElfSection<'_>]) -> Bytes {
     let mut v = bytes();
     v.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     put16(&mut v, 1); // ET_REL
-    put16(&mut v, 183); // EM_AARCH64
+    put16(&mut v, machine);
     put32(&mut v, 1);
     put64(&mut v, 0); // e_entry
     put64(&mut v, 0); // e_phoff

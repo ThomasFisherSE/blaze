@@ -218,6 +218,11 @@ pub(crate) enum ElfRelaKind {
     TlsDesc { offset: u64 },
     /// `R_AARCH64_TLS_TPREL64` on an 8-byte GOT cell: symbol 0, addend = template offset.
     TlsTpRel { offset: u64 },
+    /// `R_X86_64_DTPMOD64` on a `tls_index` pair's first word: symbol 0 (the executable's own
+    /// module id).
+    TlsModule,
+    /// `R_X86_64_DTPOFF64` on the pair's second word: symbol 0, addend = template offset.
+    TlsOffset { offset: u64 },
 }
 
 /// Native C TLS template metadata on ELF (when `memsz > 0`).
@@ -247,7 +252,7 @@ pub(crate) struct ElfImport<'i> {
     pub weak: bool,
 }
 
-/// The image merged for ELF arm64: where its two loads sit, its relative and dynamic
+/// The image merged for ELF (arm64 or x86-64): where its two loads sit, its relative and dynamic
 /// relocations, its imports, `DT_NEEDED` sonames, optional `DT_INIT_ARRAY`, and optional C TLS
 /// template. The executable writer (`elf::write_native`) copies `bytes` and writes the rest.
 pub struct MergedElf<'a, 'i> {
@@ -524,7 +529,7 @@ pub fn merge<'a, 'i>(
     })
 }
 
-/// Places a Linux arm64 `image` after `laid` and turns its fixups, words, imports, initializers
+/// Places a Linux (arm64 or x86-64) `image` after `laid` and turns its fixups, words, imports, initializers
 /// and TLS relocations into the ELF executable's terms (the module's doc says how). `exports` is
 /// `ProgramIn::exports`; `libraries` is [`libraries`]'s answer for `image`.
 pub fn merge_elf<'a, 'i>(
@@ -534,17 +539,12 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
+    // Nothing below is of one machine's instructions: the image moves as one block (its
+    // pc-relative fields keep their distances), and only pointers, the GOT, the initializer list
+    // and the TLS template's relocations are rewritten. The thread pointer's side of the template
+    // is the export's (elf.rs `tls_root_offset`, `x64_tls_root`).
     match image.platform {
-        NativePlatform::LinuxArm64 => {}
-        // blaze-native's x86-64 image is libraries alone: its `PT_TLS` placement (variant I) and
-        // its direct calls below are AArch64's, so an x86-64 image holding anything laid out is
-        // refused here, never merged as AArch64's.
-        NativePlatform::LinuxX86_64 => {
-            let text = image.region(Region::Text).is_some_and(|r| r.len > 0);
-            if text || !image.fixups.is_empty() || !image.words.is_empty() || !image.tls.is_empty() || !image.imports.is_empty() || image.inits != 0 {
-                return Err(MergeError::Shape { what: "an x86-64 native image holding laid-out code or data (blaze-native's x86-64 image is libraries alone)", at: image.file_start });
-            }
-        }
+        NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => {}
         NativePlatform::MacosArm64 => return Err(MergeError::Platform),
     }
     check_exports(exports)?;
@@ -645,6 +645,7 @@ pub fn merge_elf<'a, 'i>(
                 static_tls = true;
                 (cell, offset, 8u64, ElfRelaKind::TlsTpRel { offset })
             }
+            TlsReloc::Module { got_at: cell, offset } => (cell, offset, 16u64, ElfRelaKind::TlsModule),
         };
         if !at.is_multiple_of(8) || at < got_at || at + len > got_end {
             return Err(MergeError::Shape { what: "a TLS relocation's cell outside the Got, or not 8-aligned", at });
@@ -653,6 +654,11 @@ pub fn merge_elf<'a, 'i>(
             return Err(MergeError::Shape { what: "a TLS relocation's offset past the TLS template", at });
         }
         other.push(ElfRela { at: at + shift, kind });
+        // The pair's offset: C's template is `[0, c_memsz)` of the executable's one `PT_TLS`
+        // (elf.rs), so the image's template offsets stand.
+        if kind == ElfRelaKind::TlsModule {
+            other.push(ElfRela { at: at + 8 + shift, kind: ElfRelaKind::TlsOffset { offset } });
+        }
     }
     relative.sort_unstable_by_key(|&(at, _)| at);
     for pair in relative.windows(2) {

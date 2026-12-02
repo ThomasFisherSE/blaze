@@ -1,9 +1,14 @@
-//! ELF relocatable objects for AArch64 (ELFCLASS64, ELFDATA2LSB, `ET_REL`, `EM_AARCH64`).
+//! ELF relocatable objects for AArch64 and x86-64 (ELFCLASS64, ELFDATA2LSB, `ET_REL`,
+//! `EM_AARCH64` on Linux arm64, `EM_X86_64` on Linux x86-64: the platform names the one machine
+//! accepted).
 //!
 //! Structures from the System V ABI's "Object Files" chapter (the gABI: `Elf64_Ehdr`,
-//! `Elf64_Shdr`, `Elf64_Sym`, `Elf64_Rela`, section groups, extended section numbering) and the
+//! `Elf64_Shdr`, `Elf64_Sym`, `Elf64_Rela`, section groups, extended section numbering), the
 //! relocation codes from Arm's "ELF for the Arm 64-bit Architecture" (AAELF64), section
-//! "Relocation codes":
+//! "Relocation codes", and from the System V AMD64 psABI, table "Relocation Types" (x86-64:
+//! every code the table defines is read; the ones the layout does not apply come out as
+//! [`RelocKind::Unsupported`] with their name, a number the table does not define is refused
+//! here; `R_X86_64_NONE` "no reloc" is no relocation and none is kept for it):
 //!
 //! - `e_shnum` 0 with section headers present means the count is section 0's `sh_size`;
 //!   `e_shstrndx` `SHN_XINDEX` means the index is section 0's `sh_link` ("Extended Section
@@ -13,8 +18,9 @@
 //!   `SHN_COMMON` "st_value holds alignment constraints";
 //! - `SHT_GROUP`'s contents are a flag word (`GRP_COMDAT` = 1) then section header indexes; its
 //!   `sh_link` is the symbol table and `sh_info` the symbol whose name is the signature;
-//! - RELA only: AArch64 objects use RELA ("A RELA format relocation must be used"); `SHT_REL`
-//!   is refused by name.
+//! - RELA only: AArch64 objects use RELA ("A RELA format relocation must be used"), and so do
+//!   x86-64's (psABI: "The AMD64 ABI architectures uses only Elf64_Rela relocation entries");
+//!   `SHT_REL` is refused by name.
 //!
 //! Section kinds go by name (`.text`, `.rodata`, `.data`, `.bss`, `.tdata`, `.tbss`,
 //! `.init_array`, `.fini_array`, `.eh_frame`, `.gcc_except_table`, each also with a `.suffix`),
@@ -40,6 +46,7 @@ pub(crate) const ELFDATA2LSB: u8 = 1;
 pub(crate) const EV_CURRENT: u8 = 1;
 const ET_REL: u16 = 1;
 const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
 
 pub(crate) const SHDR_LEN: usize = 64;
 pub(crate) const SYM_LEN: usize = 24;
@@ -106,6 +113,63 @@ const R_AARCH64_TLSDESC_LD64_LO12: u32 = 563;
 const R_AARCH64_TLSDESC_ADD_LO12: u32 = 564;
 const R_AARCH64_TLSDESC_CALL: u32 = 569;
 
+/// psABI "Relocation Types": the codes the layout applies, by name.
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_PLT32: u32 = 4;
+const R_X86_64_GOTPCREL: u32 = 9;
+const R_X86_64_32: u32 = 10;
+const R_X86_64_32S: u32 = 11;
+const R_X86_64_DTPOFF64: u32 = 17;
+const R_X86_64_TLSGD: u32 = 19;
+const R_X86_64_TLSLD: u32 = 20;
+const R_X86_64_DTPOFF32: u32 = 21;
+const R_X86_64_GOTTPOFF: u32 = 22;
+const R_X86_64_TPOFF32: u32 = 23;
+const R_X86_64_PC64: u32 = 24;
+const R_X86_64_GOTPC32_TLSDESC: u32 = 34;
+const R_X86_64_TLSDESC_CALL: u32 = 35;
+const R_X86_64_GOTPCRELX: u32 = 41;
+const R_X86_64_REX_GOTPCRELX: u32 = 42;
+
+/// Every other code of psABI's table (and the APX `CODE_4`/`CODE_5`/`CODE_6` forms of its
+/// later revisions), by name: read as [`RelocKind::Unsupported`], refused by the layout.
+const X86_64_UNAPPLIED: [(u32, &str); 32] = [
+    (3, "R_X86_64_GOT32"),
+    (5, "R_X86_64_COPY"),
+    (6, "R_X86_64_GLOB_DAT"),
+    (7, "R_X86_64_JUMP_SLOT"),
+    (8, "R_X86_64_RELATIVE"),
+    (12, "R_X86_64_16"),
+    (13, "R_X86_64_PC16"),
+    (14, "R_X86_64_8"),
+    (15, "R_X86_64_PC8"),
+    (16, "R_X86_64_DTPMOD64"),
+    (18, "R_X86_64_TPOFF64"),
+    (25, "R_X86_64_GOTOFF64"),
+    (26, "R_X86_64_GOTPC32"),
+    (27, "R_X86_64_GOT64"),
+    (28, "R_X86_64_GOTPCREL64"),
+    (29, "R_X86_64_GOTPC64"),
+    (30, "R_X86_64_GOTPLT64"),
+    (31, "R_X86_64_PLTOFF64"),
+    (32, "R_X86_64_SIZE32"),
+    (33, "R_X86_64_SIZE64"),
+    (36, "R_X86_64_TLSDESC"),
+    (37, "R_X86_64_IRELATIVE"),
+    (38, "R_X86_64_RELATIVE64"),
+    (43, "R_X86_64_CODE_4_GOTPCRELX"),
+    (44, "R_X86_64_CODE_4_GOTTPOFF"),
+    (45, "R_X86_64_CODE_4_GOTPC32_TLSDESC"),
+    (46, "R_X86_64_CODE_5_GOTPCRELX"),
+    (47, "R_X86_64_CODE_5_GOTTPOFF"),
+    (48, "R_X86_64_CODE_5_GOTPC32_TLSDESC"),
+    (49, "R_X86_64_CODE_6_GOTPCRELX"),
+    (50, "R_X86_64_CODE_6_GOTTPOFF"),
+    (51, "R_X86_64_CODE_6_GOTPC32_TLSDESC"),
+];
+
 /// One `Elf64_Shdr`, the fields the reader uses, with where it stands.
 #[derive(Clone, Copy)]
 pub(crate) struct Shdr {
@@ -120,12 +184,25 @@ pub(crate) struct Shdr {
     pub(crate) at: usize,
 }
 
-/// Reads one ELF64 AArch64 relocatable object in place.
-pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
+/// The one machine an object for `platform` is built for (ELF only).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Machine {
+    Aarch64,
+    X86_64,
+}
+
+/// Reads one ELF64 relocatable object for Linux `platform` (its machine: AArch64 or x86-64) in
+/// place; an object of another machine, or a platform whose objects are not ELF, is refused.
+pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
     fits(bytes)?;
     if slice(bytes, 0, 4)? != MAGIC_BYTES {
-        return Err(ReadError::WrongFormat { want: Platform::LinuxArm64 });
+        return Err(ReadError::WrongFormat { want: platform });
     }
+    let (want, em, refusal) = match platform {
+        Platform::LinuxArm64 => (Machine::Aarch64, EM_AARCH64, "elf machine (EM_AARCH64 only: the platform is Linux arm64)"),
+        Platform::LinuxX86_64 => (Machine::X86_64, EM_X86_64, "elf machine (EM_X86_64 only: the platform is Linux x86-64)"),
+        Platform::MacosArm64 => return Err(ReadError::WrongFormat { want: platform }),
+    };
     let class = u8_at(bytes, 4)?;
     if class != ELFCLASS64 {
         return Err(ReadError::Unsupported { what: "elf class (ELFCLASS64 only)", value: u32::from(class), at: 4 });
@@ -143,8 +220,8 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
         return Err(ReadError::Unsupported { what: "elf type (ET_REL only)", value: u32::from(e_type), at: 16 });
     }
     let machine = u16_at(bytes, 18)?;
-    if machine != EM_AARCH64 {
-        return Err(ReadError::Unsupported { what: "elf machine (EM_AARCH64 only)", value: u32::from(machine), at: 18 });
+    if machine != em {
+        return Err(ReadError::Unsupported { what: refusal, value: u32::from(machine), at: 18 });
     }
     let shoff = index(u64_at(bytes, 40)?, 40)?;
     let shentsize = u16_at(bytes, 58)?;
@@ -225,7 +302,7 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
                 let group = read_group(bytes, h, symtab, &symbols, &section_of, &sections, alloc)?;
                 push(&mut groups, group)?;
             }
-            SHT_RELA => read_relas(bytes, h, symtab, &symbols, &section_of, &sections, &mut relocs)?,
+            SHT_RELA => read_relas(want, bytes, h, symtab, &symbols, &section_of, &sections, &mut relocs)?,
             _ => {}
         }
     }
@@ -280,6 +357,12 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
         _ => {}
     }
     if name == b".note.GNU-stack" || name == b".comment" || name.starts_with(b".debug_") || name == b".llvm_addrsig" {
+        return Ok(SectionKind::Skip);
+    }
+    // The GNU property note (x86-64 IBT/SHSTK, AArch64 BTI/PAC): a linker writes the AND of
+    // every input's properties, and the image writes no property note, so it claims none of
+    // them, which is that AND's answer whatever the inputs say. Nothing of it is loaded.
+    if name == b".note.gnu.property" {
         return Ok(SectionKind::Skip);
     }
     if h.flags & SHF_ALLOC == 0 {
@@ -432,8 +515,34 @@ fn reloc_kind(code: u32) -> Option<RelocKind> {
     })
 }
 
+/// An x86-64 code's kind; `None` for a number psABI's table does not define.
+fn x86_64_kind(code: u32) -> Option<RelocKind> {
+    Some(match code {
+        R_X86_64_64 => RelocKind::Abs64,
+        R_X86_64_PC32 => RelocKind::Rel32,
+        R_X86_64_PC64 => RelocKind::Rel64,
+        R_X86_64_32 | R_X86_64_32S => RelocKind::Abs32,
+        R_X86_64_PLT32 => RelocKind::Branch32,
+        R_X86_64_GOTPCREL => RelocKind::GotPcRel32 { relax: false },
+        R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => RelocKind::GotPcRel32 { relax: true },
+        R_X86_64_TLSGD => RelocKind::TlsGd32,
+        R_X86_64_TLSLD => RelocKind::TlsLd32,
+        R_X86_64_DTPOFF32 => RelocKind::DtpOff32,
+        R_X86_64_DTPOFF64 => RelocKind::DtpOff64,
+        R_X86_64_GOTTPOFF => RelocKind::GotTpOff32,
+        R_X86_64_TPOFF32 => RelocKind::TpOff32,
+        R_X86_64_GOTPC32_TLSDESC => RelocKind::TlsDescPc32,
+        R_X86_64_TLSDESC_CALL => RelocKind::TlsDescCall,
+        other => {
+            let (code, name) = *X86_64_UNAPPLIED.iter().find(|(c, _)| *c == other)?;
+            RelocKind::Unsupported { code, name }
+        }
+    })
+}
+
 /// One `SHT_RELA` section's entries, unless its target section is [`SectionKind::Skip`].
-fn read_relas(bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], relocs: &mut AVec<'_, Reloc>) -> Result<(), ReadError> {
+#[allow(clippy::too_many_arguments)]
+fn read_relas(machine: Machine, bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], relocs: &mut AVec<'_, Reloc>) -> Result<(), ReadError> {
     let target = h.info as usize;
     let section = sections.get(target).ok_or(ReadError::Malformed { what: "SHT_RELA's sh_info names no section", at: at32(h.at + 44) })?;
     if section.kind == SectionKind::Skip {
@@ -454,7 +563,13 @@ fn read_relas(bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'
         let addend = u64_at(bytes, at + 16)? as i64;
         let code = (r_info & 0xffff_ffff) as u32;
         let symbol = (r_info >> 32) as usize;
-        let kind = reloc_kind(code).ok_or(ReadError::Unsupported { what: "elf reloc", value: code, at: at32(at + 8) })?;
+        let kind = match machine {
+            Machine::Aarch64 => reloc_kind(code),
+            // "R_X86_64_NONE ... none": no field is written, so no relocation is kept.
+            Machine::X86_64 if code == R_X86_64_NONE => continue,
+            Machine::X86_64 => x86_64_kind(code),
+        };
+        let kind = kind.ok_or(ReadError::Unsupported { what: "elf reloc", value: code, at: at32(at + 8) })?;
         if symbol == 0 || symbol >= symbols.len() {
             return Err(ReadError::Malformed { what: "an elf relocation's symbol index is 0 or names no symbol", at: at32(at + 8) });
         }
