@@ -64,3 +64,37 @@ fn a_global_allocator_declares_the_static_and_the_four_fns() {
     assert_eq!(named, Some("ALLOC"), "{}", format!("the row names the expansion's static: {:?}", rows[0]));
     println!("global allocator expansion in the root: {in_root:?}; lang row names ALLOC");
 }
+
+/// A crate that defines `alloc_error_handler` as core does and has a handler, as the pinned
+/// std has `std::alloc::rust_oom` (library/std/src/alloc.rs).
+const HANDLER: &str = "#![no_core]
+#![feature(no_core, rustc_attrs, decl_macro)]
+#[rustc_builtin_macro]
+pub macro alloc_error_handler($item:item) {}
+#[alloc_error_handler]
+pub fn oom(_: u8) -> ! { loop {} }
+";
+
+static HANDLER_TEXTS: Texts = Texts(&[&[("/user/lib.rs", HANDLER)]]);
+
+/// Rule: `#[alloc_error_handler]` is expanded (blaze-expand alloc_error_handler.rs), not refused:
+/// its fn stays an item of the root module, once, and no call of the crate is refused.
+///
+/// Prints `alloc error handler expansion: oom in the root, no call refused` and `test
+/// tests::global_allocator::an_alloc_error_handler_keeps_its_fn ... ok`. FAILS with the attribute
+/// refused as a builtin blaze-expand does not expand (the pinned std's one refused call: its
+/// `rust_oom` was missing from std's names).
+#[test]
+fn an_alloc_error_handler_keeps_its_fn() {
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let crates = [input("user", "/user/lib.rs", &[])];
+    let (all, _) = resolve_by_records(&crates, Sysroot::default(), &HANDLER_TEXTS, &Serial, &Ready::serial(WAIT), erased.bump())
+        .unwrap_or_else(|e| panic!("by records: {e:?}"));
+    let user = all[0].names;
+    let refused = user.expansions.iter().filter(|(_, e)| e.refused().is_some()).count();
+    assert_eq!(refused, 0, "no call refused; notes {:?}", user.notes);
+    let in_root = user.tables.texts.values().filter(|(t, _)| t.module == user.root && t.name == Some("oom")).count();
+    assert_eq!(in_root, 1, "the handler, once, in the root; notes {:?}", user.notes);
+    println!("alloc error handler expansion: oom in the root, no call refused");
+}

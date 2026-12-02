@@ -3,7 +3,7 @@
 use blaze_own::Alloc;
 
 use crate::{
-    builtin,
+    alloc_error_handler, builtin,
     call::Call,
     cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, ProcCall, ProcDiagnostic},
     def::{BuiltinAttr, LocalInner, MacroDefinition, MacroKind, ProcKind},
@@ -88,6 +88,7 @@ pub fn expand_prepared<'a>(
         }
         MacroKind::BuiltinDerive(which) => derive::expand(which, &mut out)?,
         MacroKind::BuiltinAttr(BuiltinAttr::GlobalAllocator) => global_allocator::expand(&mut out)?,
+        MacroKind::BuiltinAttr(BuiltinAttr::AllocErrorHandler) => alloc_error_handler::expand(&mut out)?,
         MacroKind::BuiltinAttr(which) => {
             return Err(ExpandError::NotBuilt { what: Unbuilt::BuiltinAttr(which) });
         }

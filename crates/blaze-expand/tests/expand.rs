@@ -1014,6 +1014,40 @@ fn global_allocator_keeps_the_static_and_writes_the_four_symbols() {
     assert!(matches!(exp.diagnostics[0], Diagnostic::Builtin { .. }));
 }
 
+/// `#[alloc_error_handler]` keeps the fn as written and writes beside it rustc's anonymous
+/// constant holding `__rg_oom`, which calls the fn with the `Layout` of its two `usize`s; the
+/// fn's name is the item's own token. Qualifiers before `fn` are stepped over; an item that is no
+/// fn is refused with rustc's words and nothing else.
+///
+/// Prints: `test alloc_error_handler_keeps_the_fn_and_writes_rg_oom ... ok`
+#[test]
+fn alloc_error_handler_keeps_the_fn_and_writes_rg_oom() {
+    let cx = TestCx::new();
+    let def = MacroDefinition::builtin_attr(BuiltinAttr::AllocErrorHandler, at(1), blaze_own::testing::heap().alloc());
+    let item = tokens("#[doc(hidden)] pub unsafe extern \"Rust\" fn oom(l: Layout) -> ! { loop {} }");
+    let exp = done(expand(&def, &Call::attr(None, &item, site()), &cx, blaze_own::testing::heap().alloc()));
+    assert!(exp.diagnostics.is_empty());
+    let text = show(&exp.tokens);
+    let want = "# [ doc ( hidden ) ] pub unsafe extern \"Rust\" fn oom ( l : Layout ) -> ! { loop { } } \
+                const _ : ( ) = { # [ rustc_std_internal_symbol ] unsafe fn __rg_oom ( size : usize , align : usize ) -> ! \
+                { unsafe { oom ( $crate :: alloc :: Layout :: from_size_align_unchecked ( size , align ) ) } } } ;";
+    assert_eq!(text, want);
+    let handler_inputs = exp
+        .tokens
+        .tokens()
+        .iter()
+        .zip(exp.origins.iter())
+        .filter(|(token, origin)| exp.tokens.text_of(token) == "oom" && matches!(origin, TokenOrigin::Input(_)))
+        .count();
+    assert_eq!(handler_inputs, 2, "the fn's name and its call in `__rg_oom`: {text}");
+    // A static is no handler.
+    let item = tokens("static S: u8 = 0;");
+    let exp = done(expand(&def, &Call::attr(None, &item, site()), &cx, blaze_own::testing::heap().alloc()));
+    assert!(exp.tokens.tokens().is_empty());
+    assert_eq!(exp.diagnostics.len(), 1);
+    assert!(matches!(exp.diagnostics[0], Diagnostic::Builtin { .. }));
+}
+
 #[test]
 fn clone_of_a_copy_type_without_type_parameters_is_star_self() {
     let copy = DeriveFacts { copy: AlsoCopy::Yes, constness: Constness::NotConst };
