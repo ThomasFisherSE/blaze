@@ -116,12 +116,18 @@ enum Job {
     Answer { root: String, records: Vec<u32>, life_ns: u64, fold: bool },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
+    /// `blaze gc`: a process of its own that runs up to `slices` compaction slices back to
+    /// back, each flipped alone ([`Plain::compact`], as crates/blaze-cli gc.rs's loop asks
+    /// them), going on past an aborted one; it ends early only when a slice finds nothing to do.
+    Gc { slices: u32 },
 }
 
 enum Step {
     Opening,
     Folding,
     Committing,
+    /// `blaze gc`'s slice in flight.
+    Compacting,
     Done,
 }
 
@@ -154,6 +160,9 @@ struct World<'f> {
     /// Records commits carried forward, a slice having swept their segment under the commit
     /// (`Plain::carried`): the reach point of the carry.
     carried: u64,
+    /// Slices `blaze gc` flipped that replaced segments, and those it found aborted.
+    gc_slices: u32,
+    gc_aborted: u32,
     /// Every other refusal or break, by what it was.
     errors: Vec<String>,
     /// Completions seen: where a cut is.
@@ -175,6 +184,8 @@ impl<'f> World<'f> {
             slices: 0,
             swept_under: 0,
             carried: 0,
+            gc_slices: 0,
+            gc_aborted: 0,
             errors: Vec::new_in(Global),
             seen: 0,
             dead: None,
@@ -215,6 +226,7 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             let (records, root) = match &p.job {
                 Job::Answer { root, records, life_ns, fold } => (records.clone(), Some((root.clone(), *life_ns, *fold))),
                 Job::Dies { records } => (records.clone(), None),
+                Job::Gc { .. } => return gc_slice(w, p),
             };
             let mut named = Vec::new_in(w.root);
             for n in records {
@@ -268,7 +280,41 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             }
             p.step = Step::Done;
         }
+        Step::Compacting => {
+            let Some(sliced) = p.store.take_sliced() else {
+                w.errors.push("a gc slice ended with no outcome".to_owned());
+                p.step = Step::Done;
+                return;
+            };
+            if sliced.aborted {
+                w.gc_aborted += 1;
+            } else if sliced.segments > 0 {
+                w.gc_slices += 1;
+            }
+            let idle = !sliced.aborted && sliced.segments == 0 && sliced.evicted_roots == 0 && sliced.removed == 0 && sliced.orphans == 0;
+            if idle {
+                p.step = Step::Done;
+                return;
+            }
+            gc_slice(w, p);
+        }
         Step::Done => {}
+    }
+}
+
+/// `blaze gc`'s next slice, while it has any left.
+fn gc_slice(w: &mut World<'_>, p: &mut Proc<'_>) {
+    let Job::Gc { slices } = &mut p.job else { unreachable!("only gc compacts") };
+    if *slices == 0 {
+        p.step = Step::Done;
+        return;
+    }
+    *slices -= 1;
+    if p.store.compact(&mut p.effects) {
+        p.step = Step::Compacting;
+    } else {
+        w.errors.push(format!("gc could not start a slice while {}", p.store.what()));
+        p.step = Step::Done;
     }
 }
 
@@ -429,6 +475,9 @@ struct Outcome {
     slices: u32,
     swept_under: u32,
     carried: u64,
+    /// `blaze gc`'s slices that replaced segments, and those aborted.
+    gc_slices: u32,
+    gc_aborted: u32,
     errors: Vec<String>,
     /// The dead holder's lease, still named after it expired.
     dead_lease_left: bool,
@@ -450,8 +499,12 @@ fn dead_records() -> Vec<u32> {
     (9_000_000..9_000_012).collect()
 }
 
-/// `commands` commands of checkouts, `per_wave` at a time, every one folding a slice.
-fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) -> Outcome {
+/// `commands` commands of checkouts, `per_wave` at a time, every one folding a slice. With
+/// `gc`, each wave also runs `blaze gc` (a process of up to that many slices, each flipped
+/// alone), and a third of the commands switch their checkout back two versions of every
+/// record, as a branch switched back does: records reused by key from many older segments,
+/// most dead in the commands' view, the most a slice can sweep under a commit.
+fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32>, root: &Frame) -> Outcome {
     let mut w = World::new(seed, plant, root);
     let mut rng = Rng(seed);
     let mut versions = [[0u32; SLOTS as usize]; CHECKOUTS as usize];
@@ -464,6 +517,11 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         let mut jobs = Vec::new_in(Global);
         for _ in 0..per_wave {
             let c = rng.below(CHECKOUTS);
+            if gc.is_some() && rng.below(3) == 0 {
+                for v in versions[c as usize].iter_mut() {
+                    *v = v.saturating_sub(2);
+                }
+            }
             for _ in 0..2 {
                 let slot = rng.below(u64::from(SLOTS)) as usize;
                 let v = &mut versions[c as usize][slot];
@@ -476,6 +534,9 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         }
         if waves == 5 {
             jobs.push(Job::Dies { records: dead_records() });
+        }
+        if let Some(slices) = gc {
+            jobs.push(Job::Gc { slices });
         }
         wave(&mut w, jobs, None);
         waves += 1;
@@ -513,7 +574,20 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
             (0, 0, 0)
         }
     };
-    Outcome { problems, waits_on_cleanup: w.waits_on_cleanup, slices: w.slices, swept_under: w.swept_under, carried: w.carried, errors: w.errors, dead_lease_left, dead_kept, short_root_left, disk }
+    Outcome {
+        problems,
+        waits_on_cleanup: w.waits_on_cleanup,
+        slices: w.slices,
+        swept_under: w.swept_under,
+        carried: w.carried,
+        gc_slices: w.gc_slices,
+        gc_aborted: w.gc_aborted,
+        errors: w.errors,
+        dead_lease_left,
+        dead_kept,
+        short_root_left,
+        disk,
+    }
 }
 
 /// The invariant: concurrent commands folding cleanup slices without a lock keep every record reached by an unexpired root, never wait on cleanup, expire dead holders' leases, and keep segment bytes bounded.
@@ -523,7 +597,7 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
 #[test]
 fn a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_the_live_bytes() {
     let root = test_root();
-    let out = history(1, Plant::None, 1000, 3, &root);
+    let out = history(1, Plant::None, 1000, 3, None, &root);
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     assert_eq!(out.waits_on_cleanup, 0, "a command waited on cleanup for the flip lock");
@@ -552,13 +626,13 @@ fn a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_t
 #[test]
 fn the_oracle_catches_a_skipped_root_a_lease_that_never_expires_and_cleanup_under_the_lock() {
     let root = test_root();
-    let out = history(2, Plant::ReachSkipsRoot, 240, 3, &root);
+    let out = history(2, Plant::ReachSkipsRoot, 240, 3, None, &root);
     assert!(out.caught(), "the planted reach that skips a root went unseen");
     println!("cleanup, planted ReachSkipsRoot: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
-    let out = history(3, Plant::LeaseNeverExpires, 240, 3, &root);
+    let out = history(3, Plant::LeaseNeverExpires, 240, 3, None, &root);
     assert!(out.dead_lease_left || out.dead_kept.1 > 0, "the planted lease that never expires went unseen");
     println!("cleanup, planted LeaseNeverExpires: caught (the dead holder's lease left: {}, its records left: {})", out.dead_lease_left, out.dead_kept.1);
-    let out = history(4, Plant::SliceFlipsAlone, 240, 4, &root);
+    let out = history(4, Plant::SliceFlipsAlone, 240, 4, None, &root);
     assert!(out.waits_on_cleanup > 0, "the planted cleanup flip under the lock went unseen");
     println!("cleanup, planted SliceFlipsAlone: caught ({} waits on cleanup)", out.waits_on_cleanup);
 }
@@ -570,15 +644,38 @@ fn the_oracle_catches_a_skipped_root_a_lease_that_never_expires_and_cleanup_unde
 #[test]
 fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_is_caught() {
     let root = test_root();
-    let out = history(5, Plant::None, 600, 4, &root);
+    let out = history(5, Plant::None, 600, 4, None, &root);
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     assert_eq!(out.swept_under, 0, "a commit was refused as swept under with three other slices at most");
     assert!(out.carried > 0, "no commit carried a record forward: the race was not reached");
     println!("cleanup: {} records carried over 600 commands, 4 at a time, every rooted record read back", out.carried);
-    let out = history(5, Plant::CarrySkipped, 600, 4, &root);
+    let out = history(5, Plant::CarrySkipped, 600, 4, None, &root);
     assert!(out.caught(), "the planted commit that skips its carry went unseen");
     println!("cleanup, planted CarrySkipped: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
+}
+
+/// The invariant: a command and `blaze gc` running at once both end well. `blaze gc` runs
+/// slice after slice, each flipped alone, so any number of them can land between a command's
+/// read of a record and the flip that roots it; the command's commit carries what they swept
+/// forward, round after round, and is never refused for it, and every record an unexpired
+/// root names reads back. Prints `cleanup beside gc (seed S): N commands, G gc slices (A
+/// aborted), C records carried forward, 0 refused; every rooted record read back`.
+#[test]
+fn commands_beside_blaze_gc_are_never_refused_for_its_slices_and_keep_what_roots_reach() {
+    for seed in 6..10 {
+        let root = test_root();
+        let out = history(seed, Plant::None, 300, 3, Some(64), &root);
+        assert!(out.errors.is_empty(), "seed {seed}: {:?}", out.errors);
+        assert!(out.problems.is_empty(), "seed {seed}: {:?}", out.problems);
+        assert!(out.gc_slices > 20, "seed {seed}: only {} gc slices replaced segments: gc was not exercised", out.gc_slices);
+        assert!(out.carried > 0, "seed {seed}: no commit carried a record forward: no gc slice landed under a commit");
+        assert_eq!(out.swept_under, 0, "seed {seed}: a commit was refused as swept under by gc's slices");
+        println!(
+            "cleanup beside gc (seed {seed}): 300 commands, {} gc slices ({} aborted), {} records carried forward, 0 refused; every rooted record read back",
+            out.gc_slices, out.gc_aborted, out.carried
+        );
+    }
 }
 
 /// Twelve commands of two checkouts that each change half their records, then a wave of two
