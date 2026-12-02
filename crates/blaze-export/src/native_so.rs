@@ -46,8 +46,10 @@
 //! then the image's libraries in order), `DT_SONAME`, `DT_GNU_HASH`, `DT_STRTAB`, `DT_SYMTAB`,
 //! `DT_STRSZ`, `DT_SYMENT`, `DT_RELA`, `DT_RELASZ`, `DT_RELAENT`, `DT_RELACOUNT`, `DT_FLAGS`
 //! (`DF_BIND_NOW`, and `DF_STATIC_TLS` when any `TlsReloc::TpRel` exists), `DT_FLAGS_1`
-//! (`DF_1_NOW`), `DT_NULL`. No `DT_INIT_ARRAY`: the members' initializers are
-//! `.data.blaze_inits`, which the launcher runs after it has filled the words (NATIVE.md 3.4).
+//! (`DF_1_NOW`), `DT_NULL`; `DT_FINI_ARRAY`/`DT_FINI_ARRAYSZ` over `.fini_array` (the image's
+//! `Finis`) when the members have term functions, which the loader runs. No `DT_INIT_ARRAY`:
+//! the members' initializers are `.data.blaze_inits`, which the launcher runs after it has
+//! filled the words (NATIVE.md 3.4).
 //!
 //! Relocations (`.rela.dyn`, every cell's file bytes 0, the value in the addend):
 //! - `FixTo::Rebase` -> `R_AARCH64_RELATIVE`, first, sorted by address (`DT_RELACOUNT` of them).
@@ -80,7 +82,7 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::bytes;
 use crate::elf::{
-    self, DF_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
+    self, DF_BIND_NOW, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
     ElfMachine, PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD,
 };
 
@@ -131,6 +133,7 @@ const SHT_RELA: u32 = 4;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
+const SHT_FINI_ARRAY: u32 = 15;
 const SHT_GNU_HASH: u32 = 0x6FFF_FFF6;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
@@ -148,7 +151,7 @@ const STT_TLS: u8 = 6;
 const BLOOM_SHIFT: u32 = 26;
 
 /// The image's regions as sections: name, type, flags, kept when empty.
-const REGION_SECTIONS: [(Region, &str, u32, u64, bool); 11] = [
+const REGION_SECTIONS: [(Region, &str, u32, u64, bool); 12] = [
     (Region::Text, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, true),
     (Region::Const, ".rodata", SHT_PROGBITS, SHF_ALLOC, false),
     (Region::EhFrame, ".eh_frame", SHT_PROGBITS, SHF_ALLOC, false),
@@ -157,6 +160,7 @@ const REGION_SECTIONS: [(Region, &str, u32, u64, bool); 11] = [
     (Region::Data, ".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, true),
     (Region::Words, ".data.blaze_words", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, false),
     (Region::Inits, ".data.blaze_inits", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, false),
+    (Region::Finis, ".fini_array", SHT_FINI_ARRAY, SHF_ALLOC | SHF_WRITE, false),
     (Region::ThreadData, ".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, false),
     (Region::ThreadZero, ".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, false),
     (Region::Zero, ".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, false),
@@ -520,6 +524,15 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     dynamic(&mut dyn_bytes, DT_RELASZ, rela_len);
     dynamic(&mut dyn_bytes, DT_RELAENT, RELA);
     dynamic(&mut dyn_bytes, DT_RELACOUNT, relative.len() as u64);
+    // The members' term functions: the loader runs them, last first, at exit or unload. glibc
+    // runs a library's `DT_FINI_ARRAY` once its init pass ran (`l_init_called`, which `dlopen`
+    // sets whether or not the library has initializers), by then the launcher has filled the
+    // words and run the inits, so a term function may call into Rust as an initializer may.
+    let finis = region(Region::Finis)?;
+    if finis.len > 0 {
+        dynamic(&mut dyn_bytes, DT_FINI_ARRAY, finis.at);
+        dynamic(&mut dyn_bytes, DT_FINI_ARRAYSZ, finis.len);
+    }
     dynamic(&mut dyn_bytes, DT_FLAGS, flags);
     dynamic(&mut dyn_bytes, DT_FLAGS_1, DF_1_NOW);
     dynamic(&mut dyn_bytes, DT_NULL, 0);

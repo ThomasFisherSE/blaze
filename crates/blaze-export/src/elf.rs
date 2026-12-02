@@ -141,7 +141,9 @@ pub(crate) const DT_STRSZ: u64 = 10;
 pub(crate) const DT_SYMENT: u64 = 11;
 const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
+pub(crate) const DT_FINI_ARRAY: u64 = 26;
 const DT_INIT_ARRAYSZ: u64 = 27;
+pub(crate) const DT_FINI_ARRAYSZ: u64 = 28;
 pub(crate) const DT_FLAGS: u64 = 30;
 pub(crate) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(crate) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -149,7 +151,8 @@ pub(crate) const DF_BIND_NOW: u64 = 0x8;
 const DF_STATIC_TLS: u64 = 0x10;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = 0x1 | 0x0800_0000;
-/// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
+/// The base dynamic section's entries (excluding extra native `DT_NEEDED`, `DT_INIT_ARRAY` and
+/// `DT_FINI_ARRAY`).
 const DYN_COUNT: u64 = 15;
 
 /// `STB_GLOBAL << 4 | STT_FUNC`.
@@ -165,15 +168,17 @@ const ID_DOMAIN: &str = "blaze-export elf build id 1";
 /// The layout plan an ELF file of `arch`'s code with no native image needs: the dynamic section
 /// heads the const region.
 pub fn plan(arch: Arch) -> Plan {
-    plan_for(arch, None, false)
+    plan_for(arch, None, None)
 }
 
 /// The layout plan for an ELF file with an optional merged native image: reserves room at the head
-/// of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`.
-pub fn plan_for(arch: Arch, native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+/// of the const region for every `DT_NEEDED` soname and, for each of the image's non-empty
+/// `Inits` and `Finis`, a `DT_INIT_ARRAY` / `DT_FINI_ARRAY` pair (the array and its size).
+pub fn plan_for(arch: Arch, native_libraries: Option<&[AString<'_>]>, natives: Option<&Image<'_>>) -> Plan {
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
-    let init_entries = if has_inits { 2u64 } else { 0u64 };
-    let dyn_count = DYN_COUNT + extra_libs + init_entries;
+    let laid = |r: Region| natives.and_then(|image| image.region(r)).is_some_and(|p| p.len > 0);
+    let array_entries = 2 * (u64::from(laid(Region::Inits)) + u64::from(laid(Region::Finis)));
+    let dyn_count = DYN_COUNT + extra_libs + array_entries;
     Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16, arch }
 }
 
@@ -568,6 +573,10 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if let Some(inits) = native.and_then(|m| m.inits) {
         dyn_entries.push((DT_INIT_ARRAY, inits.vaddr));
         dyn_entries.push((DT_INIT_ARRAYSZ, inits.len));
+    }
+    if let Some(finis) = native.and_then(|m| m.finis) {
+        dyn_entries.push((DT_FINI_ARRAY, finis.vaddr));
+        dyn_entries.push((DT_FINI_ARRAYSZ, finis.len));
     }
     let dt_flags = if native.is_some_and(|m| m.static_tls) { DF_BIND_NOW | DF_STATIC_TLS } else { DF_BIND_NOW };
     dyn_entries.extend_from_slice(&[

@@ -351,6 +351,8 @@ pub struct ElfFacts {
     pub needed: u32,
     /// `DT_INIT_ARRAY`'s `(vaddr, size)` when present.
     pub init_array: Option<(u64, u64)>,
+    /// `DT_FINI_ARRAY`'s `(vaddr, size)` when present.
+    pub fini_array: Option<(u64, u64)>,
     /// `PT_TLS`'s `(p_filesz, p_memsz, p_align)` when present.
     pub tls: Option<(u64, u64, u64)>,
 }
@@ -472,6 +474,7 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let dyn_at = file_of(dynamic.vaddr, dynamic.filesz, true, "PT_DYNAMIC")?;
     let (mut rela, mut relasz, mut relacount, mut strtab, mut strsz, mut hash) = (None, None, None, None, None, None);
     let (mut init_array, mut init_arraysz) = (None, None);
+    let (mut fini_array, mut fini_arraysz) = (None, None);
     let mut needed = 0u32;
     let mut k = 0u64;
     loop {
@@ -490,7 +493,9 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
             8 => relasz = Some(value),
             10 => strsz = Some(value),
             25 => init_array = Some(value),
+            26 => fini_array = Some(value),
             27 => init_arraysz = Some(value),
+            28 => fini_arraysz = Some(value),
             0x6FFF_FFF9 => relacount = Some(value),
             _ => {}
         }
@@ -515,18 +520,21 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
             field(len > 0, "DT_NEEDED's name length", u64::try_from(len).unwrap_or(0))?;
         }
     }
-    let init_facts = match (init_array, init_arraysz) {
-        (None, None) => None,
+    // A pointer array and its size: both or neither, 8-byte cells in the file's writable bytes.
+    let pointer_array = |at: Option<u64>, size: Option<u64>, array: &'static str, sized: &'static str, unmatched: &'static str| match (at, size) {
+        (None, None) => Ok(None),
         (Some(vaddr), Some(size)) => {
             if !vaddr.is_multiple_of(8) {
-                return Err(CheckError::Align { what: "DT_INIT_ARRAY", at: vaddr });
+                return Err(CheckError::Align { what: array, at: vaddr });
             }
-            field(size > 0 && size.is_multiple_of(8), "DT_INIT_ARRAYSZ", size)?;
-            file_of(vaddr, size, true, "DT_INIT_ARRAY")?;
-            Some((vaddr, size))
+            field(size > 0 && size.is_multiple_of(8), sized, size)?;
+            file_of(vaddr, size, true, array)?;
+            Ok(Some((vaddr, size)))
         }
-        _ => return Err(CheckError::Missing { what: "matching DT_INIT_ARRAY / DT_INIT_ARRAYSZ" }),
+        _ => Err(CheckError::Missing { what: unmatched }),
     };
+    let init_facts = pointer_array(init_array, init_arraysz, "DT_INIT_ARRAY", "DT_INIT_ARRAYSZ", "matching DT_INIT_ARRAY / DT_INIT_ARRAYSZ")?;
+    let fini_facts = pointer_array(fini_array, fini_arraysz, "DT_FINI_ARRAY", "DT_FINI_ARRAYSZ", "matching DT_FINI_ARRAY / DT_FINI_ARRAYSZ")?;
     let hash_at = file_of(hash, 8, false, "DT_HASH")?;
     let hash_idx = usize::try_from(hash_at).map_err(|_| CheckError::Bounds { what: "DT_HASH", at: hash_at })?;
     let nsyms = u64::from(get32(file, hash_idx + 4));
@@ -599,5 +607,5 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     if let Some(count) = relacount {
         field(count == u64::from(relative), "DT_RELACOUNT", count)?;
     }
-    Ok(ElfFacts { entry, relative, binds, tls_relocs, needed, init_array: init_facts, tls: tls_facts })
+    Ok(ElfFacts { entry, relative, binds, tls_relocs, needed, init_array: init_facts, fini_array: fini_facts, tls: tls_facts })
 }

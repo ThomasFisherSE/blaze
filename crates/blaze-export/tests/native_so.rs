@@ -66,7 +66,7 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 fn image(tp_rel: bool) -> Image<'static> {
     let a = alloc();
     let mut regions: AVec<'static, Placed> = Vec::new_in(a);
-    let rows: [(Region, u64, u64, u8); 12] = [
+    let rows: [(Region, u64, u64, u8); 13] = [
         (Region::Text, 0x1_0000, 8, 2),
         (Region::Const, 0x1_0008, 0, 0),
         (Region::EhFrame, 0x1_0008, 0, 3),
@@ -75,6 +75,7 @@ fn image(tp_rel: bool) -> Image<'static> {
         (Region::Data, 0x3_0000, 0x68, 3),
         (Region::Words, 0x3_0068, 8, 3),
         (Region::Inits, 0x3_0070, 8, 3),
+        (Region::Finis, 0x3_0078, 0, 3),
         (Region::ThreadVars, 0x3_0078, 0, 3),
         (Region::ThreadData, 0x3_0080, 8, 3),
         (Region::ThreadZero, 0x3_0088, 8, 3),

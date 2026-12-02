@@ -29,6 +29,11 @@
 //!   holds an absolute pointer (it needs a fixup).
 //! - `Words`: one 8-byte cell per [`Image::words`] name; the launcher fills cell i.
 //! - `Inits`: the members' initializer pointers in link order; `Image::inits` of them.
+//! - `Finis` (ELF): the members' `.fini_array` pointers in link order (`.fini_array.N` by
+//!   priority), the file's own `.fini_array`: the loader runs them, last first, when the
+//!   program exits or the library is unloaded (gABI "Initialization and Termination
+//!   Functions"), as it would a linked program's. A Mach-O image has none (`__mod_term_func`
+//!   is refused: dyld runs no term functions).
 //! - `ThreadVars`, `ThreadData`, `ThreadZero`: Mach-O `__thread_vars`, `__thread_data`,
 //!   `__thread_bss`; ELF `.tdata`, `.tbss` (the TLS template is `ThreadData` then
 //!   `ThreadZero`).
@@ -41,7 +46,7 @@ use crate::libraries::Linked;
 use crate::unwind::Row;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Region { Text, Const, EhFrame, UnwindInfo, Got, Data, Words, Inits, ThreadVars, ThreadData, ThreadZero, Zero }
+pub enum Region { Text, Const, EhFrame, UnwindInfo, Got, Data, Words, Inits, Finis, ThreadVars, ThreadData, ThreadZero, Zero }
 
 pub struct Placed { pub region: Region, pub at: u64, pub len: u64, pub align_log2: u8 }
 
