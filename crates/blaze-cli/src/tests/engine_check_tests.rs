@@ -2623,14 +2623,25 @@ fn missing_stored_answer_page_rebuilds_visibly_and_unwedges_checkout() {
     assert!(after.unreadable.is_none(), "no unreadable note after unwedging: {:?}", after.unreadable);
 }
 
-/// Whole-workspace `blaze check` followed by scoped `blaze test <pkg>`:
-/// 1. With 0 edits on a clean workspace: certifies directly from this checkout's `whole_root`
-///    (0 tasks entered, 0 Heads, 0 Bodies).
+/// Whole-workspace `blaze check` followed by scoped `blaze test <pkg>`. Features unify over the
+/// selection (graph.rs `Graph::new`), so the whole answer is not the scoped check's: it is its
+/// base, never its certificate (engine_check.rs `own_certifies`), and the scoped check's own
+/// answer certifies the next run.
+/// 1. With 0 edits on a clean workspace: clean, no certificate from `whole_root`; again: its own
+///    certificate (0 tasks entered).
 /// 2. With 0 edits when an unrelated sibling crate `b` has a type error: scoped check on `a`
-///    skips `b`'s error AND enters 0 Heads and 0 Bodies (reusing `whole_root`'s `dep` rows).
+///    skips `b`'s error, and its own answer certifies the next run.
 /// 3. After a 1-line body edit in `a` following whole `blaze check`: re-enters ONLY the edited
 ///    body (0 Heads, 0 unrelated Bodies in `dep` or `a`), under both `Driver::Auto` and
 ///    `Driver::Phases`.
+/// `blaze test -p a`'s opts under `driver`.
+fn test_a(io: &Io, driver: crate::engine_ready_edit::Driver) -> engine_check::Opts<'static> {
+    let mut test_a = opts(io, 2, false);
+    test_a.driver = driver;
+    test_a.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
+    test_a
+}
+
 #[test]
 fn scoped_check_after_whole_reuses_heads_and_bodies() {
     // --- Case 1: clean whole workspace -> 0-edit scoped test certifies directly ---
@@ -2657,11 +2668,11 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     scoped_opts.driver = crate::engine_ready_edit::Driver::Auto;
     scoped_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
     let (scoped_ids, scoped) = engine_opts(&io, scoped_opts);
+    println!("0-edit scoped after whole: entered {}, Heads {}, Bodies {}", scoped.entered, scoped.stages[blaze_engine::Stage::Heads.index()].entered, scoped.stages[blaze_engine::Stage::Bodies.index()].entered);
     assert!(scoped_ids.is_empty(), "scoped check must stay clean: {scoped_ids:?}");
-    assert!(scoped.certified, "0-edit scoped check after clean whole check must certify directly");
-    assert_eq!(scoped.entered, 0, "0-edit scoped check after clean whole check enters 0 tasks");
-    assert_eq!(scoped.stages[blaze_engine::Stage::Heads.index()].entered, 0, "0 Heads entered");
-    assert_eq!(scoped.stages[blaze_engine::Stage::Bodies.index()].entered, 0, "0 Bodies entered");
+    assert!(!scoped.certified, "a whole answer never certifies a scoped check");
+    let (again_ids, again) = engine_opts(&io, test_a(&io, crate::engine_ready_edit::Driver::Auto));
+    assert!(again_ids.is_empty() && again.certified && again.entered == 0, "the scoped check's own answer certifies: {again_ids:?}, entered {}", again.entered);
 
     // --- Case 2: 1-line body edit in `a` right after whole check (Auto driver) ---
     write(&io, "a/src/lib.rs", "pub fn two() -> u8 {\n    dep::helper() + 2\n}\n\npub fn untouched() -> u8 {\n    dep::one() + 2\n}\n");
@@ -2676,8 +2687,8 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
 
     // --- Case 2b: stale scoped `answer_root` -> edit -> whole `check` -> 0-edit scoped `test` ---
     // At this point `answer_root` for `a` exists. Edit `a/src/lib.rs`, run whole `check` (so
-    // `whole_root` is strictly fresher than `answer_root`), then run scoped `test -p a`: it must
-    // upgrade to `whole_root` and certify directly with 0 tasks entered.
+    // `whole_root` is strictly fresher than `answer_root`), then run scoped `test -p a`: it
+    // starts from `whole_root` (no certificate from it), and its own answer certifies the next.
     write(&io, "a/src/lib.rs", "pub fn two() -> u8 {\n    dep::helper() + 4\n}\n\npub fn untouched() -> u8 {\n    dep::one() + 2\n}\n");
     let (whole2_ids, _) = engine_from(&io, 2, false);
     assert!(whole2_ids.is_empty(), "updated whole check must stay clean: {whole2_ids:?}");
@@ -2685,9 +2696,11 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     upgrade_opts.driver = crate::engine_ready_edit::Driver::Auto;
     upgrade_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
     let (upgrade_ids, upgrade) = engine_opts(&io, upgrade_opts);
+    println!("scoped from a fresher whole: entered {}, Heads {}, Bodies {}", upgrade.entered, upgrade.stages[blaze_engine::Stage::Heads.index()].entered, upgrade.stages[blaze_engine::Stage::Bodies.index()].entered);
     assert!(upgrade_ids.is_empty(), "upgraded scoped check must stay clean: {upgrade_ids:?}");
-    assert!(upgrade.certified, "scoped check with stale answer_root must upgrade to fresh whole_root and certify");
-    assert_eq!(upgrade.entered, 0, "upgraded scoped check enters 0 tasks");
+    assert!(!upgrade.certified, "a whole answer never certifies a scoped check");
+    let (stood_ids, stood) = engine_opts(&io, test_a(&io, crate::engine_ready_edit::Driver::Auto));
+    assert!(stood_ids.is_empty() && stood.certified && stood.entered == 0, "the scoped check's own answer certifies: {stood_ids:?}, entered {}", stood.entered);
 
     // --- Case 3: whole check with unrelated broken sibling `b`, then 0-edit scoped `a` (Phases) ---
     let io2 = Io::simulated(SimWorld::new(43, Limits::USUAL));
@@ -2712,11 +2725,11 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     s2_opts.driver = crate::engine_ready_edit::Driver::Phases;
     s2_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
     let (s2_ids, s2) = engine_opts(&io2, s2_opts);
+    println!("0-edit Phases scoped after whole with `b` broken: entered {}, Heads {}, Bodies {}", s2.entered, s2.stages[blaze_engine::Stage::Heads.index()].entered, s2.stages[blaze_engine::Stage::Bodies.index()].entered);
     assert!(s2_ids.is_empty(), "scoped check on `a` must NOT report `b`'s error: {s2_ids:?}");
-    assert!(s2.certified, "0-edit scoped check after whole with unrelated broken `b` must certify directly by filtering whole_lines");
-    assert_eq!(s2.entered, 0, "0-edit scoped check enters 0 tasks");
-    assert_eq!(s2.stages[blaze_engine::Stage::Heads.index()].entered, 0, "0-edit Phases scoped check after whole must enter 0 Heads");
-    assert_eq!(s2.stages[blaze_engine::Stage::Bodies.index()].entered, 0, "0-edit Phases scoped check after whole must enter 0 Bodies");
+    assert!(!s2.certified, "a whole answer never certifies a scoped check");
+    let (s2_again_ids, s2_again) = engine_opts(&io2, test_a(&io2, crate::engine_ready_edit::Driver::Phases));
+    assert!(s2_again_ids.is_empty() && s2_again.certified && s2_again.entered == 0, "the scoped check's own answer certifies: {s2_again_ids:?}, entered {}", s2_again.entered);
 
     // 1-line edit in `a` right after whole check with broken `b` (Phases driver, fresh io3):
     let io3 = Io::simulated(SimWorld::new(45, Limits::USUAL));
@@ -2733,14 +2746,16 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     write(&io3, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
     write(&io3, "b/src/lib.rs", "pub fn wrong() -> u8 {\n    true\n}\n");
     let _ = engine_from(&io3, 2, false);
+    // The selection's first check: its own unit graph (features unify over it), so the heads
+    // that read the graph are entered once; its bodies stand on the whole answer's.
+    let (_, first) = engine_opts(&io3, test_a(&io3, crate::engine_ready_edit::Driver::Phases));
+    println!("first scoped after whole with `b` broken: entered {}, Heads {}, Bodies {}", first.entered, first.stages[blaze_engine::Stage::Heads.index()].entered, first.stages[blaze_engine::Stage::Bodies.index()].entered);
+    assert_eq!(first.stages[blaze_engine::Stage::Bodies.index()].entered, 0, "the selection's first check enters no body the whole answer checked");
     write(&io3, "a/src/lib.rs", "pub fn two() -> u8 {\n    dep::helper() + 3\n}\n\npub fn untouched() -> u8 {\n    dep::one() + 2\n}\n");
-    let mut s3_opts = opts(&io3, 2, false);
-    s3_opts.driver = crate::engine_ready_edit::Driver::Phases;
-    s3_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
-    let (s3_ids, s3) = engine_opts(&io3, s3_opts);
+    let (s3_ids, s3) = engine_opts(&io3, test_a(&io3, crate::engine_ready_edit::Driver::Phases));
     assert!(s3_ids.is_empty(), "edited scoped check on `a` must NOT report `b`'s error: {s3_ids:?}");
-    assert_eq!(s3.stages[blaze_engine::Stage::Heads.index()].entered, 0, "1-line edit Phases scoped check after whole must enter 0 Heads");
-    assert_eq!(s3.stages[blaze_engine::Stage::Bodies.index()].entered, 2, "1-line edit Phases scoped check after whole must enter ONLY `a::two` (lib + test)");
+    assert_eq!(s3.stages[blaze_engine::Stage::Heads.index()].entered, 0, "1-line edit Phases scoped check must enter 0 Heads");
+    assert_eq!(s3.stages[blaze_engine::Stage::Bodies.index()].entered, 2, "1-line edit Phases scoped check must enter ONLY `a::two` (lib + test)");
 
     // --- Case 4: dep has a #[cfg(test)]-only error; scoped test on `a` must stay clean ---
     let io4 = Io::simulated(SimWorld::new(47, Limits::USUAL));
@@ -2760,13 +2775,13 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     s4_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
     let (s4_ids, s4) = engine_opts(&io4, s4_opts);
     assert!(s4_ids.is_empty(), "scoped test on `a` must NOT inherit dep's #[cfg(test)] error: {s4_ids:?}");
-    assert!(s4.certified, "0-edit scoped check narrowing away dep's #[cfg(test)] error must certify directly");
-    assert_eq!(s4.entered, 0, "0 tasks entered when narrowing away dep-test error");
-    assert_eq!(s4.stages[blaze_engine::Stage::Heads.index()].entered, 0, "0 Heads entered when narrowing away dep-test error");
+    assert!(!s4.certified, "a whole answer never certifies a scoped check");
     assert_eq!(s4.stages[blaze_engine::Stage::Bodies.index()].entered, 0, "0 Bodies entered when narrowing away dep-test error");
+    let (s4_again_ids, s4_again) = engine_opts(&io4, test_a(&io4, crate::engine_ready_edit::Driver::Auto));
+    assert!(s4_again_ids.is_empty() && s4_again.certified && s4_again.entered == 0, "the scoped check's own answer certifies: {s4_again_ids:?}, entered {}", s4_again.entered);
 
     // --- Case 5: dep has a shared-view body error (reached by both dep-lib and dep-test);
-    // 0-edit scoped test on `a` must certify directly AND report `dep`'s error ---
+    // 0-edit scoped test on `a` must report `dep`'s error, and its own answer certify it ---
     let io5 = Io::simulated(SimWorld::new(49, Limits::USUAL));
     write(&io5, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"a\"]\nresolver = \"2\"\n");
     write(&io5, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
@@ -2780,6 +2795,9 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     s5_opts.scope = crate::engine_check::CheckScope::Test { packages: &["a"], bin: None, bin_roots: &[] };
     let (s5_ids, s5) = engine_opts(&io5, s5_opts);
     assert!(s5_ids.iter().any(|(code, _)| code == "types"), "scoped test on `a` must still report dep::one error: {s5_ids:?}");
-    assert!(s5.certified, "0-edit scoped check with in-scope dep error must certify directly with filtered VIEW");
-    assert_eq!(s5.entered, 0, "0 tasks entered when certifying filtered VIEW error");
+    assert!(!s5.certified, "a whole answer never certifies a scoped check");
+    assert_eq!(s5.stages[blaze_engine::Stage::Bodies.index()].entered, 0, "0 Bodies entered: `dep::one`'s error stands from the whole answer");
+    let (s5_again_ids, s5_again) = engine_opts(&io5, test_a(&io5, crate::engine_ready_edit::Driver::Auto));
+    assert!(s5_again_ids.iter().any(|(code, _)| code == "types"), "the certified scoped check still reports dep::one's error: {s5_again_ids:?}");
+    assert!(s5_again.certified && s5_again.entered == 0, "the scoped check's own answer certifies, entered {}", s5_again.entered);
 }
