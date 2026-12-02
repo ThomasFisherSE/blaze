@@ -3909,6 +3909,9 @@ mod kept_body_tests {
         fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs {
             self.program.fn_attrs(owner)
         }
+        fn target_features(&self, owner: ItemKey) -> &str {
+            self.program.target_features(owner)
+        }
         fn static_item(&self, item: ItemKey) -> Option<blaze_build::StaticItem> {
             self.program.static_item(item)
         }

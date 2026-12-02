@@ -1180,6 +1180,10 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         self.0.fn_attrs(owner)
     }
 
+    fn target_features(&self, owner: ItemKey) -> &str {
+        self.0.target_features(owner)
+    }
+
     /// The front end resolves the function's own or inherited caller-tracking attribute.
     /// Trait methods are resolved to their concrete impl item first so an impl-only
     /// `#[track_caller]` (such as `Result::from_residual`) matches between caller and callee.

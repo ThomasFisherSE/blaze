@@ -356,6 +356,17 @@ pub trait Adts {
         blaze_lir::func::FnAttrs::default()
     }
 
+    /// The target features fn item `owner`'s body is built for (`#[target_feature(enable =
+    /// "..")]`, the Reference, "The `target_feature` attribute"), in LIR's `features` form:
+    /// LLVM's `"target-features"` (`+avx,+avx2,+sse4.2,..`), closed under what each feature
+    /// implies. The builders write it on the body and on every closure the body defines (which
+    /// inherits its features, as in rustc); the inliner inlines a callee only into a caller with
+    /// all of them (blaze-lir inline.rs `features_within`). Empty: the target's base.
+    fn target_features(&self, owner: ItemKey) -> &str {
+        let _ = owner;
+        ""
+    }
+
     /// Whether `+ - *`, shifts and unary `-` on integers panic on overflow (the Reference,
     /// [expr.operator.int-overflow]: "Integer operators will panic when they overflow when
     /// compiled in debug mode. The -C debug-assertions and -C overflow-checks compiler flags

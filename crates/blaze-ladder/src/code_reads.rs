@@ -945,6 +945,12 @@ impl Adts for Recorded<'_> {
         self.world.fn_attrs(owner)
     }
 
+    /// Not recorded, as `fn_attrs` is not: asked only of the instance's own fn (its body or
+    /// a closure it defines), whose attributes are its text, in the key's body digest.
+    fn target_features(&self, owner: ItemKey) -> &str {
+        self.world.target_features(owner)
+    }
+
     fn overflow_checks(&self) -> blaze_build::OverflowChecks {
         self.world.overflow_checks()
     }
