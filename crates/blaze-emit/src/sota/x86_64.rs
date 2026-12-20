@@ -25,11 +25,11 @@ use blaze_lir::{
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
 
-use super::CallMode;
+use super::{CallMode, EmitProfile};
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
-use super::layout::compute_block_layout;
+use super::layout::{compute_block_layout, compute_fast_block_layout};
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
 
@@ -1169,15 +1169,17 @@ fn emit_parallel_x64_xmm<A: Allocator>(
     }
 }
 
-/// Emits native System V AMD64 machine code for verified, optimized `view`.
+/// Emits native System V AMD64 machine code for verified, optimized `view`, its blocks laid
+/// out as `profile` says (Fast: reverse postorder; Sota: Ext-TSP).
 pub(crate) fn emit_sota_x64<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
     features: u64,
+    profile: EmitProfile,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_sota_x64_insts(view, names, call_mode, features, alloc).map(|(emitted, _insts)| emitted)
+    emit_sota_x64_insts(view, names, call_mode, features, profile, alloc).map(|(emitted, _insts)| emitted)
 }
 
 /// [`emit_sota_x64`], also answering the bytes of instructions at the code's start: what
@@ -1202,6 +1204,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     names: &dyn Names,
     call_mode: CallMode,
     features: u64,
+    profile: EmitProfile,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32), TierError> {
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
@@ -1212,7 +1215,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: check").entered();
     check_x64_subset(&view, has_bmi2, has_fma, has_avx2, has_avx512)?;
     drop(phase);
-    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: tail calls and block layout").entered();
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: block order and tail calls").entered();
 
     // Each `unreachable`'s ordinal among the function's in the input's layout order (what a
     // build's `TrapSource` names), counted before the blocks are reordered below.
@@ -1293,8 +1296,14 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             out_area = out_area.max(u64::from(bytes).next_multiple_of(16));
         }
     }
-    let block_order = compute_block_layout(&view, alloc).order;
-
+    drop(phase);
+    // The blocks' order: Fast's the reverse postorder alone (`O(V + E)`, a first call's
+    // latency), Sota's Ext-TSP over static frequencies, as the AArch64 tier picks them.
+    let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: block layout").entered();
+    let block_order = match profile {
+        EmitProfile::Fast => compute_fast_block_layout(&view, alloc).order,
+        EmitProfile::Sota => compute_block_layout(&view, alloc).order,
+    };
     drop(phase);
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: slots, uses and constants").entered();
 
@@ -6967,7 +6976,7 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
 
-    use super::{CallMode, emit_sota_x64};
+    use super::{CallMode, EmitProfile, emit_sota_x64};
 
     struct NoNames;
 
@@ -7032,6 +7041,7 @@ mod tests {
                 &NoNames,
                 CallMode::DirectBl,
                 Machine::AVX2 | Machine::FMA,
+                EmitProfile::Sota,
                 alloc,
             )
             .expect("x86-64 FMA3 emits");
@@ -7043,7 +7053,7 @@ mod tests {
 
             // Strict `Op::Fma` without `Machine::FMA` must refuse (single-rounding semantics).
             assert!(
-                emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc).is_err(),
+                emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc).is_err(),
                 "Op::Fma without Machine::FMA must be refused"
             );
         }
@@ -7072,7 +7082,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("vector Fmuladd LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc)
             .expect("Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
@@ -7110,7 +7120,7 @@ mod tests {
                 b.ret(&[]);
                 let func = b.finish_checked().expect("vector min/max LIR builds");
 
-                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc)
                     .expect("vector min/max emits");
                 assert!(
                     has_vex3(&emitted.code, 2, false, l256, expected_opc),
@@ -7136,7 +7146,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("prefetch LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, EmitProfile::Sota, alloc)
             .expect("blaze.prefetch.r1 emits on baseline x86-64");
         assert!(
             emitted.code.windows(2).any(|w| w == [0x0f, 0x18]),
@@ -7177,7 +7187,7 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().expect("tbl16 LIR builds");
 
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc)
             .expect("blaze.neon.tbl16 emits with AVX2");
         assert!(
             has_vex3(&emitted.code, 1, false, false, 0xdc),
@@ -7225,7 +7235,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("sdot/udot LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc)
                 .expect("blaze.neon.sdot/udot emits with AVX2");
             assert!(has_vex3(&emitted.code, 2, false, true, ext_opc), "expected vpmov[sz]xbw ymm for {name}");
             assert!(has_vex3(&emitted.code, 1, false, true, 0xf5), "expected vpmaddwd ymm for {name}");
@@ -7268,7 +7278,7 @@ mod tests {
                 b.ret(&[elem]);
                 let func = b.finish_checked().expect("extract LIR builds");
 
-                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, EmitProfile::Sota, alloc)
                     .expect("baseline SSE2 Op::Extract must emit cleanly");
                 assert!(emitted.relocs.is_empty(), "extract must emit zero relocs");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3), "extract fn must end in ret");
@@ -7313,7 +7323,7 @@ mod tests {
             b.ret(&[elem]);
             let func = b.finish_checked().expect("avx2 extract LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, EmitProfile::Sota, alloc)
                 .expect("AVX2 256-bit Op::Extract must emit cleanly");
             assert!(
                 has_vex3(&emitted.code, 3, false, true, 0x39),
@@ -7342,7 +7352,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("x64 small memmove LIR builds");
 
-            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, EmitProfile::Sota, alloc)
                 .expect("x64 small const memmove must emit cleanly");
             assert!(emitted.relocs.is_empty(), "n={n}: inline x64 memmove must have zero relocs");
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
@@ -7360,7 +7370,7 @@ mod tests {
         b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
         b.ret(&[]);
         let func = b.finish_checked().expect("x64 large memmove LIR builds");
-        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("x64 memmove > 32B calls the routine");
+        let emitted = emit_sota_x64(func.view(), &NoNames, CallMode::DirectBl, 0, EmitProfile::Sota, alloc).expect("x64 memmove > 32B calls the routine");
         assert!(!emitted.relocs.is_empty(), "x64 memmove > 32B: a call to the C routine, relocated");
     }
 
@@ -7401,7 +7411,7 @@ mod tests {
         assert_eq!(CodeView::read(&bytes).expect("reads back").arch(), Arch::X86_64);
 
         let clz = one_op(Some(Op::Clz), alloc);
-        let base = emit_sota_x64(clz.verified().view(), &NoNames, CallMode::GotSlot, 0, alloc).expect("base x86-64 Sota makes `clz`");
+        let base = emit_sota_x64(clz.verified().view(), &NoNames, CallMode::GotSlot, 0, EmitProfile::Sota, alloc).expect("base x86-64 Sota makes `clz`");
         assert!(!base.code.windows(3).any(|w| w == [0xf3, 0x0f, 0xbd]), "base x86-64 Sota has no `lzcnt`");
         assert!(base.code.windows(2).any(|w| w == [0x0f, 0xbd]), "base x86-64 Sota's `clz` is `bsr`");
         let (record, _, _) = crate::emit_sota_record_measured(clz.verified(), &NoNames, &RoutinePlaces::NONE, x86, &[], alloc)

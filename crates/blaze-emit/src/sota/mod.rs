@@ -743,7 +743,8 @@ impl<F: Tier> Tier for Sota<F> {
                 }
             }
             Arch::X86_64 => {
-                x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
+                let profile = if fast_mode { EmitProfile::Fast } else { EmitProfile::Sota };
+                x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, profile, alloc)
             }
         };
         match emit_res {
@@ -1424,7 +1425,7 @@ pub fn emit_sota_x64_record<'a>(
         if !traps.is_empty() && unreachables(v.view()) != built_unreachables {
             return Err(refused("the mid-end changed the function's `unreachable`s, which the build's trap sources name"));
         }
-        let (emitted, insts) = x86_64::emit_sota_x64_insts(v.view(), names, CallMode::GotSlot, machine.features, alloc)
+        let (emitted, insts) = x86_64::emit_sota_x64_insts(v.view(), names, CallMode::GotSlot, machine.features, opts.emit_profile(), alloc)
             .map_err(|refusal| RecordEmitError::Refused { arch: Arch::X86_64, refusal })?;
         let _span = blaze_trace::info_span!(target: "blaze", "sota x64 record: code record").entered();
         x64_emitted_to_code_record(emitted, insts, traps, alloc)

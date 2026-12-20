@@ -24,8 +24,8 @@ use blaze_lir::{Flags, Op, Scalar, Ty, Value, VerifiedFunc};
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Arch, Machine, Named, Names, Outside, RoutinePlaces, features};
 
-use super::CallMode;
 use super::enc_x64::{self as x64, Cc};
+use super::{CallMode, EmitProfile};
 use super::x86_64::emit_sota_x64_insts;
 
 /// The extension an instruction needs; [`Ext::Base`] for x86-64-v1.
@@ -914,7 +914,7 @@ fn sweep(features: u64, allowed: &[&str]) -> (std::vec::Vec<String>, usize) {
     let mut emitted = 0;
     for shape in corpus() {
         let func = build(shape, "", alloc);
-        let Ok((out, insts)) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, features, alloc) else {
+        let Ok((out, insts)) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, features, EmitProfile::Sota, alloc) else {
             continue; // refused by name: no code, nothing past the base
         };
         emitted += 1;
@@ -970,7 +970,7 @@ fn base_code_is_within_x86_64_v1() {
 fn the_check_sees_lzcnt_under_bmi2() {
     let alloc = test_alloc();
     let func = build(Shape::Un(Op::Clz, Ty::I64), "", alloc);
-    let (out, insts) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, Machine::BMI2, alloc).expect("clz emits under BMI2");
+    let (out, insts) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, Machine::BMI2, EmitProfile::Sota, alloc).expect("clz emits under BMI2");
     let bad = past(&out.code, insts, &base_names()).expect("the code decodes");
     assert!(bad.iter().any(|b| b.starts_with("Lzcnt")), "lzcnt past the base: {bad:?}");
 }
