@@ -164,8 +164,10 @@
 //! the command makes anyway, so no command ever waits on cleanup. A retired file also waits
 //! for every live lease whose holder opened before it was retired. A commit whose roots name
 //! a record a slice swept since it was read carries the record forward from its own mapping
-//! into a segment of its own and flips again (at most [`CARRY_ROUNDS`]), so no command's
-//! work after its answer is refused or lost.
+//! into a segment of its own and flips again, so no command's work after its answer is
+//! refused or lost: once for each slice that lands under it, however many (`blaze gc` flips
+//! slice after slice), each round carrying records no earlier round did, so a commit's rounds
+//! are bounded by the records its roots reuse, never by a count of slices.
 //!
 //! A root may name INDEXES instead of records ([`Plain::root_through`], its record filed under
 //! blaze-keyed's `ReservedTag::IndexedRoot`): an index ([`Plain::index`], `ReservedTag::Index`) is one record of sorted
@@ -238,7 +240,7 @@ pub(crate) fn test_root() -> blaze_mem::Frame {
 }
 
 pub use self::core::{
-    Batch, CACHEDIR_SIGNATURE, CACHEDIR_TAG, CARRY_ROUNDS, CommitDurability, Committed, DEFAULT_MAX_STORE_BYTES, Found, GRACE_NS, GcPlan, Got, INDEX_KEYS_MOST, LEASE_NS, LentRecord, Liveness,
+    Batch, CACHEDIR_SIGNATURE, CACHEDIR_TAG, CommitDurability, Committed, DEFAULT_MAX_STORE_BYTES, Found, GRACE_NS, GcPlan, Got, INDEX_KEYS_MOST, LEASE_NS, LentRecord, Liveness,
     LockStep, LockWaited, Lost, MIN_MAX_STORE_BYTES, Named, NoPidCheck, POINTER_LEN, PidCheck, PidLiveness, Placed, Plain, PlainConfig, Probe, Probes, PutError, PutPath, ROOT_INDEXES_MOST,
     ROOT_LIFE_NS, Renewed, Report, SEGMENTS_MOST, SLICE_BYTES, SWEEP_BYTES, Scrubbed, Sliced, TAGS, TOUCH_NS, WATERMARK_HIGH_PCT, WATERMARK_LOW_PCT, WINDOW, beside_key, store_leaf,
     watermark_bytes,
