@@ -79,6 +79,10 @@ pub enum Malformed {
     Unreached(ExprId),
     /// A `break` or `continue` whose target is not an enclosing loop or block.
     BreakTarget(ExprId),
+    /// A call whose arguments were taken as its callee's const generics
+    /// (rules/legacy_const.rs `legacy_const_inputs`) with no callee row or signature left when
+    /// they are bound (`bind_legacy_consts`).
+    LegacyConstCall(ExprId),
     /// A hole (`_`) in a type the world answered.
     HoleInAnswer,
     /// The world's `Question::AssocGenerics(trait_, name)` counts `answered` parameters for

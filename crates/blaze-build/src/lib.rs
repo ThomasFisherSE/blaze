@@ -462,17 +462,6 @@ pub trait Adts {
         None
     }
 
-    /// For fn item `item` with `#[rustc_legacy_const_generics(i, ..)]` (stdarch's
-    /// `vget_lane_u64(v, 0)`), the positions of a call's arguments that are its own const
-    /// generic arguments: the checker made them the callee's generic arguments (blaze-typeck
-    /// rules/legacy_const.rs), so the call passes only the arguments at the other positions.
-    /// Empty for any other fn; a world that does not know the attribute (the default) never
-    /// sees such a call checked, as the checker refuses its count (E0061).
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        let _ = item;
-        &[]
-    }
-
     /// The text of string literal `expr` of the body of `owner` (its escapes processed).
     fn str_lit(&self, owner: ItemKey, expr: ExprId) -> Option<&str> {
         let _ = (owner, expr);

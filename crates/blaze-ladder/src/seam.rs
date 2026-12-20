@@ -138,13 +138,6 @@ pub trait FrontEnd {
         let _ = key;
         None
     }
-    /// For fn `key` under `#[rustc_legacy_const_generics(i, ..)]`, the listed argument
-    /// positions (blaze-build `Adts::legacy_const_generics`); empty for any other fn. The old
-    /// front reads no such attribute, so its answer is empty.
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        let _ = key;
-        &[]
-    }
     fn entry(&self) -> Option<usize>;
     /// Types of heads, including the return type in `rust_start`.
     fn types(&self) -> PTys<'_>;

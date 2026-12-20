@@ -6906,15 +6906,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     }
                     return Ok(());
                 }
-                // A `#[rustc_legacy_const_generics]` argument is the callee's const generic, not a
-                // value it is passed (`Self::legacy_listed`).
-                let listed = self.legacy_listed(callee, item, list.len())?;
+                // Only the value arguments: a `#[rustc_legacy_const_generics]` argument is the
+                // callee's const generic, not a value it is passed (`Checked::value_args`).
+                let checked = self.checked;
+                let mut values = Vec::new_in(self.alloc);
+                values.extend(checked.value_args(list));
                 let by_value_dyn = matches!(self.dyn_slot(e, Instance { item, args: fn_args })?, Some(DynSlot { by_value: true, .. }));
                 self.work.push(Task::Call(e));
-                for (k, &a) in list.iter().enumerate().rev() {
-                    if listed.contains(&(k as u32)) {
-                        continue;
-                    }
+                for &(k, a) in values.iter().rev() {
                     if k == 0 && by_value_dyn {
                         self.work.push(Task::Place(a));
                         continue;
@@ -7414,37 +7413,6 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
-    /// The positions of the arguments of call `callee(..)` (`n` of them, of fn item `item`)
-    /// that are the callee's own const generic arguments under
-    /// `#[rustc_legacy_const_generics(i, ..)]` (`Adts::legacy_const_generics`): the checker's
-    /// test (blaze-typeck rules/legacy_const.rs `legacy_sig`) on the callee as written, a path
-    /// with no qualified-self anchor and no lang item, naming `item` itself, whose last segment
-    /// writes no generic arguments, with every listed position below `n`. Empty when the rule
-    /// does not apply: the call then passes every argument. A listed argument is a constant
-    /// (a literal, a const parameter, a constant item), so leaving it unevaluated drops no
-    /// effect.
-    fn legacy_listed(&self, callee: ExprId, item: ItemKey, n: usize) -> Result<&'x [u32], BuildError> {
-        let adts: &'x dyn Adts = self.adts;
-        let listed = adts.legacy_const_generics(item);
-        if listed.is_empty() {
-            return Ok(&[]);
-        }
-        let Expr::Path(p) = self.expr(callee)? else { return Ok(&[]) };
-        let path = *self.body.paths.get(p.0 as usize).ok_or(malformed("a callee's path past `paths`"))?;
-        if path.anchor.is_some() || path.lang.is_some() || self.expr_def(callee) != Some(Def::Fn(item)) {
-            return Ok(&[]);
-        }
-        let segs = self.body.segments.get(path.segments.range()).ok_or(malformed("a callee's path segments past `segments`"))?;
-        match segs.last() {
-            Some(last) if !last.has_args => {}
-            _ => return Ok(&[]),
-        }
-        if listed.iter().any(|&i| i as usize >= n) {
-            return Ok(&[]);
-        }
-        Ok(listed)
-    }
-
     fn call(&mut self, e: ExprId) -> Result<(), BuildError> {
         // The arguments in order (a method's receiver first) and the callee instance: its item
         // and its call's arguments, grounded at this instance's.
@@ -7458,10 +7426,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let t = self.adjusted_ty(callee)?;
                 match self.node_at(callee, t)? {
                     PNode::FnDef(item, args) => {
-                        // Only the value arguments: the listed ones were not evaluated (`expr`'s
-                        // `Expr::Call` arm), they are in `args` as const generics.
-                        let listed = self.legacy_listed(callee, item, written.len())?;
-                        list.extend(written.iter().enumerate().filter(|&(k, _)| !listed.contains(&(k as u32))).map(|(_, &a)| a));
+                        // Only the value arguments: a const generic one was not evaluated
+                        // (`expr`'s `Expr::Call` arm), it is in `args` (`Checked::value_args`).
+                        let checked = self.checked;
+                        list.extend(checked.value_args(written).map(|(_, a)| a));
                         Instance { item, args }
                     }
                     PNode::FnPtr(sig_list, header) => {

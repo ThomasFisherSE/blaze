@@ -2154,7 +2154,6 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { self.front.def_site(item) }
     fn expr_site(&self, owner: ItemKey, expr: blaze_typeck::ExprId) -> Option<u32> { self.front.expr_site(owner, expr) }
     fn c_variadic(&self, item: ItemKey) -> Option<u32> { self.front.c_variadic(item) }
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] { self.front.legacy_const_generics(item) }
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> { self.front.static_item(item) }
     fn const_value(&self, item: ItemKey, args: &[PTy]) -> Option<&crate::seam::SeamData> { self.front.const_value(item, args) }
     fn const_block_value(&self, owner: ItemKey, block: blaze_typeck::ExprId, args: &[PTy]) -> Option<&crate::seam::SeamData> { self.front.const_block_value(owner, block, args) }
@@ -2347,7 +2346,6 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             | ReadKind::Nounwind
             | ReadKind::TrackCaller
             | ReadKind::CVariadic
-            | ReadKind::LegacyConstGenerics
             | ReadKind::ForeignFn
             | ReadKind::PolyBodyText
             | ReadKind::ObjectTrait
@@ -2386,7 +2384,6 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             ReadKind::Abi
             | ReadKind::Nounwind
             | ReadKind::CVariadic
-            | ReadKind::LegacyConstGenerics
             | ReadKind::ForeignFn
             | ReadKind::PolyBodyText => {
                 if program.head_row(item).is_err() {

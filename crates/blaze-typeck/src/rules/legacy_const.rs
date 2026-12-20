@@ -18,15 +18,19 @@
 //! ([`Machine::legacy_const_inputs`]), so the count matches and the argument is coerced to that
 //! type as a value argument would be; once every argument is typed, each one's constant is the
 //! const generic argument ([`Machine::bind_legacy_consts`]), and the record's callee is
-//! `vget_lane_u64::<0>`. The code builder passes only the arguments at the other positions.
+//! `vget_lane_u64::<0>`. The decision is made once, where the inputs are laid, and kept as
+//! `Checked::const_generic_args`: every stage after the check that pairs a call's arguments
+//! with its callee's parameters (the code builders, the flow lowering and so the borrow check)
+//! reads it through `Checked::value_args` and passes only the arguments at the other
+//! positions, never deciding again.
 //!
 //! The constant of an argument: an integer literal's value (`BodyView::call_arg_ints`, the
 //! lowering's), `-` of one at a fixed-width signed type, `true`/`false`, a const parameter of
-//! the body's item, or a constant item with no generics. Any other constant expression (a
-//! block, arithmetic, a `const fn` call) is an anonymous constant of the body, valued by the
-//! lowering's caller, the one home of written constants (blaze-lower `Types::legacy_term`,
-//! `BodyView::legacy_args`): its term, or a hole with the gap listed. A caller that resolves no
-//! names gives none, and that argument is refused by name. A value that is no constant (a
+//! the body's item. A constant item and any other constant expression (a block, arithmetic, a
+//! `const fn` call, an anonymous constant of the body) are valued by the lowering's caller, the
+//! one home of written constants (blaze-lower `Types::legacy_term`, `BodyView::legacy_args`):
+//! its term, or a hole with the gap listed. A caller that resolves no names gives none, and
+//! that argument is refused by name. A value that is no constant (a
 //! local) is E0435 in rustc, a named gap here too until the checker has that code.
 
 use crate::body::{Expr, Lit, UnOp};
@@ -112,13 +116,21 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         self.lower(consts.types, pt, Lower::Args(empty), cause)
     }
 
-    /// The formal inputs of a call of fn item `k` through `callee` with `n` arguments: for a
-    /// call that passes const generics by position ([`Self::legacy_sig`]), `inputs` with the
-    /// declared type of the matching const parameter inserted at each listed position;
-    /// otherwise `inputs` as they are.
-    pub(crate) fn legacy_const_inputs(&mut self, callee: ExprId, k: ItemKey, inputs: TyList, n: usize) -> Result<TyList, Stop> {
-        let Some(sig) = self.legacy_sig(callee, k, n)? else { return Ok(inputs) };
+    /// The formal inputs of call `e` of fn item `k` through `callee` with the arguments
+    /// `args`: for a call that passes const generics by position ([`Self::legacy_sig`]),
+    /// `inputs` with the declared type of the matching const parameter inserted at each listed
+    /// position, and each listed argument recorded in `const_generic_args` (the one decision:
+    /// `Checked::const_generic_args`, which every later stage reads); otherwise `inputs` as they
+    /// are.
+    pub(crate) fn legacy_const_inputs(&mut self, callee: ExprId, k: ItemKey, inputs: TyList, args: &[ExprId]) -> Result<TyList, Stop> {
+        let Some(sig) = self.legacy_sig(callee, k, args.len())? else { return Ok(inputs) };
         let listed = sig.legacy_const_generics;
+        for &i in listed {
+            // `legacy_sig` held every listed position below `args.len()`.
+            if let Some(&a) = args.get(i as usize) {
+                self.const_generic_args.push(a);
+            }
+        }
         let declared = self.list(inputs);
         let total = declared.len() + listed.len();
         let mut all: Vec<Ty, _> = Vec::with_capacity_in(total, self.alloc);
@@ -136,15 +148,22 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         self.mk_list(&all)
     }
 
-    /// After every argument of call `e` (callee `callee`) is typed: for a call that passes const
-    /// generics by position, each listed argument's constant ([`Self::legacy_term`]) is unified
-    /// with the callee's matching const generic argument (a const variable the path made), so
-    /// the record's callee holds the value (`vget_lane_u64::<0>`).
-    pub(crate) fn bind_legacy_consts(&mut self, e: ExprId, callee: ExprId, args: &[ExprId]) -> Result<(), Stop> {
-        let Some(&(_, k, fargs)) = self.callees.iter().rev().find(|c| c.0 == e) else {
+    /// After every argument of call `e` is typed: for a call that passes const generics by
+    /// position (its arguments recorded in `const_generic_args` by
+    /// [`Self::legacy_const_inputs`], not decided again here), each listed argument's constant
+    /// ([`Self::legacy_term`]) is unified with the callee's matching const generic argument (a
+    /// const variable the path made), so the record's callee holds the value
+    /// (`vget_lane_u64::<0>`).
+    pub(crate) fn bind_legacy_consts(&mut self, e: ExprId, args: &[ExprId]) -> Result<(), Stop> {
+        if !args.iter().any(|a| self.const_generic_args.scan_for(a).is_some()) {
             return Ok(());
+        }
+        let Some(&(_, k, fargs)) = self.callees.iter().rev().find(|c| c.0 == e) else {
+            return Err(CheckError::Malformed(crate::error::Malformed::LegacyConstCall(e)).into());
         };
-        let Some(sig) = self.legacy_sig(callee, k, args.len())? else { return Ok(()) };
+        let Some(sig) = self.reads.fn_sig(k)? else {
+            return Err(CheckError::Malformed(crate::error::Malformed::LegacyConstCall(e)).into());
+        };
         let listed = sig.legacy_const_generics;
         for (i, &arg) in args.iter().enumerate() {
             let Some(r) = rank(listed, i as u32) else { continue };
@@ -201,9 +220,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 let def = self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, def)| def);
                 match def {
                     Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
-                    Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
-                        Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
-                        None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
+                    // A constant item: its value as the lowering's caller gave it, the one home of
+                    // written constants (`BodyView::legacy_args`, blaze-lower `legacy_args`).
+                    Some(Def::Const(_)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.body.legacy_arg(arg) {
+                        Some(t) => self.lower_len(t, At::Expr(arg)),
+                        None => Err(CheckError::Unported("a constant item passed as a legacy const generic that the lowering's caller did not value (BodyView::legacy_args)").into()),
                     },
                     // A path that did not resolve as a value is reported where it is written.
                     None => Ok(self.common.err),

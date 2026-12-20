@@ -111,12 +111,6 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        let r = self.inner.legacy_const_generics(key);
-        self.note(format_args!("legacy_const_generics {key:?}"), |o| write!(o, "{r:?}"));
-        r
-    }
-
     fn entry(&self) -> Option<usize> {
         let r = self.inner.entry();
         self.note(format_args!("entry"), |o| write!(o, "{:?}", r.map(|i| self.key_of(i))));

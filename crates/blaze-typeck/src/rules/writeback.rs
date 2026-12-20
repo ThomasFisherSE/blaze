@@ -979,6 +979,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut index_mut: Vec<crate::ids::ExprId, Alloc<'a>> = Vec::with_capacity_in(self.index_mut.len(), alloc);
         index_mut.extend_from_slice(&self.index_mut);
         index_mut.sort_unstable();
+        // The call arguments that are const generics (rules/legacy_const.rs), sorted, once each.
+        let mut const_generic_args: Vec<crate::ids::ExprId, Alloc<'a>> = Vec::with_capacity_in(self.const_generic_args.len(), alloc);
+        const_generic_args.extend_from_slice(&self.const_generic_args);
+        const_generic_args.sort_unstable();
+        const_generic_args.dedup();
         let mut coroutine_witnesses = Vec::with_capacity_in(self.futures.len(), alloc);
         coroutine_witnesses.extend(self.futures.iter().map(|f| (f.expr, f.witness)));
         coroutine_witnesses.sort_unstable_by_key(|r| r.0);
@@ -995,6 +1000,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             undecided,
             inferred_output,
             index_mut,
+            const_generic_args,
             suggests,
             hidden,
             promoted,

@@ -264,8 +264,9 @@ struct Fun {
     generics: u32,
     inputs: Vec<PTy, Global>,
     output: PTy,
-    /// Its `#[rustc_legacy_const_generics(..)]` positions (`FnSig::legacy_const_generics`,
-    /// `Adts::legacy_const_generics`); empty for most.
+    /// Its `#[rustc_legacy_const_generics(..)]` positions (`FnSig::legacy_const_generics`: the
+    /// checker's, which the builder reads back as `Checked::const_generic_args`); empty for
+    /// most.
     legacy_const_generics: Vec<u32, Global>,
 }
 
@@ -969,10 +970,6 @@ impl Adts for TestAdts<'_> {
                 Abi::Rust
             }
         })
-    }
-
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        self.world.fns.iter().find(|f| f.key == item).map(|f| &f.legacy_const_generics[..]).unwrap_or(&[])
     }
 
     /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.

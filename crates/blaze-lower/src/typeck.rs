@@ -156,7 +156,7 @@ pub trait Types {
     }
 
     /// A value argument `arg` (argument number `position`) of a call whose callee is the
-    /// plain path `path`, when the argument is no literal, no `-` of one and no path. If the
+    /// plain path `path`, when the argument is no literal, no `-` of one and no local. If the
     /// path names a fn under `#[rustc_legacy_const_generics]` that lists `position`, the
     /// argument is that fn's next own const generic argument, an ANONYMOUS CONSTANT (rustc,
     /// compiler/rustc_ast_lowering/src/expr.rs `lower_legacy_const_generics`: `f(a, 32 - 12)`
@@ -1078,9 +1078,11 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// `#[rustc_legacy_const_generics]` position: its term, by the caller
     /// ([`Types::legacy_term`]), into `legacy_args`. Only a plain path callee can name such a
     /// fn (blaze-typeck rules/legacy_const.rs). The forms blaze-typeck's `legacy_term` reads
-    /// itself are not asked (a literal, `-` of one, a path or a local, through parentheses),
-    /// so a call costs a question only for an argument written as an expression. A gap is a
-    /// hole with the gap listed ([`Conv::term`]).
+    /// itself are not asked (a literal, `-` of one or a local, through parentheses), so a call
+    /// costs a question only for an argument written as an expression or a path. A path is
+    /// asked: a constant item's value is the caller's to give, the one home of written
+    /// constants (a const parameter's answer is not read: the checker takes the parameter
+    /// itself). A gap is a hole with the gap listed ([`Conv::term`]).
     fn legacy_args(&mut self, callee: ExprId, args: List) -> Result<(), Refused> {
         let Expr::Path(path) = self.v.expr(callee)? else { return Ok(()) };
         for (position, &a) in self.v.ids(args)?.iter().enumerate() {
@@ -1090,7 +1092,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 x = inner;
             }
             let own = match self.v.expr(x)? {
-                Expr::Lit(_) | Expr::Path(_) | Expr::Local { .. } | Expr::Missing => true,
+                Expr::Lit(_) | Expr::Local { .. } | Expr::Missing => true,
                 Expr::Unary { op: UnOp::Neg, operand } => matches!(self.v.expr(operand)?, Expr::Lit(_) | Expr::Paren(_)),
                 _ => false,
             };

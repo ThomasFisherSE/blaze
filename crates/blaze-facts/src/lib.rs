@@ -79,7 +79,6 @@
 //! | `adt_drop_impl` (FrontEnd) | fn index, drop trait, adt, `Result<Option<ItemKey>, _>` | every front end (required) | none | [`Fact::DropImpl`] |
 //! | `abi` (Adts), `fn_abi` (FrontEnd) | key, `Option<Abi>` | FrontAdts, every test world; Front2Program | Front, LazyProgram (the tabled fn's) | [`Fact::Abi`] |
 //! | `c_variadic` (Adts, FrontEnd) | key, `Option<u32>` | FrontAdts; Front2Program, LazyProgram | every test world; Front | [`Fact::CVariadic`] |
-//! | `legacy_const_generics` (Adts, FrontEnd) | key, `&[u32]` | FrontAdts, TestAdts; Front2Program, LazyProgram | feature test worlds; Front | [`Fact::LegacyConstGenerics`] |
 //! | `intrinsic` (Adts, FrontEnd) | key, `Option<Intrinsic>` | FrontAdts, TestAdts, fmt, objects; every front end (required) | other test worlds | [`Fact::Intrinsic`] |
 //! | `static_item` (Adts, FrontEnd) | key, `Option<StaticItem>` | FrontAdts, TestAdts; every front end (required) | feature test worlds | [`Fact::Static`] |
 //! | `const_value` (Adts) | item, args, `Option<&DataRecord>` | FrontAdts, TestAdts | feature test worlds | [`Fact::Value`] (`ConstOf::Item`) |

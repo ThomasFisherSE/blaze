@@ -28,7 +28,9 @@
 //!   reference, and logs it through [`ReadLog::ask_resolve`].
 //! - `ForeignStatic`, `ForeignFn` (item): a static's or a callee's C symbol, the walk's too
 //!   ([`ReadLog::ask_foreign_static`], [`ReadLog::ask_foreign_fn`]).
-//! - `CVariadic`, `LegacyConstGenerics` (item): the signature attributes a call reads.
+//! - `CVariadic` (item): the signature attribute a call reads. Which of a call's arguments are
+//!   `#[rustc_legacy_const_generics]` ones is the caller's check's (`Checked::const_generic_args`),
+//!   in the key's body digest with what that check read, not a question asked here.
 //! - `Laid` (owner, ordinal, arguments): the full lay of the coroutine one of whose functions
 //!   the entry is (run/lay_states.rs `lay_one`: its state, region, niche and saved locals'
 //!   table), digested ([`laid_answer`]); asked again by laying it again
@@ -107,8 +109,8 @@ pub enum ReadKind {
     ForeignFn = 18,
     /// A fn's C-variadic parameter (`Adts::c_variadic`).
     CVariadic = 19,
-    /// A fn's `#[rustc_legacy_const_generics]` (`Adts::legacy_const_generics`).
-    LegacyConstGenerics = 20,
+    // 20 is retired: a fn's `#[rustc_legacy_const_generics]`, now read from the caller's
+    // check (`Checked::const_generic_args`). A row of it is of no kind and refused by name.
     /// The full lay of the coroutine a part's entry was built into ([`laid_answer`]), asked
     /// again by laying it again ([`Beyond::laid`]).
     Laid = 21,
@@ -124,7 +126,7 @@ pub enum ReadKind {
 }
 
 impl ReadKind {
-    const ALL: [ReadKind; 24] = [
+    const ALL: [ReadKind; 23] = [
         ReadKind::Adt,
         ReadKind::Repr,
         ReadKind::Discriminant,
@@ -144,7 +146,6 @@ impl ReadKind {
         ReadKind::ForeignStatic,
         ReadKind::ForeignFn,
         ReadKind::CVariadic,
-        ReadKind::LegacyConstGenerics,
         ReadKind::Laid,
         ReadKind::CoroutineState,
         ReadKind::CoroutineNiche,
@@ -177,7 +178,6 @@ impl ReadKind {
             ReadKind::ForeignStatic => "a static's C symbol",
             ReadKind::ForeignFn => "a callee's C symbol",
             ReadKind::CVariadic => "a fn's C-variadic parameter",
-            ReadKind::LegacyConstGenerics => "a fn's legacy const generics",
             ReadKind::Laid => "a coroutine's full lay",
             ReadKind::CoroutineState => "a coroutine state's shape",
             ReadKind::CoroutineNiche => "a coroutine state's tag niche",
@@ -1016,12 +1016,6 @@ impl Adts for Recorded<'_> {
         answer
     }
 
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        let answer = self.world.legacy_const_generics(item);
-        self.log.ask(ReadKind::LegacyConstGenerics, item, 0, &[], Ok(small(answer)));
-        answer
-    }
-
     fn str_lit(&self, owner: ItemKey, expr: ExprId) -> Option<&str> {
         self.world.str_lit(owner, expr)
     }
@@ -1325,9 +1319,6 @@ pub fn verify_today(
             }
             ReadKind::CVariadic => {
                 recorded.c_variadic(item);
-            }
-            ReadKind::LegacyConstGenerics => {
-                recorded.legacy_const_generics(item);
             }
             ReadKind::Adt => {
                 LayoutFacts::adt(&recorded, item);

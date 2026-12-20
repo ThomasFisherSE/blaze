@@ -77,8 +77,6 @@ pub enum Fact<'q> {
     Nounwind(ItemKey),
     /// A C-variadic foreign fn's declared parameter count (`None`: not variadic).
     CVariadic(ItemKey),
-    /// `#[rustc_legacy_const_generics(i, ..)]`'s positions (empty: none).
-    LegacyConstGenerics(ItemKey),
     /// Which compiler intrinsic a fn item is (`None`: not one).
     Intrinsic(ItemKey),
     /// Which kind of `static` an item is (`None`: not a static).
@@ -165,7 +163,6 @@ pub enum FactKind {
     Abi,
     Nounwind,
     CVariadic,
-    LegacyConstGenerics,
     Intrinsic,
     Static,
     FnKind,
@@ -210,7 +207,6 @@ impl Fact<'_> {
             Fact::Abi(_) => FactKind::Abi,
             Fact::Nounwind(_) => FactKind::Nounwind,
             Fact::CVariadic(_) => FactKind::CVariadic,
-            Fact::LegacyConstGenerics(_) => FactKind::LegacyConstGenerics,
             Fact::Intrinsic(_) => FactKind::Intrinsic,
             Fact::Static(_) => FactKind::Static,
             Fact::FnKind(_) => FactKind::FnKind,
