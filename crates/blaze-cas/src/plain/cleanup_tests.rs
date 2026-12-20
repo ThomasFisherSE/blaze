@@ -28,7 +28,7 @@
 //! flips without carrying what was swept under it (`Plant::CarrySkipped`); beside `blaze gc`,
 //! a slice that lands under a root or a lease set since its plan, a commit that looks again only
 //! when a root is gone (not re-keyed), an aborted slice's copy removed at once, and a carried
-//! pointer row named as the newest.
+//! pointer row named as the newest; and a store left with broken roots that stops on them.
 
 use std::{
     alloc::Global,
@@ -206,6 +206,9 @@ struct World<'f> {
     /// Slices `blaze gc` flipped that replaced segments, and those it found aborted.
     gc_slices: u32,
     gc_aborted: u32,
+    /// Roots a flip dropped because they named a record or index no segment held
+    /// (`Plain::take_unrooted`): each is a root that named something absent.
+    unrooted: u32,
     /// Every other refusal or break, by what it was.
     errors: Vec<String>,
     /// Completions seen: where a cut is.
@@ -232,6 +235,7 @@ impl<'f> World<'f> {
             carried: 0,
             gc_slices: 0,
             gc_aborted: 0,
+            unrooted: 0,
             errors: Vec::new_in(Global),
             seen: 0,
             dead: None,
@@ -477,6 +481,7 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
                 next_step(w, p);
                 stepped = true;
             }
+            w.unrooted += p.store.take_unrooted().len() as u32;
             w.sim.submit(&mut p.effects);
         }
         if procs.iter().all(|p| matches!(p.step, Step::Done)) {
@@ -625,6 +630,8 @@ struct Outcome {
     /// `blaze gc`'s slices that replaced segments, and those aborted.
     gc_slices: u32,
     gc_aborted: u32,
+    /// Roots dropped as naming something absent.
+    unrooted: u32,
     errors: Vec<String>,
     /// The dead holder's lease, still named after it expired.
     dead_lease_left: bool,
@@ -637,7 +644,7 @@ struct Outcome {
 
 impl Outcome {
     fn caught(&self) -> bool {
-        !self.problems.is_empty() || !self.errors.is_empty()
+        !self.problems.is_empty() || !self.errors.is_empty() || self.unrooted > 0
     }
 }
 
@@ -779,6 +786,7 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, gc: Option<u32
         carried: w.carried,
         gc_slices: w.gc_slices,
         gc_aborted: w.gc_aborted,
+        unrooted: w.unrooted,
         errors: w.errors,
         dead_lease_left,
         dead_kept,
@@ -874,6 +882,7 @@ fn commands_beside_blaze_gc_are_never_refused_for_its_slices_and_keep_what_roots
         assert!(out.gc_slices > 20, "seed {seed}: only {} gc slices replaced segments: gc was not exercised", out.gc_slices);
         assert!(out.carried > 0, "seed {seed}: no commit carried a record forward: no gc slice landed under a commit");
         assert_eq!(out.swept_under, 0, "seed {seed}: a commit was refused as swept under by gc's slices");
+        assert_eq!(out.unrooted, 0, "seed {seed}: a root named something absent (dropped as broken)");
         println!(
             "cleanup beside gc (seed {seed}): 300 commands, {} gc slices ({} aborted), {} records carried forward, 0 refused; every rooted record read back",
             out.gc_slices, out.gc_aborted, out.carried
@@ -890,15 +899,20 @@ fn commands_beside_blaze_gc_are_never_refused_for_its_slices_and_keep_what_roots
 /// (`Plant::CarriedPointerNewest`) leaves a pointer reading an older value than the newest
 /// landed pointing. Each race is rare in a history, so each control searches
 /// [`CONTROL_SEEDS`] and stops at the first seed that catches it (that seed replays it).
-/// Prints `cleanup beside gc, planted X: caught at seed S (U unreadable)` for each. (An
-/// aborted slice's copy removed at once is caught at [`COPY_RACE_SEEDS`].)
+/// Prints `cleanup beside gc, planted X: caught at seed S (U unreadable, R roots dropped as
+/// broken)` for each. (An aborted slice's copy removed at once is caught at
+/// [`COPY_RACE_SEEDS`].)
 #[test]
 fn the_oracle_catches_slices_under_new_roots_or_leases_a_rekeyed_root_ignored_and_a_newest_carried_pointer_beside_blaze_gc() {
     let mut uncaught = Vec::new_in(Global);
     for plant in [Plant::SliceIgnoresNewRoots, Plant::SliceIgnoresNewLeases, Plant::RekeyedRootIgnored, Plant::CarriedPointerNewest] {
-        let caught = CONTROL_SEEDS.map(|seed| (seed, history(seed, plant, 300, 4, Some(64), &test_root()))).find(|(_, out)| !out.problems.is_empty());
+        let caught = CONTROL_SEEDS.map(|seed| (seed, history(seed, plant, 300, 4, Some(64), &test_root()))).find(|(_, out)| !out.problems.is_empty() || out.unrooted > 0);
         match caught {
-            Some((seed, out)) => println!("cleanup beside gc, planted {plant:?}: caught at seed {seed} ({} unreadable)", out.problems.len()),
+            Some((seed, out)) => println!(
+                "cleanup beside gc, planted {plant:?}: caught at seed {seed} ({} unreadable, {} roots dropped as broken)",
+                out.problems.len(),
+                out.unrooted
+            ),
             None => uncaught.push(plant),
         }
     }
@@ -938,6 +952,84 @@ fn an_aborted_slice_keeps_the_copy_another_slice_named_and_its_removal_is_caught
             planted.problems[0]
         );
     }
+}
+
+/// What [`broken_then`] showed: after the broken phase, what did not read back and the errors;
+/// after the phase under test, the same, and the roots its flips dropped as broken.
+struct Healed {
+    broken_unreadable: usize,
+    unreadable: Vec<String>,
+    errors: Vec<String>,
+    unrooted: u32,
+}
+
+/// Sixty waves of four commands as beside `blaze gc` ([`Checkouts::commands`]) and `blaze gc`
+/// under `Plant::BreaksRootsUnhealed` (slices that land under roots and leases set since their
+/// plan, and nothing dropping a root found broken), which leaves roots naming records no
+/// segment holds; then sixty more under `then`, checked after.
+fn broken_then(seed: u64, then: Plant, root: &Frame) -> Healed {
+    let mut w = World::new(seed, Plant::BreaksRootsUnhealed, root);
+    let mut rng = Rng(seed);
+    let mut checkouts = Checkouts::new();
+    let mut broken_unreadable = 0;
+    for phase in 0..2 {
+        if phase == 1 {
+            broken_unreadable = unreadable(&mut w).len();
+            w.plant = then;
+            w.errors.clear();
+            w.unrooted = 0;
+        }
+        for _ in 0..60 {
+            let mut jobs = checkouts.commands(&mut rng, 4, true);
+            jobs.push(Job::Gc { slices: 64 });
+            wave(&mut w, jobs, None);
+            w.sim.advance(MINUTE);
+        }
+    }
+    let unreadable = unreadable(&mut w);
+    Healed { broken_unreadable, unreadable, errors: w.errors, unrooted: w.unrooted }
+}
+
+/// The invariant: a store left with roots that name records no segment holds (by the bugs the
+/// controls above plant) is not stuck: the next healthy processes' reach walks find each such
+/// root and their flips drop it, so no command or cleanup stops on it, and afterwards every
+/// unexpired root names only what reads back. The control: a store that stops on such a root
+/// (`Plant::HoledRootStops`, as before) keeps it. Prints `cleanup, broken roots healed (seed
+/// S): U unreadable after the broken phase, R roots dropped, 0 unreadable after`, then
+/// `cleanup, planted HoledRootStops: caught (...)`.
+#[test]
+fn roots_left_naming_swept_records_are_dropped_so_nothing_stops_on_them() {
+    let (mut reached, mut dropped) = (false, 0);
+    for seed in GC_SEEDS {
+        let root = test_root();
+        let out = broken_then(seed, Plant::None, &root);
+        if out.broken_unreadable == 0 {
+            continue;
+        }
+        reached = true;
+        assert!(out.errors.is_empty(), "seed {seed}: a healthy process failed on the broken store: {:?}", out.errors);
+        assert!(out.unreadable.is_empty(), "seed {seed}: roots still name absent records: {:?}", out.unreadable);
+        // A broken root is either dropped by a flip or set anew (its checkout's next command
+        // roots records it puts again) before any walk finds it: either way none is left.
+        dropped += out.unrooted;
+        println!(
+            "cleanup, broken roots healed (seed {seed}): {} unreadable after the broken phase, {} roots dropped, 0 unreadable after",
+            out.broken_unreadable, out.unrooted
+        );
+    }
+    assert!(reached, "no seed left a broken root: the planted phase did not break anything");
+    assert!(dropped > 0, "no broken root was dropped in any seed: the drop was not reached");
+    let caught = CONTROL_SEEDS
+        .map(|seed| (seed, broken_then(seed, Plant::HoledRootStops, &test_root())))
+        .find(|(_, out)| out.broken_unreadable > 0 && (!out.unreadable.is_empty() || !out.errors.is_empty()));
+    let Some((seed, out)) = caught else {
+        panic!("the planted store that stops on a broken root went unseen in seeds {CONTROL_SEEDS:?}");
+    };
+    println!(
+        "cleanup, planted HoledRootStops: caught at seed {seed} ({} unreadable, {} errors)",
+        out.unreadable.len(),
+        out.errors.len()
+    );
 }
 
 /// Twelve commands of two checkouts that each change half their records, then a wave of two
