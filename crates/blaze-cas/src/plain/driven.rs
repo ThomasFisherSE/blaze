@@ -484,6 +484,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 since = self.driver.now();
             }
         }
+        for name in self.core.take_unrooted().iter() {
+            blaze_trace::warn!(target: "blaze_cas::plain", root = %name, "a root named a record or index no segment holds: dropped by this flip; what it named is made again");
+        }
         match self.core.broken() {
             Some(why) => Err(why.clone()),
             None => Ok(()),

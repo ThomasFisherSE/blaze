@@ -1177,6 +1177,14 @@ pub(crate) enum Plant {
     /// writes is: a newer value of the name the head holds (pointed by another process since
     /// this one read it) reads as older than the carried one (cleanup_tests).
     CarriedPointerNewest,
+    /// A reach walk that finds a root naming a record or an index no segment holds stops the
+    /// store, as before such roots were dropped: one broken root stops every later cleanup
+    /// (cleanup_tests).
+    HoledRootStops,
+    /// [`Plant::SliceIgnoresNewRoots`], [`Plant::SliceIgnoresNewLeases`] and
+    /// [`Plant::HoledRootStops`] at once: what leaves a store with broken roots, for the test
+    /// that a later, healthy process drops them (cleanup_tests).
+    BreaksRootsUnhealed,
     /// Reach takes an indexed root's record as a plain root's: the indexes it names are live,
     /// the keys they hold are not (index_tests).
     IndexNotFollowed,
@@ -1247,16 +1255,21 @@ pub(crate) enum Plant {
 }
 
 impl Plant {
+    /// A root found naming something absent is dropped (not [`Plant::HoledRootStops`]).
+    fn heals_holed(self) -> bool {
+        !matches!(self, Plant::HoledRootStops | Plant::BreaksRootsUnhealed)
+    }
+
     /// A slice that dropped records does not land on a head naming a root key its plan did not
     /// see (not [`Plant::SliceIgnoresNewRoots`]).
     fn slice_checks_new_roots(self) -> bool {
-        self != Plant::SliceIgnoresNewRoots
+        !matches!(self, Plant::SliceIgnoresNewRoots | Plant::BreaksRootsUnhealed)
     }
 
     /// A slice that dropped records does not land on a head naming a live lease its plan did
     /// not keep segments whole for (not [`Plant::SliceIgnoresNewLeases`]).
     fn slice_checks_new_leases(self) -> bool {
-        self != Plant::SliceIgnoresNewLeases
+        !matches!(self, Plant::SliceIgnoresNewLeases | Plant::BreaksRootsUnhealed)
     }
 }
 
@@ -1710,6 +1723,9 @@ struct ReachCache<A: Allocator + Clone> {
     /// Maps every reachable key to its first claiming index in `order` (OR'd with [`SIZED_BIT`]
     /// once sized). Shared zero-copy via `Arc` with [`Keep`] during streamed compaction copies.
     owner: ReachOwner,
+    /// Unexpired roots whose own record, or an index they name, no segment holds:
+    /// `(name, key)`, left out of `order` ([`Plain::ensure_reach`] drops them).
+    holed: Vec<(String, ContentId), A>,
 }
 
 /// What a slice's copy keeps. Owned (it borrows nothing of the store), so a streamed copy
@@ -2328,6 +2344,11 @@ pub struct Plain<A: Allocator + Clone> {
     /// This commit's carried segments that hold a pointer's row: the flip names each as the
     /// OLDEST row, so a row of the same name the head holds stays newer than the carried one.
     carried_oldest: Vec<u64, A>,
+    /// Roots a reach walk found broken (their record or an index gone), `(name, key)`: the
+    /// next flip drops each from the head if it still names that key ([`Plain::ensure_reach`]).
+    holed_found: Vec<(String, ContentId), A>,
+    /// Names of roots a flip dropped as broken, until [`Plain::take_unrooted`].
+    unrooted: Vec<String, A>,
     /// Length-prefixed UTF-8 names of roots set or renewed by this process (`u16` LE + bytes),
     /// including fresh no-op renewals: never evicted by this process's LRU budget pass.
     touched_roots: Option<blaze_own::Vec<u8, A>>,
@@ -2772,6 +2793,8 @@ impl<A: Allocator + Clone> Plain<A> {
             slice_planned_leases: Vec::new_in(a()),
             carry_holds_pointer: false,
             carried_oldest: Vec::new_in(a()),
+            holed_found: Vec::new_in(a()),
+            unrooted: Vec::new_in(a()),
             touched_roots: None,
             late_sync: Vec::new_in(a()),
             unopened: Vec::new_in(a()),
@@ -4774,7 +4797,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.touches = self.alloc_vec();
                 blaze_own::Vec::new_in(BLOOM_ALLOC)
             }
-            Liveness::Reached => match self.reused_par(&roots, now_ns, par) {
+            Liveness::Reached => match self.reused_holed_dropped(&roots, now_ns, par) {
                 Ok((touches, blooms)) => {
                     self.touches = touches;
                     blooms
@@ -5935,11 +5958,17 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut total_live = 0u64;
         let mut uncounted = 0usize;
+        let mut holed: Vec<(String, ContentId), A> = self.alloc_vec();
         for (pos, slot) in order.iter_mut().enumerate() {
             let slot_idx = u32::try_from(pos).unwrap_or(u32::MAX & !SIZED_BIT);
             let Some(root) = self.manifest.roots.get(slot.0) else { continue };
             let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else {
-                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                if !self.plant().heals_holed() {
+                    return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.key });
+                }
+                // A root with a hole keeps nothing: it is dropped ([`Plain::ensure_reach`]).
+                holed.push((root.name.clone(), root.key));
+                continue;
             };
             let mut marginal = 0u64;
             if let HashEntry::Vacant(vacant) = owner.entry(root.key.0) {
@@ -5957,7 +5986,14 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                         let index = ContentId(raw);
                         let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
-                            return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                            if !self.plant().heals_holed() {
+                                return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                            }
+                            // What it reached so far stays kept for this slice; the root is dropped.
+                            if !holed.iter().any(|(_, key)| *key == root.key) {
+                                holed.push((root.name.clone(), root.key));
+                            }
+                            continue;
                         };
                         if reach_of(idx_entry.tag) != TagReach::IndexKeys {
                             return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
@@ -6076,6 +6112,7 @@ impl<A: Allocator + Clone> Plain<A> {
             order,
             total_live,
             owner,
+            holed,
         })
     }
 
@@ -6092,10 +6129,43 @@ impl<A: Allocator + Clone> Plain<A> {
                 && cache.leases_hash == hash_leases(&self.manifest.leases)
         });
         if !hit {
-            let built = self.compute_reach(now_ns, need_sizes)?;
+            let mut built = self.compute_reach(now_ns, need_sizes)?;
+            if self.eager && self.plant().heals_holed() {
+                // A whole store (`blaze gc`, a folded slice): a root naming a KEY no segment
+                // holds is broken too, though the walk above looked up only roots' records and
+                // indexes; the D200 walk finds it (a find a key, as the sizing pass makes).
+                for name in self.holed_roots().iter() {
+                    if let Some(r) = self.manifest.roots.iter().find(|r| r.name == *name && r.expires_ns > now_ns)
+                        && !built.holed.iter().any(|(n, _)| n == name)
+                    {
+                        built.holed.push((r.name.clone(), r.key));
+                    }
+                }
+            }
+            if !built.holed.is_empty() {
+                // A root whose own record, or an index it names, no segment holds is broken:
+                // what names it (a stored answer, a cache) would stand on records that are not
+                // there. It is let go of here, in this view, so this walk and this process's
+                // commits judge without it, and dropped from the head by the next flip that
+                // finds it naming the same key ([`Plain::take_unrooted`] says which), so the
+                // work it named is made again rather than every later command and cleanup
+                // stopping on it. The walk is made once more, without it.
+                let holed = core::mem::replace(&mut built.holed, self.alloc_vec());
+                self.manifest.roots.retain(|r| !holed.iter().any(|(name, key)| *name == r.name && *key == r.key));
+                self.holed_found.extend(holed);
+                built = self.compute_reach(now_ns, need_sizes)?;
+            }
             self.reach_cache = Some(built);
         }
         Ok(())
+    }
+
+    /// The names of the roots this process's flips dropped since it last asked, each found
+    /// naming a record or index no segment holds ([`Plain::ensure_reach`]): the driver says
+    /// each by name.
+    pub fn take_unrooted(&mut self) -> Vec<String, A> {
+        let empty = self.alloc_vec();
+        core::mem::replace(&mut self.unrooted, empty)
     }
 
     /// Fast check for whether the manifest holds more than [`TOOL_BASE_KEEP_MOST`] unexpired
@@ -6709,6 +6779,32 @@ impl<A: Allocator + Clone> Plain<A> {
         out
     }
 
+    /// [`Plain::reused_par`], with a root of this view (not one `edits` sets) found broken (its
+    /// own record, or an index it names, held by no segment) let go of as
+    /// [`Plain::ensure_reach`] lets one go: out of this view and dropped by the next flip, and
+    /// the walk made again without it. THE BOUND: each walk again lets go of at least one root,
+    /// so there are at most as many as the view names roots.
+    fn reused_holed_dropped<P: Par>(&mut self, edits: &[RootEdit], now_ns: u64, par: &P) -> Result<(ReusedVec<A>, blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>), StoreError> {
+        loop {
+            let walked = self.reused_par(edits, now_ns, par);
+            let broken = match &walked {
+                Err(StoreError::RootGone { key, .. }) if self.plant().heals_holed() => *key,
+                Err(StoreError::IndexGone { root, .. }) if self.plant().heals_holed() => *root,
+                _ => return walked,
+            };
+            let set_here = edits.iter().any(|edit| matches!(edit, RootEdit::Set { key, .. } if key.0 == broken));
+            let found = self.manifest.roots.iter().any(|r| r.key == broken);
+            if set_here || !found {
+                // This commit's own root, or none of this view: not a broken root to let go of.
+                return walked;
+            }
+            for r in self.manifest.roots.iter().filter(|r| r.key == broken) {
+                self.holed_found.push((r.name.clone(), r.key));
+            }
+            self.manifest.roots.retain(|r| r.key != broken);
+        }
+    }
+
     /// `(live, all)`: the bytes `seg`'s records take (each payload aligned, and its entry),
     /// those reached from `roots` (a pointer's only in the row of its newest value) and all.
     /// The committed segment of each record a root in `edits` names (the root's own record
@@ -7156,7 +7252,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut stats = Sliced { orphans: orphans.len() as u32, merged, ..Sliced::default() };
         let expired_roots = self.manifest.roots.iter().any(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns);
         if candidates.is_empty() {
-            if orphans.is_empty() && !expired && !expired_roots && evict.is_none() {
+            if orphans.is_empty() && !expired && !expired_roots && evict.is_none() && self.holed_found.is_empty() {
                 self.fold_asked = false;
                 self.sliced = Some(stats);
                 self.phase = Phase::Ready;
@@ -7353,11 +7449,24 @@ impl<A: Allocator + Clone> Plain<A> {
         let generation = base.slot.map_or(1, |it| it.generation + 1);
         let mut m = base.manifest;
         m.generation = generation;
+        // Roots a reach walk of this process found broken, still naming the key it found
+        // broken: dropped by this flip (said once it lands: [`Plain::take_unrooted`]).
+        let mut unrooting: Vec<String, A> = self.alloc_vec();
+        if !self.holed_found.is_empty() {
+            let holed = &self.holed_found;
+            m.roots.retain(|r| {
+                let broken = holed.iter().any(|(name, key)| *name == r.name && *key == r.key);
+                if broken {
+                    unrooting.push(r.name.clone());
+                }
+                !broken
+            });
+        }
         // A root another process set or re-keyed since the slice in flight was planned (judged
         // on the head as read, before this flip's own root edits, which `touched` covers): its
         // reach was not the plan's, so a slice that dropped anything does not land
         // ([`Plant::SliceIgnoresNewRoots`]).
-        let rooted_since_plan = self.plant() != Plant::SliceIgnoresNewRoots
+        let rooted_since_plan = self.plant().slice_checks_new_roots()
             && m.roots.iter().any(|it| it.expires_ns > now_ns && self.slice_planned_roots.binary_search(&it.key).is_err());
         let retire = |m: &mut Manifest, id: u64, log: bool| {
             if !m.retired.iter().any(|it| it.id == id && it.log == log) {
@@ -7758,6 +7867,10 @@ impl<A: Allocator + Clone> Plain<A> {
             self.phase = Phase::Flipping(flip);
             self.unlock(effects);
             return;
+        }
+        if !unrooting.is_empty() || !self.holed_found.is_empty() {
+            self.holed_found.clear();
+            self.unrooted.extend(unrooting);
         }
         // Marks of losses whose report this process handed to its caller are cleared (rows
         // another process cleared already, or that a commit named again, need nothing); a

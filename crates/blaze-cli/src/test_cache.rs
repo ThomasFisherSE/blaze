@@ -644,7 +644,7 @@ impl VerifiedCache {
         closed_crates_digest: [u8; 32],
     ) -> Result<(usize, usize), CacheError> {
         let ptr_key = verified_ptr_key(id);
-        let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
+        let Some(state_key) = verified_state_key(lent, &ptr_key).map_err(CacheError::Store)? else {
             return Ok((0, 0));
         };
         let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
@@ -786,9 +786,9 @@ pub(crate) fn bin_cache_id(package: &str, bin_name: &str, key: blaze_id::CrateIt
 
 /// Loads previously verified `(instance_key, content_key)` pairs for an arbitrary suite/binary
 /// identity `id` if and only if they were recorded under today's exact `certificate`.
-/// Returns `Ok((0, 0))` only on a genuine cold miss (no pointer or certificate mismatch); store
-/// I/O errors, dangling pointers, wrong tags, and corrupt `BZTV` payloads are returned as typed
-/// errors.
+/// Returns `Ok((0, 0))` only on a genuine cold miss (no pointer, a pointer whose target the
+/// store let go of ([`verified_state_key`]), or a certificate mismatch); store I/O errors, wrong
+/// tags, and corrupt `BZTV` payloads are returned as typed errors.
 pub(crate) fn load_verified_by_id<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     id: ContentId,
@@ -799,7 +799,7 @@ pub(crate) fn load_verified_by_id<D: Driver>(
     let store_err = |e: LentError| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Store(e) };
     let corrupt = |what: &'static str| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Corrupt(what) };
     let ptr_key = verified_ptr_key(id);
-    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(store_err)? else {
+    let Some(state_key) = verified_state_key(lent, &ptr_key).map_err(store_err)? else {
         return Ok((0, 0));
     };
     let Some(lend) = lent.get(&state_key).map_err(store_err)? else {
@@ -954,6 +954,21 @@ fn suite_ptr_key(suite: ContentId) -> CasKey {
 
 fn verified_ptr_key(suite: ContentId) -> CasKey {
     CasKey(ContentId::of(VERIFIED_PTR_DOMAIN, &suite.0))
+}
+
+/// The verified-cache record the pointer `ptr_key` names: `None` when there is no such pointer,
+/// or when its target is no longer in the store. The second is a state of a sound store, not a
+/// fault: a pointer is live only while a root reaches its name, and its target only while a
+/// root names it, so once the `test.<id>` root naming both lapses (its life ran out, or a flip
+/// dropped it as naming a record no segment held), a slice may sweep the target's segment
+/// before the pointer's. Either way the cache is cold: the run verifies again and
+/// [`VerifiedCache::save_split`] points the name at a record it writes and roots both anew.
+fn verified_state_key<D: Driver>(lent: &Lent<D, StoreAlloc>, ptr_key: &CasKey) -> Result<Option<CasKey>, LentError> {
+    match lent.pointed(TestIndex::TAG, ptr_key) {
+        Ok(found) => Ok(found),
+        Err(LentError::TargetGone { .. }) => Ok(None),
+        Err(why) => Err(why),
+    }
 }
 
 fn result_slot_key(address: Address, slot: Slot) -> CasKey {
