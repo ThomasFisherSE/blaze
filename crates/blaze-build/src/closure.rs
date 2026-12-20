@@ -322,6 +322,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(())
     }
 
+    /// A closure's body, entry or shim is built for its defining fn's target features (rustc:
+    /// a closure inherits its owner's `#[target_feature]`; `Adts::target_features`).
+    fn inherit_owner_features(&mut self) {
+        let adts = self.adts;
+        let owner = self.body.owner;
+        self.b.set_features(adts.target_features(owner));
+    }
+
     /// The body of `closure` as its kind's method: `(env by kind, a..)`. Each captured binding
     /// lives at its field, through the field's pointer for a by-reference capture; a by-value
     /// capture of an `FnOnce` body is the body's to drop.
@@ -374,6 +382,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         self.reached[entry.index()] = true;
         self.begin(entry);
@@ -560,6 +569,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         self.reached[entry.index()] = true;
         self.begin(entry);
@@ -662,6 +672,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         self.reached[entry.index()] = true;
         self.begin(entry);
@@ -794,6 +805,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         self.reached[entry.index()] = true;
         self.begin(entry);
@@ -898,6 +910,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         if let Some(slot) = self.reached.get_mut(entry.index()) {
             *slot = true;
@@ -1032,6 +1045,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (params, rets) = self.sig_of(&shim_passes, self.ret_pass);
         let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own);
+        self.inherit_owner_features();
         let entry = self.create();
         if let Some(slot) = self.reached.get_mut(entry.index()) {
             *slot = true;

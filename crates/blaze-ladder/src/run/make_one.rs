@@ -2134,6 +2134,7 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn abi(&self, item: ItemKey) -> Option<blaze_build::Abi> { self.front.abi(item) }
     fn nounwind(&self, owner: ItemKey) -> Option<bool> { self.front.nounwind(owner) }
     fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs { self.front.fn_attrs(owner) }
+    fn target_features(&self, owner: ItemKey) -> &str { self.front.target_features(owner) }
     fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
         let item = match self.front.0.resolve(self.front.1, instance.item, instance.args, ground) {
             Ok((resolved, _)) => resolved,

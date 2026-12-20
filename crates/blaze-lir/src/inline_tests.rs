@@ -618,3 +618,51 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     assert!(est.body_weight(id(11)) > est.body_weight(id(10)));
     assert_eq!(est.tier_of(id(11)), crate::pgo::PgoTier::Hot);
 }
+
+/// `f` (built for `caller`) calling `g` (built for `callee`), both feature lists as LIR holds
+/// them: whether the trivial inliner splices `g`.
+fn spliced_with_features(caller: &[u8], callee: &[u8]) -> bool {
+    let mut f = calling_place_zero();
+    f.features.clear();
+    f.features.extend_from_slice(caller);
+    let mut g = chain(2);
+    g.features.clear();
+    g.features.extend_from_slice(callee);
+    let bank = Bank { bodies: vec![(id(1), f), (id(2), g)], links: vec![(id(1), RefId(0), id(2))] };
+    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let spliced = inlined.read[..] == [id(2)];
+    assert_eq!(calls_left(inlined.func.view()), usize::from(!spliced), "a spliced call is gone, a kept one stays");
+    spliced
+}
+
+/// rustc's rule (and LLVM's `areInlineCompatible`): a callee is inlined only into a caller
+/// built for every feature it was built for. A base callee goes into an AVX2 caller, and an
+/// `avx` one into an `avx`+`avx2` one; an AVX2 callee never goes into a base caller nor into
+/// one with `avx` alone (its instructions would run where only the caller's features were
+/// checked). Before: only EQUAL lists inlined, so the two subset cases were not spliced.
+///
+/// Prints: `test inline_tests::a_callee_is_inlined_only_into_a_caller_with_its_features ... ok`
+#[test]
+fn a_callee_is_inlined_only_into_a_caller_with_its_features() {
+    let avx2 = b"+avx,+avx2,+sse4.2";
+    assert!(spliced_with_features(avx2, b""), "a base callee into an AVX2 caller");
+    assert!(spliced_with_features(avx2, b"+avx"), "an `avx` callee into an `avx`+`avx2` caller");
+    assert!(spliced_with_features(avx2, avx2), "equal sets");
+    assert!(spliced_with_features(b"", b""), "both base");
+    assert!(!spliced_with_features(b"", avx2), "an AVX2 callee into a base caller");
+    assert!(!spliced_with_features(b"+avx", b"+avx,+avx2"), "an AVX2 callee into an `avx` caller");
+}
+
+/// The subset test by itself: entries compared whole (`+avx` is not `+avx2`), order free.
+///
+/// Prints: `test inline_tests::features_within_is_a_subset_of_whole_entries ... ok`
+#[test]
+fn features_within_is_a_subset_of_whole_entries() {
+    use crate::inline::features_within;
+    assert!(features_within(b"", b""));
+    assert!(features_within(b"", b"+sse4.2"));
+    assert!(features_within(b"+avx2,+avx", b"+avx,+fma,+avx2"));
+    assert!(!features_within(b"+avx", b"+avx2"));
+    assert!(!features_within(b"+avx2", b""));
+    assert!(!features_within(b"+fma,", b"+fma"), "an empty entry is no feature of the caller");
+}

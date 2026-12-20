@@ -56,6 +56,9 @@ mod left_out;
 /// `symbols_of` and the link table on ring's in-body `prefixed_extern!`: one symbol.
 #[cfg(test)]
 mod ring_in_body_tests;
+/// `target_features_of`: `#[target_feature]` to LIR's `features`.
+#[cfg(test)]
+mod target_features_tests;
 pub use left_out::{LeftAt, LeftOut};
 pub mod lazy;
 pub mod walk_report;
@@ -253,6 +256,8 @@ struct Tabled<'n> {
     track_caller: bool,
     /// Function code-generation attributes (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`).
     fn_attrs: blaze_lir::func::FnAttrs,
+    /// `#[target_feature(enable = "..")]` in LIR's `features` form ([`target_features_of`]).
+    target_features: Box<str>,
     symbol: Box<str>,
     export: Option<Box<str>>,
     lits: Literals,
@@ -1381,7 +1386,7 @@ impl<'n> Front2Program<'n> {
             by_key.insert(key, fns.len());
             let at = head_abi::placed_ctor(names, front.keys.library_in(names, key));
             let none = Box::<str>::from("");
-            fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::default(), intrinsic: None });
+            fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), target_features: Box::from(""), symbol: none, export: None, lits: Literals::default(), intrinsic: None });
         }
         let mut langs = [(LangItem::Drop, None); SEAM_LANGS.len()];
         for (slot, item) in langs.iter_mut().zip(SEAM_LANGS) {
@@ -1566,8 +1571,90 @@ struct Symbols {
     track_caller: bool,
     /// `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`.
     fn_attrs: blaze_lir::func::FnAttrs,
+    /// `#[target_feature(enable = "..")]`, in LIR's `features` form ([`target_features_of`]);
+    /// empty for a fn without it.
+    target_features: Box<str>,
     /// `#[linkage = "extern_weak"]`: only supported on foreign statics (refused on functions).
     extern_weak: bool,
+}
+
+/// The arch whose feature table reads a crate's `#[target_feature]`, from its `target_arch`
+/// cfg; `None` for a target blaze-tier has no table for.
+fn feature_arch(atoms: &[(&str, Option<&str>)]) -> Option<blaze_tier::Arch> {
+    match atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())? {
+        "x86_64" => Some(blaze_tier::Arch::X86_64),
+        "aarch64" => Some(blaze_tier::Arch::Arm64),
+        _ => None,
+    }
+}
+
+/// The target features the `#[target_feature(..)]` attributes `args` (each one's parenthesized
+/// text, `(enable = "avx2,fma")`) enable, in LIR's `features` form: LLVM's `"target-features"`
+/// (`+avx,+avx2,..`), each LLVM name once, in blaze-tier's table order, closed under what each
+/// feature implies (blaze-tier features.rs `parse`, rustc's tables). The Reference, "The
+/// `target_feature` attribute": `enable` is the one key, its value a comma-separated list. A
+/// key other than `enable`, a value that is no string, a name the arch's table lacks or keeps
+/// internal is refused by name, as rustc refuses it. With `arch` `None` (a target without a
+/// table), the names are kept as written, each `+name`: never closed, so the inliner may only
+/// refuse more (blaze-lir inline.rs `features_within`).
+pub(super) fn target_features_of<'a>(arch: Option<blaze_tier::Arch>, args: impl IntoIterator<Item = &'a str>) -> Result<Box<str>, String> {
+    // Each attribute's `enable = "..", enable = ".."` clauses; a value's own commas are inside
+    // its string, so the clauses are read in order, not split at commas.
+    let mut lists: Vec<&'a str> = Vec::new();
+    for text in args {
+        let inner = text.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or_else(|| format!("`#[target_feature{text}]`: no parenthesized list"))?;
+        let mut rest = inner;
+        loop {
+            rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+            if rest.is_empty() {
+                break;
+            }
+            let (key, after) = rest.split_once('=').ok_or_else(|| format!("`#[target_feature{text}]`: `{rest}` is no `enable = \"..\"`"))?;
+            if key.trim() != "enable" {
+                return Err(format!("`#[target_feature{text}]`: the key `{}` is not `enable`", key.trim()));
+            }
+            let after = after.trim_start();
+            let value = after.strip_prefix('"').ok_or_else(|| format!("`#[target_feature{text}]`: `enable`'s value is no string"))?;
+            let end = value.find('"').ok_or_else(|| format!("`#[target_feature{text}]`: an unclosed string"))?;
+            lists.push(&value[..end]);
+            rest = &value[end + 1..];
+        }
+    }
+    let mut names: Vec<&'a str> = Vec::new();
+    match arch {
+        Some(arch) => {
+            let mut set = blaze_tier::features::Features::empty(arch);
+            for list in &lists {
+                let one = blaze_tier::features::parse(arch, list).map_err(|e| format!("`#[target_feature(enable = \"{list}\")]`: {e:?}"))?;
+                set = set.union(one);
+            }
+            for name in set.closed().llvm_names() {
+                names.push(name);
+            }
+        }
+        None => {
+            for list in &lists {
+                for name in list.split(',') {
+                    if name.is_empty() {
+                        return Err(format!("`#[target_feature(enable = \"{list}\")]`: an empty name"));
+                    }
+                    names.push(name);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push('+');
+        out.push_str(name);
+    }
+    Ok(out.into_boxed_str())
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
@@ -1594,7 +1681,8 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     // `sig::HAS_BODY`), as the frozen fn head's qualifiers read by const_fn_fact.rs.
     let has_body = v.head[head::FLAGS] & blaze_lower::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
-    let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
+    let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), target_features: Box::from(""), extern_weak: false };
+    let mut feature_args: Vec<&str> = Vec::new();
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
         // The cooked string, as the native image reads it (links.rs `symbol_of`): escapes
@@ -1622,6 +1710,7 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "rustc_nounwind" => out.nounwind = true,
             "track_caller" => out.track_caller = true,
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
+            super::fn_attrs::TARGET_FEATURE => feature_args.push(v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?),
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             "linkage" => {
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
@@ -1641,6 +1730,9 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             }
             _ => {}
         }
+    }
+    if !feature_args.is_empty() {
+        out.target_features = target_features_of(feature_arch(atoms), feature_args).map_err(refuse)?;
     }
     Ok(out)
 }
@@ -2289,6 +2381,10 @@ impl FrontEnd for Front2Program<'_> {
 
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map_or_else(blaze_lir::func::FnAttrs::default, |r| r.fn_attrs)
+    }
+
+    fn target_features(&self, key: ItemKey) -> &str {
+        self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map_or("", |r| &*r.target_features)
     }
 
     /// From the fn's row; a trait impl's method that does not say it itself answers with the

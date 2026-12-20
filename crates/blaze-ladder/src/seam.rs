@@ -301,6 +301,11 @@ pub trait FrontEnd {
     fn fn_attrs(&self, _key: ItemKey) -> blaze_lir::func::FnAttrs {
         blaze_lir::func::FnAttrs::default()
     }
+    /// Fn `key`'s `#[target_feature]` set in LIR's form (blaze-build `Adts::target_features`).
+    /// The old front reads no such attribute: empty.
+    fn target_features(&self, _key: ItemKey) -> &str {
+        ""
+    }
     /// Whether fn `key` is `#[track_caller]`: its own signature says so, or it is a trait
     /// impl's method whose trait declares the method so (the Reference, "The `track_caller`
     /// attribute": an impl's method inherits it). `None`: not tabled, the trait's declaration

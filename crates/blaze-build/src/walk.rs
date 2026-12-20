@@ -3631,6 +3631,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let own = self.b.sig(Conv::C, variadic, &params, &rets);
         self.b.set_signature(own);
         self.mark_nounwind(owner, abi, kind == Kind::Body)?;
+        if kind == Kind::Body {
+            let adts: &'x dyn Adts = self.adts;
+            self.b.set_features(adts.target_features(owner));
+        }
         self.is_naked = kind == Kind::Body
             && (self.adts.fn_attrs(owner).0 & blaze_lir::func::FnAttrs::NAKED) != 0;
         let entry = self.create();

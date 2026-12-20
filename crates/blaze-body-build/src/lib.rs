@@ -319,6 +319,8 @@ fn build_with_abi<A: Allocator + Copy>(
     if !is_closure {
         cx.b.set_attrs(adts.fn_attrs(item));
     }
+    // A closure's `item` is its defining fn, whose target features it inherits (rustc).
+    cx.b.set_features(adts.target_features(item));
     cx.frame_inner(is_closure)?;
     cx.blocks()?;
     let func = cx.b.finish_verified().map_err(BuildError::Lir)?;
