@@ -26,11 +26,11 @@
 //!
 //! The constant of an argument: an integer literal's value (`BodyView::call_arg_ints`, the
 //! lowering's), `-` of one at a fixed-width signed type, `true`/`false`, a const parameter of
-//! the body's item, or a constant item with no generics. Any other constant expression (a
-//! block, arithmetic, a `const fn` call) is an anonymous constant of the body, valued by the
-//! lowering's caller, the one home of written constants (blaze-lower `Types::legacy_term`,
-//! `BodyView::legacy_args`): its term, or a hole with the gap listed. A caller that resolves no
-//! names gives none, and that argument is refused by name. A value that is no constant (a
+//! the body's item. A constant item and any other constant expression (a block, arithmetic, a
+//! `const fn` call, an anonymous constant of the body) are valued by the lowering's caller, the
+//! one home of written constants (blaze-lower `Types::legacy_term`, `BodyView::legacy_args`):
+//! its term, or a hole with the gap listed. A caller that resolves no names gives none, and
+//! that argument is refused by name. A value that is no constant (a
 //! local) is E0435 in rustc, a named gap here too until the checker has that code.
 
 use crate::body::{Expr, Lit, UnOp};
@@ -220,9 +220,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 let def = self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, def)| def);
                 match def {
                     Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
-                    Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
-                        Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
-                        None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
+                    // A constant item: its value as the lowering's caller gave it, the one home of
+                    // written constants (`BodyView::legacy_args`, blaze-lower `legacy_args`).
+                    Some(Def::Const(_)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.body.legacy_arg(arg) {
+                        Some(t) => self.lower_len(t, At::Expr(arg)),
+                        None => Err(CheckError::Unported("a constant item passed as a legacy const generic that the lowering's caller did not value (BodyView::legacy_args)").into()),
                     },
                     // A path that did not resolve as a value is reported where it is written.
                     None => Ok(self.common.err),
