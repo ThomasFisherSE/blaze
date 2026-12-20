@@ -565,6 +565,110 @@ pub extern \"C-unwind\" fn main() -> i32 {
     );
 }
 
+// (b2) ONE fn pointer's shim REACHED FROM TWO BODIES. An instance is one symbol, the hash of its
+// name, and the walk tables it under one fn (body_ids.rs `Walk`: "one instance is built from
+// one fn"), whose BodyCheck key is in the instance's record key. So the fn an instance is tabled
+// at must follow from its name alone. A fn pointer's `Fn*` shim was tabled at the fn whose body
+// reached it (fn_shim.rs `fn_shim_owner`'s `caller`): reached from two bodies, one symbol was
+// declared under two fns and the walk stopped (`TwoTabled`), and its key moved with whichever
+// caller came first (rule 21). A generic body calling the pointer as `F: Fn*` calls it directly
+// and names no shim; a VTABLE names the shims as its words, so a pointer made a `dyn Fn*` in two
+// bodies is the shape. The shim is now tabled at the `Fn*` method's own row, as the language's
+// other bodiless methods are (clone_shim.rs).
+
+/// One `fn(u8) -> u8` made a `&dyn Fn` in two bodies: each makes the vtable, whose words are
+/// the pointer's shims: `add3(4) + add3(5) + 1` = 16.
+#[test]
+fn a_fn_pointer_as_a_dyn_fn_in_two_bodies() {
+    row(
+        "fn pointer as &dyn Fn in two bodies",
+        "
+fn through(f: &dyn Fn(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
+fn first(p: fn(u8) -> u8) -> u8 {
+    through(&p, 4)
+}
+
+fn second(p: fn(u8) -> u8) -> u8 {
+    through(&p, 5) + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let p: fn(u8) -> u8 = add3;
+    let q: fn(u8) -> u8 = add3;
+    (first(p) + second(q)) as i32
+}
+",
+        16,
+    );
+}
+
+/// One `fn(u8) -> u8` made a `&mut dyn FnMut` in two bodies: `triple(4) + triple(5) + 1` = 28.
+#[test]
+fn a_fn_pointer_as_a_dyn_fn_mut_in_two_bodies() {
+    row(
+        "fn pointer as &mut dyn FnMut in two bodies",
+        "
+fn through_mut(f: &mut dyn FnMut(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
+fn first(mut p: fn(u8) -> u8) -> u8 {
+    through_mut(&mut p, 4)
+}
+
+fn second(mut p: fn(u8) -> u8) -> u8 {
+    through_mut(&mut p, 5) + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let p: fn(u8) -> u8 = triple;
+    let q: fn(u8) -> u8 = triple;
+    (first(p) + second(q)) as i32
+}
+",
+        28,
+    );
+}
+
+/// One `fn(u8) -> u8` made a `&dyn Fn` in one body and a `&mut dyn FnMut` in another: the two
+/// vtables share the `call_mut` and `call_once` words. `double(2) + double(3)` = 10.
+#[test]
+fn a_fn_pointer_as_a_dyn_fn_and_a_dyn_fn_mut() {
+    row(
+        "fn pointer as &dyn Fn and as &mut dyn FnMut",
+        "
+fn through(f: &dyn Fn(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
+fn through_mut(f: &mut dyn FnMut(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
+fn by_ref(p: fn(u8) -> u8) -> u8 {
+    through(&p, 2)
+}
+
+fn by_mut(mut p: fn(u8) -> u8) -> u8 {
+    through_mut(&mut p, 3)
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let p: fn(u8) -> u8 = double;
+    let q: fn(u8) -> u8 = double;
+    (by_ref(p) + by_mut(q)) as i32
+}
+",
+        10,
+    );
+}
+
 // (c) A CLOSURE through a trait of a LOWER kind than its own.
 
 /// An `Fn` closure (it only reads its copied capture) called as `FnMut`: `30 + 5` = 35.
