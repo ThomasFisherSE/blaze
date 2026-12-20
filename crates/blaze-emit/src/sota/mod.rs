@@ -48,6 +48,9 @@ pub use module::{CompiledModuleFn, ModuleFn, SotaModuleOpts, SotaModuleOut, comp
 
 #[cfg(test)]
 mod tests;
+/// The x86-64 Sota emitter's code against x86-64-v1 and each `Machine` bit's features.
+#[cfg(test)]
+mod x86_64_base_tests;
 
 use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
 use blaze_lir::{
@@ -695,6 +698,7 @@ impl<F: Tier> Tier for Sota<F> {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<Emitted<'a>, TierError> {
+        let machine = machine.for_fn(func.view().features);
         let fast_mode = self.max_rounds == 0 && !self.auto_vectorize && self.superopt.is_none();
         let opt_owned;
         let opt_verified = if fast_mode {
@@ -1396,7 +1400,7 @@ pub fn emit_sota_x64_record<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
-    let machine = opts.machine;
+    let machine = opts.machine.for_fn(func.view().features);
     let refused = |what: &'static str| RecordEmitError::Refused {
         arch: Arch::X86_64,
         refusal: TierError::Refused { tier: TierName::Sota, inst: None, what },
