@@ -1517,4 +1517,112 @@ mod filtered_cache_tests {
         })();
         assert_eq!(res, Ok(()));
     }
+
+    /// One request of `asked` over `heads` and `postings` with `moved`: every look misses and
+    /// every run passes having entered `asks_of(test)`. The head and postings the loop wrote.
+    fn drive<'a, 'r>(
+        alloc: Alloc<'a>,
+        asked: &[Asked<'r>],
+        owners: &'r [SuiteId],
+        heads: &'r [Head<'r>],
+        postings: Postings<'r>,
+        moved: &[Ask],
+        asks_of: &dyn Fn(TestId) -> AVec<'static, Ask>,
+    ) -> Result<(AVec<'a, u8>, AVec<'a, u8>), &'static str> {
+        let mut machine = TestLoop::new(mk_config(), alloc).map_err(|_| "TestLoop::new")?;
+        let mut rows = Vec::new_in(alloc);
+        rows.extend_from_slice(asked);
+        let mut out: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
+        machine.begin_inventory(rows, owners, heads, postings, moved, 0, Nanos(0), &mut out).map_err(|_| "begin_inventory")?;
+        machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).map_err(|_| "Checked")?;
+        let (mut head, mut posted, mut done) = (None, None, false);
+        while !out.is_empty() {
+            let mut effects = core::mem::replace(&mut out, Vec::new_in(alloc));
+            for effect in effects.drain(..) {
+                match effect {
+                    Effect::Look { test, .. } => {
+                        machine.step(Event::Looked { test, found: false }, Nanos(1), &mut out).map_err(|_| "Looked")?;
+                    }
+                    Effect::Run { test, .. } => {
+                        let asks = asks_of(test);
+                        let mut address = [0; 32];
+                        address[..2].copy_from_slice(&test.0[..2]);
+                        let ended = TestEnded {
+                            test,
+                            ran: Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
+                            detail: Detail::NONE,
+                            asks: asks.as_slice(),
+                            reads: &[],
+                            address: Some(Address(address)),
+                            held: AtAddress::EMPTY,
+                            output: Captured::NONE,
+                        };
+                        machine.step(Event::Ended(ended), Nanos(10), &mut out).map_err(|_| "Ended")?;
+                    }
+                    Effect::WriteHead { bytes, .. } => head = Some(bytes),
+                    Effect::WritePostings { bytes, .. } => posted = Some(bytes),
+                    Effect::Done { .. } => done = true,
+                    _ => {}
+                }
+            }
+        }
+        if !done {
+            return Err("the request did not finish");
+        }
+        Ok((head.ok_or("no head written")?, posted.ok_or("no postings written")?))
+    }
+
+    /// Writing a suite's records costs the loop's allocator about the records' own bytes: the
+    /// asks are never copied into a suite-wide list, into (ask, test) pairs or into the
+    /// encoders' sorted copies (`write_records`). Measured on a frame's bump, which frees nothing
+    /// (what the loop was given before it had the command's heap): one test of eight runs again,
+    /// so the request's cost is the records' writing. Before, it was 2.9x the records' bytes (10,265,024 for 3,584,744).
+    #[test]
+    fn writing_the_records_copies_no_suite_wide_list_of_asks() {
+        const TESTS: u8 = 8;
+        const ASKS: u32 = 4_000;
+        let res = (|| -> Result<(), &'static str> {
+            use blaze_own::CollectIn as _;
+            let heap = blaze_own::testing::heap().alloc();
+            // Test `t` enters `ASKS` functions: the even ones shared by every test, the odd ones
+            // its own (marked `1 + t` in byte 4).
+            let function = |k: u32, t: u8| -> FnName {
+                let mut name = [0u8; 32];
+                name[..4].copy_from_slice(&k.to_be_bytes());
+                name[4] = if k % 2 == 0 { 0 } else { 1 + t };
+                FnName(name)
+            };
+            let asks_of = |test: TestId| -> AVec<'static, Ask> {
+                let mut asks = Vec::with_capacity_in(ASKS as usize, heap);
+                for k in 0..ASKS {
+                    asks.push(Ask::Fn(function(k, test.0[0])));
+                }
+                asks
+            };
+            let asked: AVec<'_, Asked<'static>> = (0..TESTS).map(|t| mk_asked(t, "m::t")).collect_in(heap);
+            let owners = [SuiteId(0); TESTS as usize];
+            let none = [Head::EMPTY];
+            let (head_1, postings_1) = drive(heap, &asked, &owners, &none, Postings::EMPTY, &[], &asks_of)?;
+            let heads = [Head::open(head_1.as_slice()).map_err(|_| "the first head opens")?];
+            let postings = Postings::open(postings_1.as_slice()).map_err(|_| "the first postings open")?;
+            assert_eq!(heads[0].len(), usize::from(TESTS));
+
+            // Test 0's own function moved: it alone runs again; the other seven rows stand.
+            let moved = [Ask::Fn(function(1, 0))];
+            let frame = bstd::mem::Frame::with_reserve(1 << 30, bstd::mem::Tag::Other).map_err(|_| "a frame")?;
+            let erased = blaze_own::Erased::new(&frame);
+            let before = frame.used();
+            let (head_2, postings_2) = drive(erased.bump().alloc(), &asked, &owners, &heads, postings, &moved, &asks_of)?;
+            let spent = frame.used() - before;
+            let records = head_2.len() + postings_2.len();
+            assert_eq!(head_2.as_slice(), head_1.as_slice(), "test 0 entered the same functions again");
+            assert_eq!(postings_2.as_slice(), postings_1.as_slice());
+            assert!(
+                spent <= records + records / 2,
+                "the request spent {spent} bytes of its allocator to write {records} bytes of records"
+            );
+            Ok(())
+        })();
+        assert_eq!(res, Ok(()));
+    }
 }
