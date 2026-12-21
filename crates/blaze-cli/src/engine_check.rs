@@ -2041,6 +2041,14 @@ pub(crate) fn check_scope<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: crate::run
     Ok(CheckScope::Test { packages: selection.packages.into_bump_slice(), bin: None, bin_roots: &[] })
 }
 
+/// The roots of a stored answer's unit graph ([`try_test_selection_from_stored`]): the
+/// command's selection (a scoped answer), or every member (the whole answer).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphRoots {
+    Selected,
+    EveryMember,
+}
+
 /// Warm-store fast path for `blaze test` selection (`RootPackage` workspaces like ripgrep,
 /// explicit `-p <pkg>`, and subdir `blaze test <member>`): resolves `(CheckScope, packages)`
 /// directly from a standing stored answer's `CrateList` after checking manifest stamps, skipping
@@ -2049,7 +2057,7 @@ pub(crate) fn check_scope<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: crate::run
 /// a manifest moved, or when a requested package/member is absent (falling back to full layout
 /// selection for exact diagnostics).
 #[expect(clippy::too_many_arguments, reason = "warm test selection takes checkout handles and store")]
-fn try_test_selection_from_stored<'f>(
+pub(crate) fn try_test_selection_from_stored<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     opened: &crate::store::Opened,
@@ -2086,15 +2094,19 @@ fn try_test_selection_from_stored<'f>(
         }
         _ => {}
     }
-    // Try scoped root first (when known), then whole-workspace root.
-    let mut candidates: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
+    // Try scoped root first (when known), then whole-workspace root. Which one a candidate is
+    // matters: a scoped answer's graph has the selection for its roots (graph.rs `Graph::new`),
+    // so its crate list holds only the members the selection reaches and can never tell that
+    // the selection is every member; only the whole answer's graph, whose roots are every
+    // member, can.
+    let mut candidates: Vec<(bstd::mem::String<&'f Frame>, GraphRoots), &'f Frame> = Vec::new_in(frame);
     if !asked_pkgs.is_empty() {
         let scope = CheckScope::Test { packages: asked_pkgs.as_slice(), bin: None, bin_roots: &[] };
-        candidates.push(crate::engine_answer::scoped_root_name(checkout, scope, features, frame));
+        candidates.push((crate::engine_answer::scoped_root_name(checkout, scope, features, frame), GraphRoots::Selected));
     }
-    candidates.push(crate::engine_answer::asked_root_name(checkout, features, frame));
+    candidates.push((crate::engine_answer::asked_root_name(checkout, features, frame), GraphRoots::EveryMember));
 
-    for root_name in candidates.iter() {
+    for (root_name, roots) in candidates.iter() {
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
@@ -2180,7 +2192,11 @@ fn try_test_selection_from_stored<'f>(
             names.push(pkg);
         }
         let packages: &'f [&'f str] = names.into_bump_slice();
-        if packages.len() == total_members {
+        // A scoped answer was stored by a command `test_selection` found to select some members
+        // and not all (else it was the whole check): the same selection now. Counting the
+        // members its graph holds would take a selection for every member and check the whole
+        // workspace, its features unified over members the command did not select.
+        if *roots == GraphRoots::EveryMember && packages.len() == total_members {
             // Selecting every member -> `CheckScope::Whole` only when all manifests match.
             if !all_manifest_stamps_match(cx, root, &stamps, &pointer.leaves)? {
                 return Ok(None);
