@@ -609,12 +609,19 @@ fn check_x64_subset(view: &View<'_>, counts: X64Counts, has_fma: bool, has_avx2:
         if matches!(op, Op::SitoFp | Op::UitoFp) && ty_at(view.tys, to_idx(at_u32(view.data, inst))) == Ty::I128 && is_fp_ty(ty).is_none() {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: x64_wide_refusal(op) });
         }
-        // A `project` is in its pair's block: its location is taken at the producer, so its
-        // live range starts there (the allocator's loop extension sees the block's values alone).
+        // A `project` is in its pair's block, or an `invoke`'s in that invoke's normal block
+        // (whose one predecessor is the invoke's, verify.rs `EdgeKind::Normal`): its location is
+        // taken at the producer, so its live range starts there and holds through every block
+        // laid between (the allocator's loop extension sees the block's values alone, and no
+        // loop can hold the normal block without the invoke's).
         if op == Op::Project {
             let at = to_idx(at_u32(view.data, inst));
             let (src, field) = (to_idx(at_u32(view.extra, at)), to_idx(at_u32(view.extra, at + 1)));
-            if src >= inst || x64_pair_member(view, src, field).is_none() || (src..inst).any(|k| view.op(k).is_terminator()) {
+            let in_its_block = src < inst && !(src..inst).any(|k| view.op(k).is_terminator());
+            let after_its_invoke = src < inst
+                && matches!(view.op(src), Op::Invoke | Op::InvokeIndirect)
+                && view.block(Block(at_u32(view.extra, to_idx(at_u32(view.data, src)) + 2))).contains(&inst);
+            if x64_pair_member(view, src, field).is_none() || !(in_its_block || after_its_invoke) {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 project of no pair in its block" });
             }
         }
@@ -6880,9 +6887,11 @@ fn is_x64_overflow_op(op: Op) -> bool {
 }
 
 /// Whether `inst`'s compound value is a pair whose producer writes each member to its
-/// `project`'s location: an overflow op on 8, 16, 32 or 64 bits, a `cmpxchg`, or a `call`
-/// returning two scalars (an `invoke`'s results are used past its block, where its `project`s
-/// would be refused).
+/// `project`'s location: an overflow op on 8, 16, 32 or 64 bits, a `cmpxchg`, or a `call` or
+/// `invoke` returning two scalars. An `invoke`'s `project`s are in its normal block, whose one
+/// predecessor is the invoke's: the members are written before the jump there, and each
+/// `project` lives from the invoke on (`def_at`), so no other block's code takes its register
+/// between.
 fn is_x64_pair(view: &View<'_>, inst: usize) -> bool {
     let op = view.op(inst);
     if is_x64_overflow_op(op) {
@@ -6895,7 +6904,7 @@ fn is_x64_pair(view: &View<'_>, inst: usize) -> bool {
         return x64_atomic_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 1))));
     }
     let members = view.members(ty_at(view.tys, inst));
-    matches!(op, Op::Call | Op::CallIndirect) && members.len() == 2 && members.iter().all(|&m| is_supported_x64_scalar(Ty(m)) && Ty(m) != Ty::NONE)
+    matches!(op, Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect) && members.len() == 2 && members.iter().all(|&m| is_supported_x64_scalar(Ty(m)) && Ty(m) != Ty::NONE)
 }
 
 /// The producer of `inst` when `inst` is a `project` of a pair (`is_x64_pair`).

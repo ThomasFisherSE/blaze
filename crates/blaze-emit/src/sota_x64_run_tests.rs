@@ -803,6 +803,51 @@ fn sota_two_value_returns_and_calls_are_the_psabis() {
     }
 }
 
+/// An `invoke` of a two-value callee (Rust's call with a landing pad of a function returning a
+/// pair, `Option<&str>` say): its members, projected in its normal block, are the callee's, at
+/// both profiles, never refused. The landing block resumes (`_Unwind_Resume`); no callee here
+/// unwinds.
+#[test]
+fn sota_invoked_pairs_reach_the_normal_block() {
+    let invokes = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let args = [Param::of(Ty::I64), Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &args, &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let normal = b.create_block(BlockKind::Normal);
+        let pad = b.create_block(BlockKind::Cleanup);
+        b.begin(entry);
+        let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+        let callee = b.reference(RefKind::Func, 2);
+        let csig = b.sig(Conv::C, Variadic::No, &args, &[Param::of(Ty::I64), Param::of(Ty::F64)]);
+        let pair = b.invoke(Flags::NONE, callee, csig, &[x, y], normal, pad);
+        b.begin(normal);
+        let int = b.project(pair, 0);
+        let float = b.project(pair, 1);
+        let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I64, float);
+        let turn = b.iconst(Ty::I64, 7);
+        let turned = b.binary(Op::Rotl, Flags::NONE, int, turn);
+        let out = b.binary(Op::Xor, Flags::NONE, turned, bits);
+        b.ret(&[out]);
+        b.begin(pad);
+        let exception = b.param(Ty::PTR);
+        b.resume(exception);
+        b.finish_checked().expect("builds")
+    };
+    let cases: Vec<(u64, u64)> = edges(64).iter().flat_map(|&a| edges(64).into_iter().map(move |b| (a as u64, b as u64))).collect();
+    for profile in PROFILES {
+        let exec = sota_exec(&invokes, profile);
+        // SAFETY: an emitted System V function of two integer parameters returning one, mapped
+        // while `exec` lives.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+        for &(a, b) in &cases {
+            let mixed = crate::pass_x64_run_tests::blaze_test_int_float(a, b);
+            assert_eq!(f(a, b), mixed.0.rotate_left(7) ^ mixed.1.to_bits(), "{profile:?}: the invoke of {a:#x}, {b:#x}");
+        }
+    }
+}
+
 /// A float then an integer back, in `xmm0` and `rax`.
 #[repr(C)]
 struct FloatInt(f64, u64);
