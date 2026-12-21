@@ -25,6 +25,8 @@ blaze-own.workspace = true
 blaze-tier.workspace = true
 # The template table's digest (`TableHead::digest`): BLAKE3 of its bytes.
 blaze-blake3.workspace = true
+# Spans over the Sota tier's phases (the one home of tracing): what a slow emit spent its time on.
+blaze-trace.workspace = true
 
 [build-dependencies]
 # build.rs: the committed table's BLAKE3, against table/arm64.json.

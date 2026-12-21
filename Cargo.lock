@@ -932,6 +932,7 @@ dependencies = [
  "blaze-sim",
  "blaze-std",
  "blaze-tier",
+ "blaze-trace",
 ]
 
 [[package]]
@@ -1393,6 +1394,7 @@ dependencies = [
  "blaze-sys",
  "blaze-tier",
  "blaze-toolchain",
+ "blaze-trace",
  "blaze-typeck",
  "blaze-unit-graph",
  "edition",
