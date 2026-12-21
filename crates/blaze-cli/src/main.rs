@@ -1073,6 +1073,7 @@ mod tests {
     mod engine_owed_listing_tests;
     mod engine_owed_machine_tests;
     mod engine_selection_unify_tests;
+    mod engine_moved_file_tests;
     mod engine_head_notes_tests;
     mod engine_refusal_causes_tests;
     mod engine_refused_reads_tests;

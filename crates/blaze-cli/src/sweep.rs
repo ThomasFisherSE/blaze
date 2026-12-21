@@ -430,6 +430,15 @@ impl Stamps for FromMeta {
 pub const FILE_DOMAIN: &str = "blaze v2 vfs file 1";
 const LISTING_DOMAIN: &str = "blaze-cli listing 1";
 const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
+
+/// The id of a slot the sweep found at neither of its places ([`ABSENT`]): no bytes.
+pub const ABSENT_ID: ContentId = ContentId([0; 32]);
+
+/// The id of a module slot found at both of its places (`x.rs` and `x/mod.rs`, [`BOTH`]):
+/// neither is read.
+pub fn both_id(slot: &str) -> ContentId {
+    ContentId::of(BOTH_DOMAIN, slot.as_bytes())
+}
 const UNITS_SOURCE_DOMAIN: &str = "blaze-cli units source 2";
 
 /// What a row is of.
@@ -726,7 +735,7 @@ fn slot_now(
             .and_then(|leaf| leaf.stamp.map(|stamp| (stamp, leaf.id)))
     };
     let base = if module { MODULE } else { 0 };
-    let absent = (base | ABSENT, None, ContentId([0; 32]));
+    let absent = (base | ABSENT, None, ABSENT_ID);
     let rs = file_meta(cx, root, slot)?;
     if !module {
         return Ok(match rs {
@@ -748,7 +757,7 @@ fn slot_now(
     // Each probe stats; only the one file found is read (and only when its stamp does not
     // prove it). Both found is the finding whatever they hold: neither is read.
     let found = match (rs, at_mod) {
-        (Some(_), Some(_)) => return Ok((base | BOTH, None, ContentId::of(BOTH_DOMAIN, slot.as_bytes()))),
+        (Some(_), Some(_)) => return Ok((base | BOTH, None, both_id(slot))),
         (Some(meta), None) => look_at(cx, root, stamps, plant, slot, &meta, was(false), bytes)?.map(|(stamp, id)| (base, stamp, id)),
         (None, Some(meta)) => look_at(cx, root, stamps, plant, mod_rs, &meta, was(true), bytes)?.map(|(stamp, id)| (base | AT_MOD_RS, stamp, id)),
         (None, None) => None,
