@@ -3217,7 +3217,11 @@ impl<'c> Launched<'c, '_, '_> {
         } else {
             Ok(())
         };
-        let mut entered_fns: AVec<'_, crate::test_cache::EnteredFn<'_>> = Vec::new_in(self.cache_alloc);
+        // One test's entered functions, from the command's heap (`tables`), never the frame's
+        // bump (`cache_alloc`): the list and its name copies are dead once the sink drains
+        // (`TestCache::record_entered` copies each new name into its own table), and a bump frees
+        // nothing until the command ends: 1.6 GB over sim's 763 tests (2026-12-21, cold, 3 workers).
+        let mut entered_fns: AVec<'_, crate::test_cache::EnteredFn<'_>> = Vec::new_in(self.tables);
         // If this test is already impure at launch (eager native C image or custom harness), batch
         // pre-publish the suite's warm functions into `ahead` before spawning.
         //
@@ -3643,7 +3647,7 @@ impl<'c> Launched<'c, '_, '_> {
                         &mut tally,
                         &mut keep,
                         &mut entered_fns,
-                        self.cache_alloc,
+                        self.tables,
                         alloc,
                     );
                     let frame_bytes = inbox.get(..len).unwrap_or(inbox.as_slice());
