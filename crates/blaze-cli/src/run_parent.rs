@@ -901,6 +901,11 @@ impl Make for VerifiedRunMaker<'_> {
         self.inner.make(grant, tabled, name, entry)
     }
 
+    fn make_graded(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], grade: blaze_ladder::code_records::Grade, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        self.flush_pending_local();
+        self.inner.make_graded(grant, tabled, name, grade, entry)
+    }
+
     fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         self.flush_pending_local();
         self.inner.make_static(grant, item, entry)

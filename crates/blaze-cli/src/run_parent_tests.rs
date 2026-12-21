@@ -1660,7 +1660,7 @@ fn toy_job_start(item: u128, entry: u128, start: blaze_ladder::run::special::Mak
     name.extend_from_slice(&name_of(item));
     crate::test_drive::Job {
         suite: crate::test_loop::SuiteId(0),
-        order: blaze_ladder::body_ids::Order { tabled: ItemKey(item), kind: blaze_ladder::body_ids::RowKind::Instance },
+        order: blaze_ladder::body_ids::Order { tabled: ItemKey(item), kind: blaze_ladder::body_ids::RowKind::Instance, grade: blaze_ladder::code_records::Grade::Fast },
         name,
         proof: Checked::Clean.runs(ItemKey(item)).expect("a clean body runs"),
         entry: Some(ItemKey(entry)),
@@ -2279,7 +2279,7 @@ fn code_relay_reports_producer_suite_and_supports_suite_private_retry() {
 
     let make_job = |suite: SuiteId| Job {
         suite,
-        order: Order { tabled: ItemKey(1), kind: RowKind::Instance },
+        order: Order { tabled: ItemKey(1), kind: RowKind::Instance, grade: blaze_ladder::code_records::Grade::Fast },
         name: SVec::new_in(heap.shared()),
         proof,
         entry: None,

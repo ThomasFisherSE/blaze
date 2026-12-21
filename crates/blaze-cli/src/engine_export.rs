@@ -2229,6 +2229,11 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_> {
         self.maker.make(grant, tabled, name, entry)
     }
 
+    fn make_graded(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], grade: blaze_ladder::code_records::Grade, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        self.ensure_prepared();
+        self.maker.make_graded(grant, tabled, name, grade, entry)
+    }
+
     fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         self.ensure_prepared();
         self.maker.make_static(grant, item, entry)
@@ -3295,7 +3300,7 @@ fn build_jit_program<'f>(
     let build_shape = build_program_shape(picked, workspace_id, list.key(at));
     let jit_boot_shape = blaze_ids::ContentId::of(JIT_BUILD_SHAPE, &build_shape.0);
     let jit_today = crate::start_list::Today {
-        certificate: crate::start_list::Certificate::of_answer(&standing),
+        certificate: crate::start_list::Certificate::of_answer(&standing, &crate::run_ids::Grades::FAST),
         name: crate::start_list::ListName::of(&jit_boot_shape),
         tables: [ids_table, blaze_cas::Key(native.key.0)],
     };
@@ -3553,7 +3558,7 @@ fn export_program<'f>(
     let build_shape = build_program_shape(picked, workspace_id, list.key(at));
     let ids_table = blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
     let today = crate::start_list::Today {
-        certificate: crate::start_list::Certificate::of_answer(&standing),
+        certificate: crate::start_list::Certificate::of_answer(&standing, &crate::run_ids::Grades::FAST),
         name: crate::start_list::ListName::of(&build_shape),
         tables: [ids_table, ids_table],
     };

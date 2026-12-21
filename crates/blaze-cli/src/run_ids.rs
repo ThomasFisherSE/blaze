@@ -101,7 +101,7 @@ use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError};
 use blaze_id::CrateItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::body_ids::{BodyId, BodyIds, Read};
-use blaze_ladder::code_records::CodeClass;
+use blaze_ladder::code_records::{CodeClass, Grade};
 use blaze_own::{AVec, Alloc, Bump, Vec};
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::ItemKey;
@@ -2393,7 +2393,88 @@ pub(crate) struct RunIds<'a> {
     /// Where the proofs are read from; `None` until [`RunIds::reading`] (then a proof is
     /// [`Unread::NoSource`], never a guess).
     from: Option<ReadsFrom<'a>>,
+    /// The grade each crate's instances are made at ([`RunIds::graded`]); [`Grades::FAST`]
+    /// until a command grades them. Not part of the table's record: a command's choice.
+    grades: Grades<'a>,
 }
+
+/// The grade (blaze-ladder code_records.rs `Grade`) each crate's instances are made at: by the
+/// crate's grain (toolchain, locked, workspace), then a crate's own row ([`Grades::by_crate`],
+/// sorted by prefix) over its grain's. What a command asks of its profile; [`Grades::FAST`]
+/// grades nothing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grades<'a> {
+    pub(crate) toolchain: Grade,
+    pub(crate) locked: Grade,
+    pub(crate) workspace: Grade,
+    /// A crate's grade over its grain's, by the crate's 8-byte prefix, sorted, one each.
+    pub(crate) by_crate: &'a [([u8; 8], Grade)],
+    /// The fact covering every locked crate and the toolchain (a workspace instance's
+    /// [`BodyIds::inline_cover`]): set by [`RunIds::graded`] from the table's crates.
+    workspace_cover: Option<Read>,
+}
+
+impl<'a> Grades<'a> {
+    pub(crate) const FAST: Grades<'static> = Grades::all(Grade::Fast);
+
+    /// Every crate at `grade`.
+    pub(crate) const fn all(grade: Grade) -> Grades<'static> {
+        Grades { toolchain: grade, locked: grade, workspace: grade, by_crate: &[], workspace_cover: None }
+    }
+
+    /// By grain, then `by_crate` (sorted by prefix, one each) over its grain's.
+    pub(crate) const fn new(toolchain: Grade, locked: Grade, workspace: Grade, by_crate: &'a [([u8; 8], Grade)]) -> Grades<'a> {
+        Grades { toolchain, locked, workspace, by_crate, workspace_cover: None }
+    }
+
+    /// The grades as one digest, `None` when every crate is at `Grade::Fast` (nothing graded):
+    /// what a start list's certificate folds in (start_list.rs `Certificate::of_answer`).
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        let fast = |grade: Grade| grade == Grade::Fast;
+        if fast(self.toolchain) && fast(self.locked) && fast(self.workspace) && self.by_crate.iter().all(|&(_, grade)| fast(grade)) {
+            return None;
+        }
+        let mut h = Hasher::new(GRADES_DOMAIN);
+        h.update(&[self.toolchain as u8, self.locked as u8, self.workspace as u8]);
+        for (prefix, grade) in self.by_crate {
+            h.update(prefix).update(&[*grade as u8]);
+        }
+        Some(h.finish().0)
+    }
+
+    /// The grade the test switch [`GRADE_SWITCH`] forces, read from `value` (the variable's
+    /// value, `None` when it is not set): `Ok(None)` when not set, a refusal naming the value
+    /// when it names no grade.
+    pub(crate) fn of_switch(value: Option<&str>) -> Result<Option<Grade>, GradeSwitchRefused> {
+        match value {
+            None => Ok(None),
+            Some(text) => Grade::of_name(text).map(Some).ok_or(GradeSwitchRefused),
+        }
+    }
+}
+
+/// [`GRADE_SWITCH`] set to a value that names no grade.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct GradeSwitchRefused;
+
+impl fmt::Display for GradeSwitchRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{GRADE_SWITCH} names no grade: it takes `fast`, `small` or `full`")
+    }
+}
+
+/// The test switch that makes every instance of a `run` or `test` at one grade, whatever the
+/// profile says: `fast`, `small` or `full` (code_records.rs `Grade::as_str`). So the graded
+/// path is run by the differential tests and the hard fixtures, not only by programs whose
+/// profile asks for it. A value of another name is refused by name.
+pub(crate) const GRADE_SWITCH: &str = "BLAZE_CODE_GRADE";
+
+/// Domain of the fact that covers what a workspace instance's graded record may inline: every
+/// locked crate and the toolchain ([`BodyIds::inline_cover`]).
+const WORKSPACE_COVER_DOMAIN: &str = "blaze-cli run_ids workspace inline cover 1";
+
+/// Domain of [`Grades::digest`].
+const GRADES_DOMAIN: &str = "blaze-cli run_ids grades 1";
 
 impl<'a> RunIds<'a> {
     #[cfg(test)]
@@ -2418,6 +2499,7 @@ impl<'a> RunIds<'a> {
             today: &[],
             slots: &EMPTY_SLOTS,
             from: None,
+            grades: Grades::FAST,
         }
     }
 
@@ -2718,7 +2800,32 @@ impl<'a> RunIds<'a> {
             today: facts.into_bump_slice(),
             slots,
             from: None,
+            grades: Grades::FAST,
         })
+    }
+
+    /// The table with its instances graded by `grades` ([`BodyIds::grade`]), and the cover of a
+    /// workspace instance's graded record made: one fact whose digest folds, in the table's
+    /// crate order, every locked crate's fact and digest today and the toolchain's, so a
+    /// workspace record that inlined a dependency's body is never found once any dependency or
+    /// the toolchain changed.
+    pub(crate) fn graded(self, grades: Grades<'a>) -> RunIds<'a> {
+        let mut h = Hasher::new(WORKSPACE_COVER_DOMAIN);
+        h.update(&self.toolchain_read.fact).update(&self.toolchain_read.digest);
+        let n = self.crates.len() / CRATE_ROW;
+        for i in 0..n {
+            let (Some(bytes), Some(&tag)) = (self.crates.get(i * CRATE_ROW..(i + 1) * CRATE_ROW), self.grains.get(i)) else { continue };
+            if let CrateGrain::Locked(read) = crate_row(bytes, tag).grain {
+                h.update(&read.fact).update(&read.digest);
+            }
+        }
+        let cover = Read { fact: ContentId::of(WORKSPACE_COVER_DOMAIN, b"fact").0, digest: h.finish().0 };
+        RunIds { grades: Grades { workspace_cover: Some(cover), ..grades }, ..self }
+    }
+
+    /// The grades the table's instances are made at ([`RunIds::graded`]).
+    pub(crate) fn grades(&self) -> &Grades<'a> {
+        &self.grades
     }
 
     /// The table with its source of proofs: `from` is where each workspace body's [`Proof`] is
@@ -2924,6 +3031,7 @@ impl<'a> RunIds<'a> {
             today: today.into_bump_slice(),
             slots: ProofSlots::new(bump),
             from: None,
+            grades: Grades::FAST,
         })
     }
 
@@ -3323,6 +3431,41 @@ impl BodyIds for RunIds<'_> {
             Some(CrateGrain::Toolchain) => CodeClass::Toolchain,
             _ => CodeClass::Program,
         }
+    }
+
+    /// The crate's own row of [`Grades::by_crate`], else its grain's; an item of no crate is
+    /// made fast.
+    fn grade(&self, item: ItemKey) -> Grade {
+        let Some(row) = self.crate_of(item) else { return Grade::Fast };
+        let grades = &self.grades;
+        if let Ok(at) = grades.by_crate.binary_search_by(|(prefix, _)| prefix.cmp(&row.prefix)) {
+            return grades.by_crate[at].1;
+        }
+        match row.grain {
+            CrateGrain::Toolchain => grades.toolchain,
+            CrateGrain::Locked(_) => grades.locked,
+            CrateGrain::Workspace(_) => grades.workspace,
+        }
+    }
+
+    /// The toolchain's fact for a toolchain item, a locked crate's own (its digest is over its
+    /// dependency closure) for a locked item, and for a workspace item the fact over every
+    /// locked crate and the toolchain ([`RunIds::graded`]); none for an item of no crate.
+    fn inline_cover(&self, item: ItemKey) -> Option<Read> {
+        match self.crate_of(item)?.grain {
+            CrateGrain::Toolchain => Some(self.toolchain_read),
+            CrateGrain::Locked(read) => Some(read),
+            CrateGrain::Workspace(_) => self.grades.workspace_cover,
+        }
+    }
+}
+
+impl RunIds<'_> {
+    /// Whether a graded make may inline the body of `tabled` (lazy typed.rs
+    /// `KeptBodies::may_inline`): a fn of the toolchain or of a locked crate, whose text the
+    /// record's cover holds ([`BodyIds::inline_cover`]); never a workspace fn.
+    pub(crate) fn may_inline(&self, tabled: ItemKey) -> bool {
+        matches!(self.crate_of(tabled).map(|row| row.grain), Some(CrateGrain::Toolchain | CrateGrain::Locked(_)))
     }
 }
 

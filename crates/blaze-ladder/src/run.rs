@@ -115,6 +115,10 @@ pub enum RunError {
     /// The build of `function` asked the seam to normalize a projection and got no type: `why`
     /// names the trait, `Self`'s form and the solver's error (the seam's `last_projection`).
     Projection { function: Named, why: Box<str> },
+    /// A graded make of `function` (code_records.rs `Grade`; run/make_one.rs
+    /// `Maker::graded_over`) had its module refused by the inliner or its reference tables:
+    /// `why` is export_lto.rs `ExportLtoError`'s words.
+    Graded { function: Named, why: Box<str> },
     /// A call of a trait's fn found no impl to run. `path` is the callee's name where the front
     /// end gives it (the seam's `item_named`). `at` is the FORM of the call's `Self`
     /// (callee_shown.rs `self_shown`): "a tuple", "a closure", "an ADT `path`", .., so a gap of
@@ -249,6 +253,7 @@ impl core::fmt::Display for RunError {
                 None => write!(f, "`{function}` at {at} reaches item {:#x} at {args} (no path in the front end), {gap}", callee.0),
             },
             RunError::Projection { function, why } => write!(f, "`{function}`: a projection the seam did not normalize: {why}"),
+            RunError::Graded { function, why } => write!(f, "`{function}`: its graded code record was not made: {why}"),
             RunError::LeftOut { function, item, path, why } => match path {
                 Some(path) => write!(f, "`{function}` needs `{path}` ({:#x}), which the program left out: {why}", item.0),
                 None => write!(f, "`{function}` needs item {:#x}, which the program left out: {why}", item.0),
@@ -389,6 +394,7 @@ impl RunError {
             | RunError::Callee { ref function, .. }
             | RunError::LeftOut { ref function, .. }
             | RunError::Projection { ref function, .. }
+            | RunError::Graded { ref function, .. }
             | RunError::Resolve { ref function, .. }
             | RunError::NoBuiltinCall { ref function, .. }
             | RunError::Vtable { ref function, .. }
@@ -2006,6 +2012,7 @@ fn filed(sink: &mut Sink<'_>, e: RunError) -> Result<(), RunError> {
             (function, format!("callee {shown}: {gap}").into_boxed_str())
         }
         RunError::Projection { function, why } => (function, format!("Projection: {why}").into_boxed_str()),
+        RunError::Graded { function, why } => (function, format!("graded: {why}").into_boxed_str()),
         // Grouped by the item and its cause, so each left-out item is one class.
         RunError::LeftOut { function, item, path, why } => {
             let shown = path.as_deref().map_or_else(|| format!("{:#x}", item.0), |p| format!("`{p}`"));
@@ -2318,6 +2325,7 @@ fn stubbed(e: &RunError) -> bool {
             | RunError::CodeRecord { .. }
             | RunError::Callee { .. }
             | RunError::Projection { .. }
+            | RunError::Graded { .. }
             | RunError::LeftOut { .. }
             | RunError::ConstAt { .. }
             | RunError::Resolve { .. }
