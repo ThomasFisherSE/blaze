@@ -185,6 +185,24 @@ fn class(error: &RecordEmitError) -> String {
     }
 }
 
+/// [`class`], and for a Sota refusal that names an instruction, that instruction's op and type
+/// in the body as built (`[as built: <op> <ty>]`): what a "type" refusal is of. The tier may
+/// have refused a later form (legalized, the mid-end's), whose instruction numbers differ;
+/// then the pair is a lead, and `[as built: past the end]` says the number is not the built
+/// form's.
+fn class_at(error: &RecordEmitError, func: &VerifiedFunc<Global>) -> String {
+    let named = class(error);
+    let RecordEmitError::Refused { refusal: TierError::Refused { inst: Some(inst), .. }, .. } = *error else {
+        return named;
+    };
+    let view = func.verified().view();
+    let at = inst as usize;
+    if at >= view.len() {
+        return format!("{named} [as built: past the end]");
+    }
+    format!("{named} [as built: {} {}]", view.op(at).name(), blaze_lir::Ty(view.tys[at]))
+}
+
 /// A panic's message, as its class.
 fn panic_class(payload: &(dyn std::any::Any + Send)) -> String {
     let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned());
@@ -416,7 +434,7 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
             match made {
                 Ok(Ok(insts)) => column.made.push(Some((insts, ns))),
                 Ok(Err(error)) => {
-                    column.refused.add(class(&error), &body.function);
+                    column.refused.add(class_at(&error, &body.func), &body.function);
                     column.made.push(None);
                 }
                 Err(payload) => {
