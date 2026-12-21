@@ -55,7 +55,7 @@ use blaze_own::AVec;
 
 use crate::body_ids::{BodyIds, Counts, EntryForm, Fixture, Grant, Make, Walk, WalkError};
 use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, ReadsError, Recorded, Verdict};
-use crate::code_records::{Builder, Callee, CodeRecordError, CodeStore, Declared, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables};
+use crate::code_records::{Builder, Callee, CodeRecordError, CodeStore, Declared, EntryView, Grade, InstanceNames, VtableDatum, make_entry_with_vtables};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
@@ -462,6 +462,12 @@ pub trait Typing<P: FrontEnd> {
     /// The bodies handed over by where their columns came from, for a typing that counts them
     /// ([`ByKind`]); `None` for one that does not.
     fn counts(&self) -> Option<TypingCounts>;
+    /// Whether a graded make may inline fn `tabled`'s body (lazy typed.rs
+    /// `KeptBodies::may_inline`): `false` for a typing that knows no crate.
+    fn may_inline(&self, tabled: ItemKey) -> bool {
+        let _ = tabled;
+        false
+    }
 }
 
 /// The body checked in the make, a second time (the seam's own `check_one`).
@@ -539,6 +545,10 @@ impl<'n, S: crate::front2::program::lazy::PositionSource<'n>, K: crate::front2::
 
     fn counts(&self) -> Option<TypingCounts> {
         Some(self.counts)
+    }
+
+    fn may_inline(&self, tabled: ItemKey) -> bool {
+        self.kept.may_inline(tabled)
     }
 }
 
@@ -4671,6 +4681,110 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         out.ok_or(RunError::OneBody { key: tabled, why: "the LIR build completed without producing a body (make_one.rs `Maker::build_lir`)" })
     }
 
+    /// One body's LIR for a graded make ([`Maker::graded_over`]): built as
+    /// [`Maker::build_lir_with_reach_in`] builds it, the instances it reached as (tabled, name)
+    /// rows in `alloc`, and its build's read log added to `log`.
+    fn gather_body<'f>(&mut self, grant: &G, tabled: ItemKey, name: &[u8], log: &ReadLog, alloc: Alloc<'f>) -> Result<export_lto::GatheredBody<Alloc<'f>>, RunError> {
+        let mut reached = crate::body_ids::DeclaredList::new_in(alloc);
+        let built = self.build_lir_with_reach_in(grant, tabled, name, Some(&mut reached), alloc)?;
+        if let Some((_, state)) = self.made.as_ref() {
+            log.absorb(&state.core.work.reads);
+        }
+        let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, Alloc<'f>>), Alloc<'f>> = blaze_own::Vec::with_capacity_in(reached.len(), alloc);
+        for n in 0..reached.len() {
+            let (row_tabled, row_name) = reached.row(n);
+            let mut copied = blaze_own::Vec::with_capacity_in(row_name.len(), alloc);
+            copied.extend_from_slice(row_name);
+            declared.push((row_tabled, copied));
+        }
+        Ok(export_lto::GatheredBody { symbol: fn_symbol_of_name(name), built, declared })
+    }
+
+    /// The GRADED make of the instance `name` tabled as `tabled` (code_records.rs `Grade`): its
+    /// body and, breadth first from it, the bodies of the instances it calls directly that the
+    /// typing lets it inline ([`Typing::may_inline`]: the toolchain's and the locked crates',
+    /// whose text the walk's key covers, body_ids.rs `BodyIds::inline_cover`) and that may join
+    /// the module (export_lto.rs `may_join_module`), down to the grade's depth and count
+    /// ([`Grade::gather`]); then the instance's body inlined and emitted alone
+    /// (export_lto.rs `optimize_one_for_run`), its entry appended to `entry`. A callee whose body
+    /// does not build is not inlined (its own record, made on its first call, says why); the
+    /// instance's own body not building is this make's error, as for a fast make. The read list
+    /// is every gathered body's build's, so the record is made again when anything one of them
+    /// read moved.
+    fn graded_over(&mut self, grant: &G, tabled: ItemKey, name: &[u8], grade: Grade, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        let Some(policy) = grade.policy() else {
+            return self.make_over(tabled, name, entry);
+        };
+        let (depth_most, bodies_most) = grade.gather();
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Codegen)
+            .map_err(|_| RunError::OneBody { key: tabled, why: "a graded make's frame could not be reserved (make_one.rs `Maker::graded_over`)" })?;
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let log = ReadLog::new(self.plant);
+        let mut bodies: blaze_own::Vec<export_lto::GatheredBody<Alloc<'_>>, Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut depths: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
+        // Every symbol asked once, built or refused: a callee met twice is gathered once.
+        let mut asked: AVec<'_, blaze_code::record::Symbol> = blaze_own::Vec::new_in(alloc);
+        bodies.push(self.gather_body(grant, tabled, name, &log, alloc)?);
+        depths.push(0);
+        asked.push(fn_symbol_of_name(name));
+        let mut next = 0;
+        let mut callees: AVec<'_, blaze_code::record::Symbol> = blaze_own::Vec::new_in(alloc);
+        let mut rows: AVec<'_, (ItemKey, AVec<'_, u8>)> = blaze_own::Vec::new_in(alloc);
+        while next < bodies.len() && bodies.len() < bodies_most {
+            let depth = depths[next];
+            if depth >= depth_most {
+                next += 1;
+                continue;
+            }
+            callees.clear();
+            export_lto::direct_callees(&bodies[next].built, |callee| callees.push(callee));
+            rows.clear();
+            for &callee in callees.iter() {
+                if asked.contains(&callee) {
+                    continue;
+                }
+                asked.push(callee);
+                // The callee's (tabled, name): the row of this body's reach whose symbol it is.
+                let Some((row_tabled, row_name)) = bodies[next].declared.iter().find(|(_, n)| fn_symbol_of_name(n) == callee) else { continue };
+                if !self.typing.may_inline(*row_tabled) {
+                    continue;
+                }
+                let mut copied = blaze_own::Vec::with_capacity_in(row_name.len(), alloc);
+                copied.extend_from_slice(row_name);
+                rows.push((*row_tabled, copied));
+            }
+            for (row_tabled, row_name) in rows.iter() {
+                if bodies.len() >= bodies_most {
+                    break;
+                }
+                let Ok(body) = self.gather_body(grant, *row_tabled, row_name, &log, alloc) else { continue };
+                if !export_lto::may_join_module(&body.built, &policy) {
+                    continue;
+                }
+                bodies.push(body);
+                depths.push(depth + 1);
+            }
+            next += 1;
+        }
+        let Some((program, state)) = self.made.as_mut() else {
+            return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made (make_one.rs `Maker::graded_over`)" });
+        };
+        let Some(i) = program.head_row(tabled)? else {
+            return Err(RunError::OneBody { key: tabled, why: "a graded make's fn has no row (make_one.rs `Maker::graded_over`)" });
+        };
+        let function = program.function(i).named();
+        let reads = log.seal(&mut state.core.work.ground, alloc).map_err(|error| RunError::CodeRecord { function: function.clone(), error: CodeRecordError::Reads(error) })?;
+        let machine = crate::code_records::run_machine(self.isa);
+        let routines = self.prepare_routines().map_err(|error| RunError::CodeRecord { function: function.clone(), error })?;
+        let made = export_lto::optimize_one_for_run(bodies, policy, machine, routines, &reads, alloc, alloc).map_err(|error| match error {
+            export_lto::ExportLtoError::Record { error, .. } => RunError::CodeRecord { function: function.clone(), error },
+            other => RunError::Graded { function: function.clone(), why: std::format!("{other}").into_boxed_str() },
+        })?;
+        entry.extend_from_slice(&made.entry);
+        Ok(())
+    }
+
     /// Initializes the `compiler_builtins` soft-float routine table once on the calling thread and
     /// returns a `Copy + Send + Sync` [`BoundRef`] for parallel export LTO workers.
     ///
@@ -4984,6 +5098,14 @@ impl<A: Make<Error = RunError, Grant = Fixture>, B: Make<Error = RunError, Grant
         self.same(tabled, entry, at)
     }
 
+    fn make_graded(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], grade: Grade, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        let at = entry.len();
+        self.checking.make_graded(grant, tabled, name, grade, entry)?;
+        self.scratch.clear();
+        self.reading.make_graded(grant, tabled, name, grade, &mut self.scratch)?;
+        self.same(tabled, entry, at)
+    }
+
     fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
         let at = entry.len();
         self.checking.make_static(grant, item, entry)?;
@@ -5020,6 +5142,22 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Make for Maker<'n, G, T> {
         let made = self.make_over(tabled, name, entry);
         // The log first: a refusal or an entry made over an unanswered question is void, and
         // the records' error is its cause.
+        if let Some(void) = self.void(tabled) {
+            return Err(void);
+        }
+        made
+    }
+
+    /// [`Maker::graded_over`] for a grade that inlines; [`Make::make`] for [`Grade::Fast`].
+    fn make_graded(&mut self, grant: &G, tabled: ItemKey, name: &[u8], grade: Grade, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        if !grade.inlines() {
+            return self.make(grant, tabled, name, entry);
+        }
+        if let Some(void) = self.void(tabled) {
+            return Err(void);
+        }
+        let made = self.graded_over(grant, tabled, name, grade, entry);
+        // As `make`: an entry made over an unanswered question is void.
         if let Some(void) = self.void(tabled) {
             return Err(void);
         }

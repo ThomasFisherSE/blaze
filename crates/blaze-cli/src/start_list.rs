@@ -209,6 +209,9 @@ const NAME_DOMAIN: &str = "blaze-cli start list name 1";
 /// The domain of a list record's content key.
 const RECORD_DOMAIN: &str = "blaze-cli start list record 1";
 
+/// The domain of a certificate with the command's grades folded in ([`Certificate::of_answer`]).
+const GRADED_DOMAIN: &str = "blaze-cli start list graded certificate 1";
+
 /// The certificate a list was written under: the root of the command's standing answer (the
 /// request's certificate: the tool, the command and every input's digest), as the check that
 /// stored it left it.
@@ -229,8 +232,19 @@ pub(crate) struct Certificate([u8; 32]);
 impl Certificate {
     /// THE ONE MAKER: the certificate of `standing`, the answer the command's check just stored
     /// and read back (engine_check.rs `Standing::root`).
-    pub(crate) fn of_answer(standing: &crate::engine_check::Standing<'_, '_>) -> Certificate {
-        Certificate(standing.root.0)
+    /// `grades`, the grades the command makes code at (run_ids.rs `Grades`), are folded in
+    /// when any is not the fast tier's: a list's rows hold code records of one grade, and a
+    /// grade is no input of the check, so another grade under the same answer (an `opt-level`
+    /// the check does not read, the test switch) must not place them as today's.
+    pub(crate) fn of_answer(standing: &crate::engine_check::Standing<'_, '_>, grades: &crate::run_ids::Grades<'_>) -> Certificate {
+        match grades.digest() {
+            None => Certificate(standing.root.0),
+            Some(digest) => {
+                let mut h = blaze_ids::Hasher::new(GRADED_DOMAIN);
+                h.update(&standing.root.0).update(&digest);
+                Certificate(h.finish().0)
+            }
+        }
     }
 
     pub(crate) const fn prefix(&self) -> [u8; 4] {

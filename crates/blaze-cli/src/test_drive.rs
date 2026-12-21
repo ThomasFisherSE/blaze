@@ -2149,6 +2149,18 @@ pub(crate) enum MakeOutcome {
 /// naming the instance's fn (rule 20; the asking test's NOT RUN names the instance, run_parent.rs
 /// `Lazy::refused`), and the suite's state is forgotten, as it may be half made. The refusal
 /// crosses as a [`CodeRefusal`] ([`crossing`]).
+/// The span a code worker's make of `job` is under, by the grade its row is made at
+/// (blaze-ladder code_records.rs `Grade`): so `--stats` says how many makes, and how much of
+/// the workers' time, each grade took.
+fn making_span(job: &Job<'_>) -> &'static str {
+    use blaze_ladder::code_records::Grade;
+    match job.order.grade {
+        Grade::Fast => "blaze test: a code worker makes one entry",
+        Grade::Small => "blaze test: a code worker makes one entry at the small grade",
+        Grade::Full => "blaze test: a code worker makes one entry at the full grade",
+    }
+}
+
 pub(crate) fn make_one(makers: &mut dyn KeptMakers, job: &Job<'static>, scratch: &mut AVec<'_, u8>, alloc: SharedAlloc<'static>) -> Result<SVec<'static, u8>, CodeRefusal> {
     match make_one_or_retry(makers, job, scratch, alloc, false) {
         MakeOutcome::Done(result) => result,
@@ -2322,7 +2334,7 @@ impl<'l, 'p> WorkerLane<'l, 'p> {
             },
             |made| self.send_done(cx, clock, made),
             |job, makers, scratch, allow_retry| {
-                let _making = cx.span("blaze test: a code worker makes one entry");
+                let _making = cx.span(making_span(job));
                 make_one_or_retry(makers, job, scratch, heap.shared(), allow_retry)
             },
             heap,
@@ -2337,7 +2349,7 @@ impl<'l, 'p> WorkerLane<'l, 'p> {
         match self.inbox()?.try_recv() {
             Ok(job) => {
                 let made = {
-                    let _making = cx.span("blaze test: a code worker makes one entry");
+                    let _making = cx.span(making_span(&job));
                     make_one(makers, &job, scratch, heap.shared())
                 };
                 self.send_done(cx, clock, made)?;

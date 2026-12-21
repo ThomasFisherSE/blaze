@@ -48,7 +48,7 @@ use super::{BuiltCallee, BuiltForeignStatic, BuiltLir, Maker, RecordsProgram, Ty
 use crate::body_ids::{Grant, RowKind, Walk};
 pub use crate::code_records::export_machine;
 use crate::code_records::{Callee, CodeRecordError, InstanceNames, emit_code_record_for_machine_with_abi};
-use crate::front2::builtins_shim::Routines;
+use crate::front2::builtins_shim::{BoundRef, Routines};
 use crate::run::RunError;
 use crate::symbols::{static_symbol, tls_symbol};
 
@@ -482,7 +482,7 @@ impl From<ParLtoErr> for ExportLtoError {
     }
 }
 
-type DeclaredRow = (ItemKey, Vec<u8, SharedAlloc<'static>>);
+type DeclaredRow<A = SharedAlloc<'static>> = (ItemKey, Vec<u8, A>);
 
 /// Lowers hardware-exact IEEE-754 libm calls in `built` in place for `machine` and verifies the
 /// rewritten LIR if changed.
@@ -964,28 +964,32 @@ pub struct ExportLtoOut<'a> {
     pub times: ExportLtoTimes,
 }
 
-type SymIndexMap = Map<[u8; 32], usize, FixedState, SharedAlloc<'static>>;
+/// A module's bodies by symbol: export's in its shared allocator, a graded run record's
+/// ([`optimize_one_for_run`]) in its make's frame.
+type SymIndexMap<A = SharedAlloc<'static>> = Map<[u8; 32], usize, FixedState, A>;
 
-struct LtoOrigin {
+/// One body of an LTO module as it was built, before the inliner: export's in its shared
+/// allocator, a graded run record's ([`optimize_one_for_run`]) in its make's frame.
+struct LtoOrigin<A: core::alloc::Allocator = SharedAlloc<'static>> {
     row: usize,
     symbol: Symbol,
     is_seed: bool,
     orig_unreachables: usize,
-    built: BuiltLir<SharedAlloc<'static>>,
-    declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    built: BuiltLir<A>,
+    declared: Vec<DeclaredRow<A>, A>,
 }
 
-struct LtoBodies<'b> {
-    origins: &'b [LtoOrigin],
-    by_sym: &'b SymIndexMap,
+struct LtoBodies<'b, A: core::alloc::Allocator = SharedAlloc<'static>> {
+    origins: &'b [LtoOrigin<A>],
+    by_sym: &'b SymIndexMap<A>,
 }
 
 #[inline]
-fn find_body_idx(by_sym: &SymIndexMap, sym: [u8; 32]) -> Option<usize> {
+fn find_body_idx<A: core::alloc::Allocator>(by_sym: &SymIndexMap<A>, sym: [u8; 32]) -> Option<usize> {
     by_sym.get(&sym).copied()
 }
 
-impl Bodies for LtoBodies<'_> {
+impl<A: core::alloc::Allocator> Bodies for LtoBodies<'_, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, blaze_lir::View<'_>)> {
         let caller_idx = find_body_idx(self.by_sym, from.0)?;
         let caller = self.origins.get(caller_idx)?;
@@ -1041,12 +1045,12 @@ impl Bodies for LtoBodies<'_> {
 
 /// Transitively resolves an `ImportedRef` (`start_idx`, `start_ref`) back through bottom-up SCC
 /// inlining layers to its originating body index and pre-LTO `RefRec`.
-fn resolve_ref_origin(
+fn resolve_ref_origin<A: core::alloc::Allocator>(
     start_idx: usize,
     start_ref: RefId,
-    lto_bodies: &[OptimizedBody<SharedAlloc<'static>>],
-    origins: &[LtoOrigin],
-    by_sym: &SymIndexMap,
+    lto_bodies: &[OptimizedBody<A>],
+    origins: &[LtoOrigin<A>],
+    by_sym: &SymIndexMap<A>,
 ) -> Result<(usize, RefRec), ParLtoErr> {
     let start_sym = origins.get(start_idx).map_or([0u8; 32], |o| o.symbol.0);
     let mut cur_idx = start_idx;
@@ -1076,6 +1080,276 @@ fn resolve_ref_origin(
     Err(ParLtoErr::ImportCycle { symbol: start_sym })
 }
 
+/// The reference tables of module body `idx` after the inliner: its own, as it was built, with
+/// every reference an inlined body brought in ([`OptimizedBody::imported_refs`]) resolved to the
+/// body it came from ([`resolve_ref_origin`]) and put at its new place. What export's emission
+/// and a graded run record ([`optimize_one_for_run`]) name the targets of one optimized body by.
+struct RefTables<'o, B: core::alloc::Allocator> {
+    funcs: Vec<Callee<'o>, B>,
+    statics: Vec<ItemKey, B>,
+    c_statics: Vec<crate::code_records::ForeignStatic<'o>, B>,
+    vtables: Vec<Symbol, B>,
+    vtable_data: Vec<(Symbol, Vec<u8, B>), B>,
+    tls: Vec<ItemKey, B>,
+}
+
+/// [`RefTables`] of module body `idx`, in `out`.
+fn ref_tables<'o, A: core::alloc::Allocator, B: core::alloc::Allocator + Copy>(
+    idx: usize,
+    lto_bodies: &[OptimizedBody<A>],
+    origins: &'o [LtoOrigin<A>],
+    by_sym: &SymIndexMap<A>,
+    out: B,
+) -> Result<RefTables<'o, B>, ParLtoErr> {
+    let (Some(orig), Some(opt)) = (origins.get(idx), lto_bodies.get(idx)) else {
+        return Err(ParLtoErr::BadRef { symbol: [0u8; 32], what: "module body index", ref_id: u32::MAX });
+    };
+    let mut funcs: Vec<Callee<'o>, B> = Vec::with_capacity_in(orig.built.funcs.len() + opt.imported_refs.len(), out);
+    for p in 0..orig.built.funcs.len() {
+        let p_u32 = u32::try_from(p).map_err(|_| ParLtoErr::BadRef { symbol: orig.symbol.0, what: "original func place", ref_id: u32::MAX })?;
+        let Some(callee) = orig.built.callee_at(p_u32) else {
+            return Err(ParLtoErr::BadRef { symbol: orig.symbol.0, what: "original func name", ref_id: p_u32 });
+        };
+        funcs.push(callee);
+    }
+    let mut statics: Vec<ItemKey, B> = Vec::with_capacity_in(orig.built.statics.len(), out);
+    statics.extend_from_slice(orig.built.statics.as_slice());
+    let mut c_statics: Vec<crate::code_records::ForeignStatic<'o>, B> = Vec::with_capacity_in(orig.built.c_statics.len(), out);
+    for cs in orig.built.c_statics.iter() {
+        let Some(cname) = orig.built.c_str(cs.start, cs.len) else {
+            return Err(ParLtoErr::BadRef { symbol: orig.symbol.0, what: "original foreign static name", ref_id: 0 });
+        };
+        c_statics.push(crate::code_records::ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
+    }
+    let mut vtables: Vec<Symbol, B> = Vec::with_capacity_in(orig.built.vtables.len(), out);
+    vtables.extend_from_slice(orig.built.vtables.as_slice());
+    let mut vtable_data: Vec<(Symbol, Vec<u8, B>), B> = Vec::with_capacity_in(orig.built.vtable_data.len(), out);
+    for (vsym, bytes) in orig.built.vtable_data.iter() {
+        push_vtable_datum(&mut vtable_data, *vsym, bytes.as_slice(), out);
+    }
+    let mut tls: Vec<ItemKey, B> = Vec::with_capacity_in(orig.built.tls.len(), out);
+    tls.extend_from_slice(orig.built.tls.as_slice());
+
+    for imp in opt.imported_refs.iter() {
+        let bad = |what: &'static str| ParLtoErr::BadRef { symbol: orig.symbol.0, what, ref_id: imp.caller_ref.0 };
+        let Some(kind) = RefKind::from_word(imp.rec.kind) else {
+            return Err(bad("imported ref kind"));
+        };
+        let place = usize::try_from(imp.rec.place).map_err(|_| bad("imported ref place"))?;
+        let (origin_idx, origin_rec) = resolve_ref_origin(idx, imp.caller_ref, lto_bodies, origins, by_sym)?;
+        if RefKind::from_word(origin_rec.kind) != Some(kind) {
+            return Err(ParLtoErr::RefKindMismatch { symbol: orig.symbol.0, ref_id: imp.caller_ref.0 });
+        }
+        let Some(src_origin) = origins.get(origin_idx) else {
+            return Err(bad("origin body index"));
+        };
+        let src_place = usize::try_from(origin_rec.place).map_err(|_| bad("origin ref place"))?;
+        match kind {
+            RefKind::Func => {
+                let Some(callee) = src_origin.built.callee_at(origin_rec.place) else {
+                    return Err(bad("origin func callee"));
+                };
+                put_at(&mut funcs, place, callee, orig.symbol.0, "imported func place", imp.caller_ref.0)?;
+            }
+            RefKind::Static => {
+                let Some(&item) = src_origin.built.statics.get(src_place) else {
+                    return Err(bad("origin static item"));
+                };
+                put_at(&mut statics, place, item, orig.symbol.0, "imported static place", imp.caller_ref.0)?;
+                if let Some((cname, weak)) = src_origin.built.foreign_static(item)
+                    && !c_statics.iter().any(|cs| cs.item == item)
+                {
+                    c_statics.push(crate::code_records::ForeignStatic { item, name: cname, weak });
+                }
+            }
+            RefKind::Vtable => {
+                let Some(&vsym) = src_origin.built.vtables.get(src_place) else {
+                    return Err(bad("origin vtable symbol"));
+                };
+                put_at(&mut vtables, place, vsym, orig.symbol.0, "imported vtable place", imp.caller_ref.0)?;
+                for (sym, bytes) in src_origin.built.vtable_data.iter() {
+                    push_vtable_datum(&mut vtable_data, *sym, bytes.as_slice(), out);
+                }
+            }
+            RefKind::Tls => {
+                let Some(&item) = src_origin.built.tls.get(src_place) else {
+                    return Err(bad("origin tls item"));
+                };
+                put_at(&mut tls, place, item, orig.symbol.0, "imported tls place", imp.caller_ref.0)?;
+            }
+            RefKind::Data => return Err(bad("unexpected imported Data ref")),
+        }
+    }
+    Ok(RefTables { funcs, statics, c_statics, vtables, vtable_data, tls })
+}
+
+/// Each instance `built` calls directly (`Op::Call`, `Op::Invoke`) from a normal block and a
+/// site not marked cold, by symbol, in code order (a symbol called twice is told twice): the
+/// callees a graded run record may inline ([`optimize_one_for_run`]).
+pub fn direct_callees<A: core::alloc::Allocator>(built: &BuiltLir<A>, mut each: impl FnMut(Symbol)) {
+    let view = built.func.view();
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else { break };
+        let block = Block(b_u32);
+        if view.block_kind(block) != BlockKind::Normal {
+            continue;
+        }
+        for at in view.block(block) {
+            if view.flags(at).contains(Flags::COLD) || !matches!(view.op(at), Op::Call | Op::Invoke) {
+                continue;
+            }
+            let Some(&data_at) = view.data.get(at) else { continue };
+            let Ok(extra_idx) = usize::try_from(data_at) else { continue };
+            let Some(&ref_word) = view.extra.get(extra_idx) else { continue };
+            let Some(rec) = view.refs.get(RefId(ref_word).index()) else { continue };
+            if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+                continue;
+            }
+            let Ok(place) = usize::try_from(rec.place) else { continue };
+            if let Some(&BuiltCallee::Symbol(callee)) = built.funcs.get(place) {
+                each(callee);
+            }
+        }
+    }
+}
+
+/// Whether a callee's body `built` may join a graded run record's module ([`optimize_one_for_run`])
+/// under `policy`: what export keeps of a non-seed body (no `-> !`, no naked fn, not cold
+/// unless `#[inline(always)]`: [`should_expand_non_seed`]), no larger than the inliner would
+/// take (`policy.max_callee_insts`; four times that for `#[inline(always)]` and `#[inline]`),
+/// and no inline assembly (an `asm!` body is emitted once, where it was written: its labels and
+/// its `sym` operands are not renamed for a copy). A body built for features its callers lack
+/// (`#[target_feature]`, LIR's `features`) may join: the inliner splices a callee only into a
+/// caller whose features contain its own (blaze-lir inline.rs `features_within`), so such a
+/// body stays a call.
+pub fn may_join_module<A: core::alloc::Allocator>(built: &BuiltLir<A>, policy: &InlinePolicy) -> bool {
+    let view = built.func.view();
+    let attrs = view.head.attrs;
+    if !should_expand_non_seed(attrs) {
+        return false;
+    }
+    let limit = match FnAttrs(attrs).inline() {
+        Inline::Never => return false,
+        Inline::Always | Inline::Hint => policy.max_callee_insts.saturating_mul(4),
+        _ => policy.max_callee_insts,
+    };
+    if view.ops.len() > limit as usize {
+        return false;
+    }
+    !view.ops.iter().any(|&op| matches!(Op::from_byte(op), Some(Op::Asm | Op::AsmBr)))
+}
+
+/// One body gathered for [`optimize_one_for_run`]: its instance's symbol, its LIR as built
+/// (run/make_one.rs `Maker::build_lir_with_reach_in`), and the instances its build reached, as
+/// (tabled fn, instance name): what its own entry would declare.
+pub struct GatheredBody<A: core::alloc::Allocator> {
+    pub symbol: Symbol,
+    pub built: BuiltLir<A>,
+    pub declared: Vec<(ItemKey, Vec<u8, A>), A>,
+}
+
+/// What [`optimize_one_for_run`] made: the graded ENTRY (code_records.rs `assemble_entry`'s
+/// form) and how many callee bodies the inliner spliced into the instance's body.
+pub struct OneOptimized<'a> {
+    pub entry: AVec<'a, u8>,
+    pub inlined: usize,
+}
+
+/// A GRADED code record for the run (code_records.rs `Grade`, run/make_one.rs
+/// `Maker::make_graded`): `bodies[0]` is the instance's own body, the rest the callees gathered
+/// for it (each one the maker's `may_inline` allowed, so its text is under the record's key).
+/// The module goes through export's bottom-up inliner (`lto_optimize_module`, under `policy`,
+/// static site weights, IEEE libm calls lowered first as export does) and the instance's own
+/// optimized body ALONE is emitted, at the Sota profile and the C ABI, every call it still makes
+/// left through its callee's slot: so it calls whatever version of a callee the run has, as a
+/// fast record does, and no callee's record is made or changed here. The entry declares every
+/// instance any gathered body's build reached (an inlined body's references move into the
+/// record; a declared instance the record no longer names costs the run one slot), the statics,
+/// thread-locals and vtables the record names, the soft-float routines its emission called, and
+/// `reads`: the read list of every gathered body's build together, so the record is made again
+/// when what any of them read moved.
+pub fn optimize_one_for_run<'a, A: core::alloc::Allocator + Copy>(
+    bodies: Vec<GatheredBody<A>, A>,
+    policy: InlinePolicy,
+    machine: Machine,
+    bound_routines: Option<BoundRef<'_>>,
+    reads: &crate::code_records::reads::ReadList<'_>,
+    scratch: A,
+    alloc: Alloc<'a>,
+) -> Result<OneOptimized<'a>, ExportLtoError> {
+    let n = bodies.len();
+    let Some(root) = bodies.first() else {
+        return Err(ExportLtoError::BadRef { symbol: [0u8; 32], what: "a graded record's module holds no body", ref_id: 0 });
+    };
+    let root_symbol = root.symbol;
+    let mut origins: Vec<LtoOrigin<A>, A> = Vec::with_capacity_in(n, scratch);
+    let mut by_sym: SymIndexMap<A> = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(n) });
+    for (idx, body) in bodies.into_iter().enumerate() {
+        let GatheredBody { symbol, mut built, declared } = body;
+        prepare_built_lir_in_place(&mut built, machine, alloc).map_err(|error| ExportLtoError::Verify { symbol: symbol.0, error })?;
+        let orig_unreachables = built.func.view().ops.iter().filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable)).count();
+        by_sym.insert(symbol.0, idx);
+        origins.push(LtoOrigin { row: idx, symbol, is_seed: idx == 0, orig_unreachables, built, declared });
+    }
+    let mut module: Vec<ModuleBody<A>, A> = Vec::with_capacity_in(n, scratch);
+    for o in origins.iter() {
+        module.push(ModuleBody { id: BodyId(o.symbol.0), func: o.built.func.view().to_func_in(scratch) });
+    }
+    let weights = PgoSiteTable::<A>::estimate_static(module.as_slice(), scratch);
+    let external = LtoBodies { origins: origins.as_slice(), by_sym: &by_sym };
+    let lto = blaze_lir::lto::lto_optimize_module(module, &external, &weights, policy, scratch).map_err(ExportLtoError::Optimize)?;
+    let lto_bodies = lto.bodies.as_slice();
+    let Some(opt) = lto_bodies.first() else {
+        return Err(ExportLtoError::BadRef { symbol: root_symbol.0, what: "the inliner returned no body for the instance", ref_id: 0 });
+    };
+    let RefTables { mut funcs, statics, c_statics, vtables, vtable_data, tls } =
+        ref_tables(0, lto_bodies, origins.as_slice(), &by_sym, alloc).map_err(ExportLtoError::from)?;
+    let routines = match (func_needs_soft_float(&opt.func.view()), bound_routines) {
+        (true, Some(bound)) => bound.bind_in(&mut funcs).map_err(|error| ExportLtoError::Record { symbol: root_symbol.0, error })?,
+        _ => Routines::NONE,
+    };
+    let verified = verify(opt.func.view()).map_err(|error| ExportLtoError::Verify { symbol: root_symbol.0, error })?;
+    // A trap row names a construct by its place in the instance's own text: once a callee's
+    // body is spliced in (or the count of traps moved), the rows no longer say which
+    // `unreachable` is which, so none is kept (a fault then names the record, not the
+    // construct), as export does.
+    let post_unreachables = opt.func.view().ops.iter().filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable)).count();
+    let root_origin = &origins[0];
+    let traps: &[TrapSource] =
+        if opt.read.is_empty() && root_origin.orig_unreachables == post_unreachables { root_origin.built.traps.as_slice() } else { &[] };
+    let names = InstanceNames {
+        funcs: funcs.as_slice(),
+        statics: statics.as_slice(),
+        c_statics: c_statics.as_slice(),
+        vtables: vtables.as_slice(),
+        tls: tls.as_slice(),
+    };
+    let (record, insts, called) =
+        blaze_emit::emit_sota_record_with_profile(verified, &names, routines.places(), machine, blaze_emit::EmitProfile::Sota, traps, alloc)
+            .map_err(|why| ExportLtoError::Record { symbol: root_symbol.0, error: routines.refusal(why) })?;
+    let mut declared: AVec<'_, crate::code_records::Declared<'_>> = Vec::new_in(alloc);
+    for o in origins.iter() {
+        for (tabled, name) in o.declared.iter() {
+            declared.push(crate::code_records::Declared { tabled: *tabled, name: name.as_slice() });
+        }
+    }
+    for r in called.iter() {
+        declared.push(routines.declared(r).map_err(|error| ExportLtoError::Record { symbol: root_symbol.0, error })?);
+    }
+    let sealed = record.seal().map_err(|error| ExportLtoError::Record { symbol: root_symbol.0, error: CodeRecordError::Seal(error) })?;
+    let mut code: AVec<'_, u8> = Vec::new_in(alloc);
+    sealed.encode(&mut code);
+    let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(statics.len(), alloc);
+    own.extend(statics.iter().copied().filter(|s| !c_statics.iter().any(|cs| cs.item == *s)));
+    let mut carried: AVec<'_, crate::code_records::VtableDatum<'_>> = Vec::with_capacity_in(vtable_data.len(), alloc);
+    for (symbol, datum) in vtable_data.iter() {
+        carried.push(crate::code_records::VtableDatum { symbol: *symbol, datum: datum.as_slice() });
+    }
+    let entry = crate::code_records::assemble_entry(&code, insts, &mut declared, &own, &tls, &mut carried, reads, alloc)
+        .map_err(|error| ExportLtoError::Record { symbol: root_symbol.0, error })?;
+    Ok(OneOptimized { entry, inlined: opt.read.len() })
+}
+
 /// Writes `val` at `place` in `table` (overwriting an unused slot `< len` or appending at `len`).
 fn put_at<T, A: core::alloc::Allocator>(
     table: &mut Vec<T, A>,
@@ -1097,16 +1371,16 @@ fn put_at<T, A: core::alloc::Allocator>(
 }
 
 /// Appends `(symbol, bytes)` to `out` if `symbol` is not already present.
-fn push_vtable_datum(
-    out: &mut Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
+fn push_vtable_datum<B: core::alloc::Allocator + Copy>(
+    out: &mut Vec<(Symbol, Vec<u8, B>), B>,
     symbol: Symbol,
     bytes: &[u8],
-    alloc: SharedAlloc<'static>,
+    alloc: B,
 ) {
     if out.iter().any(|(s, _)| *s == symbol) {
         return;
     }
-    let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(bytes.len(), alloc);
+    let mut copied: Vec<u8, B> = Vec::with_capacity_in(bytes.len(), alloc);
     copied.extend_from_slice(bytes);
     out.push((symbol, copied));
 }
@@ -3307,146 +3581,8 @@ where
         .par_map(n, shared, |idx, _scratch| -> Result<PreparedBody<'_, '_>, ParLtoErr> {
             let orig = &origins_slice[idx];
             let opt = &lto_bodies_slice[idx];
-            let mut funcs: Vec<Callee<'_>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.funcs.len() + opt.imported_refs.len(), shared);
-            for p in 0..orig.built.funcs.len() {
-                let p_u32 = u32::try_from(p).map_err(|_| ParLtoErr::BadRef {
-                    symbol: orig.symbol.0,
-                    what: "original func place",
-                    ref_id: u32::MAX,
-                })?;
-                let Some(callee) = orig.built.callee_at(p_u32) else {
-                    return Err(ParLtoErr::BadRef {
-                        symbol: orig.symbol.0,
-                        what: "original func name",
-                        ref_id: p_u32,
-                    });
-                };
-                funcs.push(callee);
-            }
-            let mut statics: Vec<ItemKey, SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.statics.len(), shared);
-            statics.extend_from_slice(orig.built.statics.as_slice());
-            let mut c_statics: Vec<crate::code_records::ForeignStatic<'_>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.c_statics.len(), shared);
-            for cs in orig.built.c_statics.iter() {
-                let Some(cname) = orig.built.c_str(cs.start, cs.len) else {
-                    return Err(ParLtoErr::BadRef {
-                        symbol: orig.symbol.0,
-                        what: "original foreign static name",
-                        ref_id: 0,
-                    });
-                };
-                c_statics.push(crate::code_records::ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
-            }
-            let mut vtables: Vec<Symbol, SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.vtables.len(), shared);
-            vtables.extend_from_slice(orig.built.vtables.as_slice());
-            let mut vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.vtable_data.len(), shared);
-            for (vsym, bytes) in orig.built.vtable_data.iter() {
-                push_vtable_datum(&mut vtable_data, *vsym, bytes.as_slice(), shared);
-            }
-            let mut tls: Vec<ItemKey, SharedAlloc<'static>> =
-                Vec::with_capacity_in(orig.built.tls.len(), shared);
-            tls.extend_from_slice(orig.built.tls.as_slice());
-
-            for imp in opt.imported_refs.iter() {
-                let Some(kind) = RefKind::from_word(imp.rec.kind) else {
-                    return Err(ParLtoErr::BadRef {
-                        symbol: orig.symbol.0,
-                        what: "imported ref kind",
-                        ref_id: imp.caller_ref.0,
-                    });
-                };
-                let place = usize::try_from(imp.rec.place).map_err(|_| ParLtoErr::BadRef {
-                    symbol: orig.symbol.0,
-                    what: "imported ref place",
-                    ref_id: imp.caller_ref.0,
-                })?;
-                let (origin_idx, origin_rec) = resolve_ref_origin(
-                    idx,
-                    imp.caller_ref,
-                    lto_bodies_slice,
-                    origins_slice,
-                    by_sym_ref,
-                )?;
-                if RefKind::from_word(origin_rec.kind) != Some(kind) {
-                    return Err(ParLtoErr::RefKindMismatch {
-                        symbol: orig.symbol.0,
-                        ref_id: imp.caller_ref.0,
-                    });
-                }
-                let Some(src_origin) = origins_slice.get(origin_idx) else {
-                    return Err(ParLtoErr::BadRef {
-                        symbol: orig.symbol.0,
-                        what: "origin body index",
-                        ref_id: imp.caller_ref.0,
-                    });
-                };
-                let src_place = usize::try_from(origin_rec.place).map_err(|_| ParLtoErr::BadRef {
-                    symbol: orig.symbol.0,
-                    what: "origin ref place",
-                    ref_id: imp.caller_ref.0,
-                })?;
-                match kind {
-                    RefKind::Func => {
-                        let Some(callee) = src_origin.built.callee_at(origin_rec.place) else {
-                            return Err(ParLtoErr::BadRef {
-                                symbol: orig.symbol.0,
-                                what: "origin func callee",
-                                ref_id: imp.caller_ref.0,
-                            });
-                        };
-                        put_at(&mut funcs, place, callee, orig.symbol.0, "imported func place", imp.caller_ref.0)?;
-                    }
-                    RefKind::Static => {
-                        let Some(&item) = src_origin.built.statics.get(src_place) else {
-                            return Err(ParLtoErr::BadRef {
-                                symbol: orig.symbol.0,
-                                what: "origin static item",
-                                ref_id: imp.caller_ref.0,
-                            });
-                        };
-                        put_at(&mut statics, place, item, orig.symbol.0, "imported static place", imp.caller_ref.0)?;
-                        if let Some((cname, weak)) = src_origin.built.foreign_static(item)
-                            && !c_statics.iter().any(|cs| cs.item == item)
-                        {
-                            c_statics.push(crate::code_records::ForeignStatic { item, name: cname, weak });
-                        }
-                    }
-                    RefKind::Vtable => {
-                        let Some(&vsym) = src_origin.built.vtables.get(src_place) else {
-                            return Err(ParLtoErr::BadRef {
-                                symbol: orig.symbol.0,
-                                what: "origin vtable symbol",
-                                ref_id: imp.caller_ref.0,
-                            });
-                        };
-                        put_at(&mut vtables, place, vsym, orig.symbol.0, "imported vtable place", imp.caller_ref.0)?;
-                        for (sym, bytes) in src_origin.built.vtable_data.iter() {
-                            push_vtable_datum(&mut vtable_data, *sym, bytes.as_slice(), shared);
-                        }
-                    }
-                    RefKind::Tls => {
-                        let Some(&item) = src_origin.built.tls.get(src_place) else {
-                            return Err(ParLtoErr::BadRef {
-                                symbol: orig.symbol.0,
-                                what: "origin tls item",
-                                ref_id: imp.caller_ref.0,
-                            });
-                        };
-                        put_at(&mut tls, place, item, orig.symbol.0, "imported tls place", imp.caller_ref.0)?;
-                    }
-                    RefKind::Data => {
-                        return Err(ParLtoErr::BadRef {
-                            symbol: orig.symbol.0,
-                            what: "unexpected imported Data ref",
-                            ref_id: imp.caller_ref.0,
-                        });
-                    }
-                }
-            }
+            let RefTables { mut funcs, statics, c_statics, vtables, vtable_data, tls } =
+                ref_tables(idx, lto_bodies_slice, origins_slice, by_sym_ref, shared)?;
 
             let routines = if func_needs_soft_float(&opt.func.view()) {
                 match bound_routines {

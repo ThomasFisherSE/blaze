@@ -100,6 +100,7 @@ impl RunError {
             | RunError::LeftOut { .. }
             | RunError::ConstAt { .. }
             | RunError::Projection { .. }
+            | RunError::Graded { .. }
             | RunError::Resolve { .. }
             | RunError::NoBuiltinCall { .. }
             | RunError::Vtable { .. }

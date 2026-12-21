@@ -78,7 +78,7 @@ use blaze_typeck::ItemKey;
 
 use crate::code_records::reads::Verdict;
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
-use crate::code_records::{Builder, CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, triple};
+use crate::code_records::{Builder, CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, EntryView, Grade, PanicStrategy, StoreError, triple};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
 
 /// Version 3 (F20): an entry found under its key is taken only when its read list holds today,
@@ -114,14 +114,56 @@ pub trait BodyIds {
         let _ = item;
         CodeClass::Program
     }
+    /// The [`Grade`] the record of an instance tabled as `item` is made at (code_records.rs: the
+    /// profile's `opt-level` of the crate that defines `item`, as the command maps it). A seam
+    /// that grades nothing answers [`Grade::Fast`] for all.
+    fn grade(&self, item: ItemKey) -> Grade {
+        let _ = item;
+        Grade::Fast
+    }
+    /// The fact whose digest today covers the text of every body a graded record of an
+    /// instance tabled as `item` may inline ([`Grade::inlines`]): for an item of the toolchain
+    /// the toolchain's, for an item of a locked crate that crate's (its digest is over its whole
+    /// dependency closure), for an item of the workspace one over every locked crate and the
+    /// toolchain. It joins the record's key, so a graded record is never found once a body it
+    /// may have inlined changed. Only bodies of the toolchain and of locked crates are inlined:
+    /// a workspace body's text is covered by no crate-grain fact. `None`: no
+    /// such fact, and the instance is made at [`Grade::Fast`] (no graded record without a key
+    /// that covers what it inlines: rule 21). The maker's side of the same rule is lazy
+    /// typed.rs `KeptBodies::may_inline`, asked of each callee before its body is gathered.
+    fn inline_cover(&self, item: ItemKey) -> Option<Read> {
+        let _ = item;
+        None
+    }
+}
+
+/// The grade an instance tabled as `tabled` is made at by `ids`, and its cover pushed onto
+/// `facts` (kept sorted and unique) when that grade inlines: the one decision both the walk's
+/// key ([`Walk::one`]) and [`instance_key`] read (rule 30). A grade that inlines whose cover
+/// [`BodyIds::inline_cover`] cannot name is [`Grade::Fast`].
+pub fn graded(ids: &dyn BodyIds, tabled: ItemKey, facts: &mut AVec<'_, Read>) -> Grade {
+    let grade = ids.grade(tabled);
+    if !grade.inlines() {
+        return grade;
+    }
+    match ids.inline_cover(tabled) {
+        Some(cover) => {
+            facts.push(cover);
+            facts.sort_unstable();
+            facts.dedup();
+            grade
+        }
+        None => Grade::Fast,
+    }
 }
 
 /// The key of the code record of the instance `symbol` (the module doc, "The key"). `body.reads`
 /// are today's (the caller checked each against [`BodyIds::today`]); `facts` are sorted by fact
 /// and unique.
 /// `producer` is the code builder's identity (D105): code made by another builder is another
-/// key, never read as current.
-pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &Builder, producer: &ProducerId<CodeBuilder>) -> CodeKey {
+/// key, never read as current. `grade` is the record's [`Grade`] ([`graded`]): a record of one
+/// grade is never found for another, and the same grade asked again finds it.
+pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &Builder, producer: &ProducerId<CodeBuilder>, grade: Grade) -> CodeKey {
     let mut h = Hasher::new(KEY_DOMAIN);
     h.part(&symbol.0);
     h.id(&body.key);
@@ -134,7 +176,7 @@ pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &B
     }
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
-    h.part(&[builder.tier as u8]);
+    h.part(&[builder.tier as u8, grade as u8]);
     let s = builder.settings;
     let panic: u8 = match s.panic {
         PanicStrategy::Unwind => 0,
@@ -180,7 +222,8 @@ pub fn instance_key(
     }
     facts.sort_unstable();
     facts.dedup();
-    Some(record_key(symbol, &body, facts.as_slice(), builder, producer))
+    let grade = graded(ids, tabled, &mut facts);
+    Some(record_key(symbol, &body, facts.as_slice(), builder, producer, grade))
 }
 
 /// Why an instance name's items cannot be listed.
@@ -435,6 +478,16 @@ pub trait Make {
     /// Appends to `entry` the entry of the instance `name`, tabled as the fn `tabled`, under
     /// `grant`, its fn's proof.
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
+    /// [`Make::make`] at `grade` (code_records.rs [`Grade`]), the grade the walk keyed the row
+    /// at ([`graded`]). The walk asks a grade other than [`Grade::Fast`] only when its
+    /// [`BodyIds`] grades the row; the one seam that does (blaze-cli run_ids.rs) is paired with
+    /// the production maker (run/make_one.rs `Maker::make_graded`), and every maker that wraps
+    /// another forwards this. A maker that makes only the fast form makes it for every grade:
+    /// the same program, keyed apart.
+    fn make_graded(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], grade: Grade, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        let _ = grade;
+        self.make(grant, tabled, name, entry)
+    }
     /// Appends to `entry` the entry of static `item` (code_records.rs `statics`): its
     /// initializer evaluated, its value made a datum.
     fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
@@ -555,6 +608,9 @@ impl Pending {
 pub struct Order {
     pub tabled: ItemKey,
     pub kind: RowKind,
+    /// The grade the row's key holds ([`graded`]); [`Grade::Fast`] for a static, a
+    /// thread-local and an unkeyed instance.
+    pub grade: Grade,
 }
 
 impl Order {
@@ -563,7 +619,7 @@ impl Order {
     /// thread-local, whose item is `tabled`).
     pub fn make<M: Make>(self, make: &mut M, grant: &M::Grant, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), WalkError<M::Error>> {
         match self.kind {
-            RowKind::Instance => make.make(grant, self.tabled, name, entry),
+            RowKind::Instance => make.make_graded(grant, self.tabled, name, self.grade, entry),
             RowKind::Static => make.make_static(grant, self.tabled, entry),
             RowKind::ThreadLocal => make.make_thread_local(grant, self.tabled, entry),
         }
@@ -1308,6 +1364,9 @@ impl<'a> Walk<'a> {
             }
         }
         declared.clear();
+        // The grade the key holds ([`graded`]): an unkeyed instance is made fast (nothing
+        // covers what a graded make would inline).
+        let mut grade = Grade::Fast;
         // The instance's key, or why it has none: one value, so a keyed step always has its key.
         let keyed: Result<CodeKey, Unkeyed> = match unkeyed {
             Some(why) => Err(why),
@@ -1326,7 +1385,11 @@ impl<'a> Walk<'a> {
                 }
                 facts.sort_unstable();
                 facts.dedup();
-                Ok(record_key(self.symbols[row], &body, facts.as_slice(), builder, producer))
+                // A static's or a thread-local's datum is no code: it has no grade.
+                if self.kinds[row] == RowKind::Instance {
+                    grade = graded(ids, tabled, facts);
+                }
+                Ok(record_key(self.symbols[row], &body, facts.as_slice(), builder, producer, grade))
             }
         };
         // Found: through the key's pointer to its content key (a key of an older walk may hold
@@ -1366,7 +1429,7 @@ impl<'a> Walk<'a> {
         let toolchain = keyed.is_ok() && !items.is_empty() && items.iter().all(|&item| ids.class(item) == CodeClass::Toolchain);
         let class = if toolchain { CodeClass::Toolchain } else { CodeClass::Program };
         self.how[row] = How::Making;
-        Ok(Began::Make(Pending { row: row as u32, order: Order { tabled, kind: self.kinds[row] }, keyed, class }))
+        Ok(Began::Make(Pending { row: row as u32, order: Order { tabled, kind: self.kinds[row], grade }, keyed, class }))
     }
 
     /// [`Walk::finish`]'s work: `made` read for its declared rows, put when keyed, the rows
@@ -1886,6 +1949,112 @@ mod tests {
         assert_eq!((second.reached, second.found, second.made, second_calls), (5, 5, 0, 0));
         assert_eq!((control.reached, control.found, control.no_record, control_calls), (5, 0, 5, 5));
         assert_eq!(store.puts, 5, "the control put nothing");
+    }
+
+    /// The model's [`Ids`] with every instance graded at `grade`, its inline cover's digest
+    /// `cover` (`None`: no cover can be named).
+    struct GradedIds<'i> {
+        ids: &'i Ids,
+        grade: Grade,
+        cover: Option<u8>,
+    }
+
+    impl BodyIds for GradedIds<'_> {
+        fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+            self.ids.body_check(item)
+        }
+
+        fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+            self.ids.today(fact)
+        }
+
+        fn crate_fact(&self, item: ItemKey) -> Option<Read> {
+            self.ids.crate_fact(item)
+        }
+
+        fn grade(&self, _item: ItemKey) -> Grade {
+            self.grade
+        }
+
+        fn inline_cover(&self, _item: ItemKey) -> Option<Read> {
+            self.cover.map(|digest| Read { fact: [0xC0; 32], digest: [digest; 32] })
+        }
+    }
+
+    /// The model's maker, counting the makes asked at each grade.
+    struct GradeCounting<'m, 'a> {
+        model: &'m mut Model<'a>,
+        at: [usize; 3],
+    }
+
+    impl Make for GradeCounting<'_, '_> {
+        type Error = NameError;
+        type Grant = Fixture;
+        fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+            self.make_graded(grant, tabled, name, Grade::Fast, entry)
+        }
+
+        fn make_graded(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], grade: Grade, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+            self.at[grade as usize] += 1;
+            self.model.make(grant, tabled, name, entry)
+        }
+
+        fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+            self.model.make_static(grant, item, entry)
+        }
+
+        fn make_thread_local(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+            self.model.make_thread_local(grant, item, entry)
+        }
+    }
+
+    /// One run of the model program at `grade` with cover `cover`: its counts and the makes
+    /// asked at each grade.
+    fn run_graded(ids: &Ids, grade: Grade, cover: Option<u8>, store: &mut MemoryStore<'_>, alloc: blaze_own::Alloc<'_>) -> (Counts, [usize; 3]) {
+        let graded = GradedIds { ids, grade, cover };
+        let mut walk = Walk::new_in(alloc);
+        let mut model = Model { alloc, calls: 0 };
+        let mut counting = GradeCounting { model: &mut model, at: [0; 3] };
+        let mut entry: AVec<'_, u8> = Vec::new_in(alloc);
+        name_of(MAIN, None, &mut entry);
+        let producer = blaze_ids::producer::Producers::for_tests(b"d106 walk model").get::<CodeBuilder>();
+        walk.run((ItemKey(MAIN), &entry), &graded, store, &builder(), &producer, &mut counting, &Toy, 64).expect("the model program walks");
+        (walk.counts(), counting.at)
+    }
+
+    /// THE GRADE IS IN THE KEY (code_records.rs `Grade`; rule 21): a record made at one grade
+    /// is never found for another, the same grade asked again finds it, and toggling back to a
+    /// grade made before makes nothing; a record that inlines is made again when its inline
+    /// cover's digest moves (a dependency it may have inlined changed), and an instance whose
+    /// cover cannot be named is made FAST, under the fast key (no graded record is keyed
+    /// without what it reads). The make is asked at the grade its key holds.
+    /// Prints "graded keys: fast made 5; small made 5 at small 5; small again found 5; fast
+    /// again found 5; full made 5; cover moved made 5; no cover found 5 at fast 0".
+    #[test]
+    fn a_graded_record_is_keyed_by_its_grade_and_its_cover() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut store = MemoryStore::new_in(alloc);
+        let ids = Ids::new([0, 0]);
+        let (fast, fast_at) = run_graded(&ids, Grade::Fast, Some(0), &mut store, alloc);
+        let (small, small_at) = run_graded(&ids, Grade::Small, Some(0), &mut store, alloc);
+        let (small_again, _) = run_graded(&ids, Grade::Small, Some(0), &mut store, alloc);
+        let (fast_again, _) = run_graded(&ids, Grade::Fast, Some(0), &mut store, alloc);
+        let (full, full_at) = run_graded(&ids, Grade::Full, Some(0), &mut store, alloc);
+        let (moved, moved_at) = run_graded(&ids, Grade::Full, Some(1), &mut store, alloc);
+        let (no_cover, no_cover_at) = run_graded(&ids, Grade::Full, None, &mut store, alloc);
+        println!(
+            "graded keys: fast made {}; small made {} at small {}; small again found {}; fast again found {}; full made {}; cover moved made {}; no cover found {} at fast {}",
+            fast.made, small.made, small_at[1], small_again.found, fast_again.found, full.made, moved.made, no_cover.found, no_cover_at[0]
+        );
+        assert_eq!((fast.made, fast_at), (5, [5, 0, 0]));
+        assert_eq!((small.found, small.made, small_at), (0, 5, [0, 5, 0]), "a small record is keyed apart from the fast one");
+        assert_eq!((small_again.found, small_again.made), (5, 0), "the same grade finds what it made");
+        assert_eq!((fast_again.found, fast_again.made), (5, 0), "toggling back finds the fast records");
+        assert_eq!((full.found, full.made, full_at), (0, 5, [0, 0, 5]), "full is keyed apart from small");
+        assert_eq!((moved.found, moved.made, moved_at), (0, 5, [0, 0, 5]), "a moved cover makes the graded records again");
+        assert_eq!((no_cover.found, no_cover.made, no_cover_at), (5, 0, [0, 0, 0]), "no cover: the fast records, found");
     }
 
     /// One body's text edited between runs (`leaf`'s BodyCheck key moves; no export moves):
