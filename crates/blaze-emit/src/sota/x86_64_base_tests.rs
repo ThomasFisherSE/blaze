@@ -463,6 +463,18 @@ fn encoder_rows() -> std::vec::Vec<(&'static str, Ext, std::boxed::Box<dyn Fn(&m
     rows.push(row("movsx_b", b, |v| x64::movsx_b(v, R12, x64::RDI)));
     rows.push(row("movsx_w", b, |v| x64::movsx_w(v, R12, RCX)));
     rows.push(row("movsxd", b, |v| x64::movsxd(v, R12, RCX)));
+    rows.push(row("double_shift_ri", b, |v| {
+        x64::double_shift_ri(v, true, R12, RCX, 17);
+        x64::double_shift_ri(v, false, RAX, R13, 63);
+    }));
+    rows.push(row("mov_imm_keep_flags", b, |v| {
+        for val in [0, 1, u64::MAX] {
+            x64::mov_imm_keep_flags(v, R12, val);
+            x64::mov_imm_keep_flags(v, RAX, val);
+        }
+    }));
+    rows.push(row("test_cl_imm8", b, |v| x64::test_cl_imm8(v, 64)));
+    rows.push(row("pause", b, |v| x64::pause(v)));
     rows.push(row("bswap", b, |v| {
         x64::bswap(v, true, R12);
         x64::bswap(v, false, RCX);

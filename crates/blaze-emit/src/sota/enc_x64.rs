@@ -1392,12 +1392,12 @@ pub(crate) fn test_cl_imm8<A: Allocator>(buf: &mut Vec<u8, A>, imm: u8) {
     buf.extend_from_slice(&[0xf6, 0xc1, imm]);
 }
 
-/// `mov byte al, imm8` (`B0 ib`): the count of vector registers a variadic call passes.
 /// `pause` (`F3 90`): the spin-loop hint.
 pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0x90]);
 }
 
+/// `mov byte al, imm8` (`B0 ib`): the count of vector registers a variadic call passes.
 pub(crate) fn mov_al_imm8<A: Allocator>(buf: &mut Vec<u8, A>, imm: u8) {
     buf.extend_from_slice(&[0xb0, imm]);
 }
