@@ -50,13 +50,39 @@ use crate::{Hex, TestId};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ReadDigest(pub [u8; 32]);
 
-/// One test's row, as [`encode`] takes it: its asks in any order and with repeats.
+/// One test's row, as [`encode`] takes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeadRow<'i> {
     pub test: TestId,
     pub last: Last,
     pub micros: u64,
-    pub asks: &'i [Ask],
+    pub asks: RowAsks<'i>,
+}
+
+/// A row's asks, as [`encode`] takes them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowAsks<'i> {
+    /// A run's asks, in any order and with repeats: the encoder sorts them and keeps each once.
+    Given(&'i [Ask]),
+    /// An open head's row kept as it stands ([`Head::asks`]): already in [`Ask`] order and each
+    /// once, checked when that head was opened, so its bytes are copied as they are and never
+    /// decoded into a list first (a suite's asks are millions: 4 M in one 763-test suite,
+    /// 2026-12-21).
+    Kept(Asks<'i>),
+}
+
+impl RowAsks<'_> {
+    /// How many asks, repeats counted.
+    pub const fn len(&self) -> usize {
+        match self {
+            RowAsks::Given(asks) => asks.len(),
+            RowAsks::Kept(asks) => asks.bytes.len() / ASK,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 const MAGIC: [u8; 4] = *b"BZTH";
@@ -162,6 +188,10 @@ impl core::error::Error for HeadError {}
 /// test's asks sorted and each once, reads sorted by name and each once, so equal input gives
 /// equal bytes. A test given twice, a read given two digests or a read asked and not given is
 /// refused. The buffers are in `alloc`.
+///
+/// One pass, into one buffer: the rows' slots are reserved first (their count is known), each
+/// row's asks are written after them as the row is reached and its slot filled then, so no
+/// suite-wide copy of the asks is made beside the record (only one row's `Given` asks, sorted).
 pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, HeadError> {
     let mut order: AVec<'b, (TestId, usize)> = Vec::with_capacity_in(rows.len(), alloc);
     for (at, row) in rows.iter().enumerate() {
@@ -181,55 +211,83 @@ pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc:
             return Err(HeadError::TwoDigests { read: pair[0].0 });
         }
     }
-    let mut asks: AVec<'b, Ask> = Vec::new_in(alloc);
-    let mut ranges: AVec<'b, (u32, u32)> = Vec::with_capacity_in(order.len(), alloc);
-    let mut scratch: AVec<'b, Ask> = Vec::new_in(alloc);
-    for (test, at) in order.iter() {
-        scratch.clear();
-        scratch.extend_from_slice(rows[*at].asks);
-        scratch.sort_unstable();
-        scratch.dedup();
-        for ask in scratch.iter() {
-            if let Ask::Read(read) = ask
-                && table.binary_search_by(|(name, _)| name.cmp(read)).is_err()
-            {
-                return Err(HeadError::Unanswered { test: *test, read: *read });
-            }
-        }
-        let start = count(asks.len(), "asks")?;
-        ranges.push((start, count(scratch.len(), "asks")?));
-        asks.extend_from_slice(&scratch);
-    }
-    let (tests, ask_count, read_count) = (count(order.len(), "rows")?, count(asks.len(), "asks")?, count(table.len(), "reads")?);
-    let mut out = Vec::with_capacity_in(HEADER + order.len() * ROW + asks.len() * ASK + table.len() * READ, alloc);
+    let answered = |read: &[u8]| table.binary_search_by(|(name, _)| name.0[..].cmp(read)).is_ok();
+    let (tests, read_count) = (count(order.len(), "rows")?, count(table.len(), "reads")?);
+    let most = rows.iter().fold(0usize, |most, row| most.saturating_add(row.asks.len()));
+    let asks_at = HEADER + order.len() * ROW;
+    let mut out = Vec::with_capacity_in(asks_at.saturating_add(most.saturating_mul(ASK)).saturating_add(table.len() * READ), alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&tests.to_le_bytes());
-    out.extend_from_slice(&ask_count.to_le_bytes());
+    // The ask count, filled once every row's asks are written.
+    out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&read_count.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
-    for ((test, at), (start, n)) in order.iter().zip(ranges.iter()) {
-        let (tag, reason, address) = outcome_bytes(rows[*at].last);
-        out.extend_from_slice(&test.0);
-        out.push(tag);
-        out.push(reason);
-        out.extend_from_slice(&[0; 6]);
-        out.extend_from_slice(&address);
-        out.extend_from_slice(&rows[*at].micros.to_le_bytes());
-        out.extend_from_slice(&start.to_le_bytes());
-        out.extend_from_slice(&n.to_le_bytes());
+    out.resize(asks_at, 0);
+    let mut written = 0usize;
+    let mut scratch: AVec<'b, Ask> = Vec::new_in(alloc);
+    for (slot, (test, at)) in order.iter().enumerate() {
+        let row = &rows[*at];
+        let start = written;
+        match row.asks {
+            RowAsks::Given(asks) => {
+                scratch.clear();
+                scratch.extend_from_slice(asks);
+                scratch.sort_unstable();
+                scratch.dedup();
+                for ask in scratch.iter() {
+                    let (tag, name) = ask_bytes(ask);
+                    if tag == 1 && !answered(name) {
+                        return Err(HeadError::Unanswered { test: *test, read: ReadName(*name) });
+                    }
+                    out.push(tag);
+                    out.extend_from_slice(&[0; 7]);
+                    out.extend_from_slice(name);
+                }
+                written += scratch.len();
+            }
+            RowAsks::Kept(asks) => {
+                for entry in asks.bytes.chunks_exact(ASK) {
+                    if entry[0] == 1 && !answered(&entry[8..ASK]) {
+                        return Err(HeadError::Unanswered { test: *test, read: ReadName(word(entry, 8)) });
+                    }
+                }
+                out.extend_from_slice(asks.bytes);
+                written += asks.bytes.len() / ASK;
+            }
+        }
+        let (start, n) = (count(start, "asks")?, count(written - start, "asks")?);
+        let (tag, reason, address) = outcome_bytes(row.last);
+        let slot = &mut out[HEADER + slot * ROW..HEADER + (slot + 1) * ROW];
+        slot[..32].copy_from_slice(&test.0);
+        slot[TAG_AT] = tag;
+        slot[REASON_AT] = reason;
+        slot[ADDRESS_AT..ADDRESS_AT + 32].copy_from_slice(&address);
+        slot[MICROS_AT..MICROS_AT + 8].copy_from_slice(&row.micros.to_le_bytes());
+        slot[START_AT..START_AT + 4].copy_from_slice(&start.to_le_bytes());
+        slot[COUNT_AT..COUNT_AT + 4].copy_from_slice(&n.to_le_bytes());
     }
-    for ask in asks.iter() {
-        let (tag, name) = ask_bytes(ask);
-        out.push(tag);
-        out.extend_from_slice(&[0; 7]);
-        out.extend_from_slice(name);
-    }
+    out[12..16].copy_from_slice(&count(written, "asks")?.to_le_bytes());
     for (name, digest) in table.iter() {
         out.extend_from_slice(&name.0);
         out.extend_from_slice(&digest.0);
     }
     Ok(out)
+}
+
+/// The head's bytes, as [`encode`] writes them, and its postings record's
+/// ([`postings::of_head`](crate::postings::of_head)): merged from the head's own rows in place,
+/// so no (ask, test) list is made between them. The postings are a function of the head's rows
+/// alone, so one call writes both and they always agree.
+pub fn encode_with_postings<'b>(
+    rows: &[HeadRow<'_>],
+    reads: &[(ReadName, ReadDigest)],
+    alloc: Alloc<'b>,
+) -> Result<(AVec<'b, u8>, AVec<'b, u8>), HeadError> {
+    let head = encode(rows, reads, alloc)?;
+    // `encode` wrote these bytes in this form a line above: nothing to check (rule 74).
+    let postings = crate::postings::of_head(&Head::view(head.as_slice()), alloc);
+    Ok((head, postings))
 }
 
 /// A test's row as [`Head::row`] found it: its last outcome and micros, and where its asks are.
@@ -264,18 +322,14 @@ impl<'r> Head<'r> {
         let rows_end = tests.checked_mul(ROW).and_then(|n| n.checked_add(HEADER));
         let asks_end = asks.checked_mul(ASK).and_then(|n| rows_end.and_then(|end| end.checked_add(n)));
         let reads_end = reads.checked_mul(READ).and_then(|n| asks_end.and_then(|end| end.checked_add(n)));
-        let (Some(rows_end), Some(asks_end), Some(len)) = (rows_end, asks_end, reads_end) else {
+        // Each end is checked: none overflows (`view` then splits by the same counts).
+        let Some(len) = reads_end else {
             return Err(HeadError::Length { tests, asks, reads, len: bytes.len() });
         };
         if len != bytes.len() || le32(bytes, 20) != 0 {
             return Err(HeadError::Length { tests, asks, reads, len: bytes.len() });
         }
-        let head = Head {
-            rows: &bytes[HEADER..rows_end],
-            asks: &bytes[rows_end..asks_end],
-            reads: &bytes[asks_end..],
-            tests,
-        };
+        let head = Head::view(bytes);
         for read in 1..reads {
             if head.reads[(read - 1) * READ..(read - 1) * READ + 32] >= head.reads[read * READ..read * READ + 32] {
                 return Err(HeadError::ReadOrder { read });
@@ -316,9 +370,34 @@ impl<'r> Head<'r> {
         Ok(head)
     }
 
+    /// The parts of `bytes`, split by the counts its header holds and checking nothing: for
+    /// [`Head::open`] once its lengths are checked, and for bytes [`encode`] just wrote.
+    fn view(bytes: &'r [u8]) -> Head<'r> {
+        let (tests, asks) = (le32(bytes, 8) as usize, le32(bytes, 12) as usize);
+        let rows_end = HEADER + tests * ROW;
+        let asks_end = rows_end + asks * ASK;
+        Head { rows: &bytes[HEADER..rows_end], asks: &bytes[rows_end..asks_end], reads: &bytes[asks_end..], tests }
+    }
+
     /// How many tests have a row.
     pub const fn len(&self) -> usize {
         self.tests
+    }
+
+    /// How many asks all rows hold together: the postings' row count.
+    pub(crate) const fn ask_count(&self) -> usize {
+        self.asks.len() / ASK
+    }
+
+    /// The `at`th row's test id and its asks' entries (`ASK` bytes each, in [`Ask`] order and each
+    /// once, an entry's first 40 bytes the postings row's): one sorted run of the merge
+    /// postings.rs makes.
+    pub(crate) fn run_at(&self, at: usize) -> (&'r [u8], &'r [u8]) {
+        let rows: &'r [u8] = self.rows;
+        let asks: &'r [u8] = self.asks;
+        let row = &rows[at * ROW..(at + 1) * ROW];
+        let (start, n) = (le32(row, START_AT) as usize, le32(row, COUNT_AT) as usize);
+        (&row[..32], &asks[start * ASK..(start + n) * ASK])
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -406,7 +485,7 @@ impl<'r> Head<'r> {
 }
 
 /// A test's asks, read in place from the head's asks table.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Asks<'r> {
     bytes: &'r [u8],
 }
@@ -531,11 +610,12 @@ pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, Vec as Own};
+    use blaze_own::{AVec, Alloc, CollectIn, Vec as Own};
 
-    use super::{Head, HeadError, HeadRow, ReadDigest, encode};
-    use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, ShouldPanic};
-    use crate::postings::{Ask, FnName, Postings, ReadName};
+    use super::RowAsks::{Given, Kept};
+    use super::{Head, HeadError, HeadRow, ReadDigest, encode, encode_with_postings};
+    use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept as KeptRow, Last, NotKept, Outcome, Plan, ShouldPanic};
+    use crate::postings::{self, Ask, FnName, Postings, ReadName};
     use crate::{Nanos, TestId};
 
     fn key(n: u64) -> [u8; 32] {
@@ -558,24 +638,47 @@ mod tests {
         let (r0, r1) = (ReadName(key(100)), ReadName(key(101)));
         let (t0, t1, t2, t3) = (TestId(key(200)), TestId(key(201)), TestId(key(202)), TestId(key(203)));
         let reads = [(r1, ReadDigest(key(51))), (r0, ReadDigest(key(50)))];
-        let a = HeadRow { test: t0, last: Last::Passed { address: Address(key(300)) }, micros: 40, asks: &[f2, f0, Ask::Read(r1)] };
-        let b = HeadRow { test: t1, last: Last::Unsettled { address: Address(key(301)) }, micros: 7, asks: &[f1] };
-        let c = HeadRow { test: t2, last: Last::Failed, micros: 9, asks: &[Ask::Read(r0), f1, f1] };
-        let d = HeadRow { test: t3, last: Last::NotKept(NotKept::Clock), micros: 0, asks: &[] };
+        let a = HeadRow { test: t0, last: Last::Passed { address: Address(key(300)) }, micros: 40, asks: Given(&[f2, f0, Ask::Read(r1)]) };
+        let b = HeadRow { test: t1, last: Last::Unsettled { address: Address(key(301)) }, micros: 7, asks: Given(&[f1]) };
+        let c = HeadRow { test: t2, last: Last::Failed, micros: 9, asks: Given(&[Ask::Read(r0), f1, f1]) };
+        let d = HeadRow { test: t3, last: Last::NotKept(NotKept::Clock), micros: 0, asks: Given(&[]) };
         let bytes = encode(&[a, b, c, d], &reads, Alloc::global()).expect("four rows encode");
         // Another insertion order, asks reordered and repeated, reads reordered and repeated.
-        let c2 = HeadRow { asks: &[f1, Ask::Read(r0)], ..c };
-        let a2 = HeadRow { asks: &[Ask::Read(r1), f0, f2, f0], ..a };
+        let c2 = HeadRow { asks: Given(&[f1, Ask::Read(r0)]), ..c };
+        let a2 = HeadRow { asks: Given(&[Ask::Read(r1), f0, f2, f0]), ..a };
         let reads2 = [(r0, ReadDigest(key(50))), (r1, ReadDigest(key(51))), (r0, ReadDigest(key(50)))];
         let again = encode(&[d, c2, a2, b], &reads2, Alloc::global()).expect("the same rows encode");
         assert_eq!(bytes.as_slice(), again.as_slice(), "equal rows in another order give equal bytes");
+        // Every row kept from the written head as it stands gives the same bytes again.
+        let first = Head::open(bytes.as_slice()).expect("written bytes open");
+        let kept: AVec<'_, HeadRow<'_>> = first.rows().map(|row| HeadRow { test: row.kept.test, last: row.kept.last, micros: row.kept.micros, asks: Kept(first.asks(row)) }).collect_in(Alloc::global());
+        let rekept = encode(kept.as_slice(), &reads, Alloc::global()).expect("kept rows encode");
+        assert_eq!(bytes.as_slice(), rekept.as_slice(), "kept rows copy their asks' bytes as they stand");
+        // A kept row asking a read the new table does not answer is refused as a given one is.
+        assert_eq!(
+            encode(&kept.as_slice()[..1], &[], Alloc::global()).map(|v| v.len()),
+            Err(HeadError::Unanswered { test: t0, read: r1 }),
+        );
+        // The postings merged from the head equal those encoded from its pairs.
+        let (with_head, merged) = encode_with_postings(&[d, c2, a2, b], &reads2, Alloc::global()).expect("the rows encode");
+        assert_eq!(with_head.as_slice(), bytes.as_slice());
+        let mut pairs = Own::new_in(Alloc::global());
+        for row in [a, b, c, d] {
+            if let Given(asks) = row.asks {
+                pairs.extend(asks.iter().map(|ask| (*ask, row.test)));
+            }
+        }
+        let sorted = postings::encode(pairs.as_slice(), Alloc::global()).expect("pairs encode");
+        assert_eq!(merged.as_slice(), sorted.as_slice(), "the merge writes the pairs' record");
+        let fns: AVec<'_, FnName> = Postings::open(merged.as_slice()).expect("merged postings open").fns().collect_in(Alloc::global());
+        assert_eq!(fns.as_slice(), &[FnName(key(1)), FnName(key(2)), FnName(key(3))], "each function once, in order");
 
         // Open, then read back equals the input.
         let head = Head::open(bytes.as_slice()).expect("written bytes open");
         assert_eq!(head.len(), 4);
         for (row, asks) in [(a, &[f0, f2, Ask::Read(r1)][..]), (b, &[f1][..]), (c, &[f1, Ask::Read(r0)][..]), (d, &[][..])] {
             let found = head.row(row.test).expect("every written test has a row");
-            assert_eq!(found.kept, Kept { test: row.test, last: row.last, micros: row.micros });
+            assert_eq!(found.kept, KeptRow { test: row.test, last: row.last, micros: row.micros });
             let mut back = Own::new_in(Alloc::global());
             for ask in head.asks(found) {
                 back.push(ask);

@@ -1563,6 +1563,7 @@ pub(crate) fn run_tests_status(
         let prep_bump = prep_erased.bump();
         let prepared = crate::test_drive::prepare_suites(
             cx, clock, launch.out, specs.as_slice(), &ids, &certificate, tools_digest, config, launch.args, lent, watch, prep_bump,
+            heap.alloc(),
         )
         .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?;
         phases.mark_cx(cx, "test_prepare", frame);

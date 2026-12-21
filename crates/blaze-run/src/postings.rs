@@ -14,8 +14,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Heap4, Vec};
 
+use crate::head::Head;
 use crate::{Hex, TestId};
 
 /// A function instance by its stable name: its item and type arguments, never its code. An edit
@@ -117,6 +118,65 @@ pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<AVec<'b, 
     Ok(out)
 }
 
+/// The postings record of `head`: every (ask, test) its rows hold, the same bytes [`encode`]
+/// writes for those pairs. Each row's asks are one run already in [`Ask`] order and each once,
+/// and the rows are in test order, so a k-way merge of the runs ([`Heap4`], ties broken by row)
+/// writes the rows in record order straight into the record's buffer: nothing beside it but one
+/// cursor per test. Sorting the pairs instead held them twice over (65 bytes a pair, a list and
+/// its sorted copy) beside the record.
+pub(crate) fn of_head<'b>(head: &Head<'_>, alloc: Alloc<'b>) -> AVec<'b, u8> {
+    let rows = head.ask_count();
+    let mut out = Vec::with_capacity_in(HEADER + rows * ROW, alloc);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    // The head counts its asks in a u32: so do these rows, one per ask.
+    out.extend_from_slice(&(rows as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    let mut runs: Heap4<Run<'_>, Alloc<'b>> = Heap4::with_capacity_in(head.len(), alloc);
+    for at in 0..head.len() {
+        let (test, asks) = head.run_at(at);
+        if !asks.is_empty() {
+            runs.push(Run { asks, test });
+        }
+    }
+    let Some(mut run) = runs.pop() else { return out };
+    loop {
+        let (entry, rest) = run.asks.split_at(NAME_AT + 32);
+        out.extend_from_slice(entry);
+        out.extend_from_slice(run.test);
+        if rest.is_empty() {
+            match runs.pop() {
+                Some(next) => run = next,
+                None => break,
+            }
+        } else {
+            run = runs.push_pop(Run { asks: rest, test: run.test });
+        }
+    }
+    out
+}
+
+/// One head row's asks not yet merged, by its next ask's entry and then its test: the head's rows
+/// are in test order and each test once, so the order is the postings' (ask, test) order.
+#[derive(PartialEq, Eq)]
+struct Run<'h> {
+    /// The row's remaining ask entries (40 bytes each: tag, padding, name), never empty.
+    asks: &'h [u8],
+    test: &'h [u8],
+}
+
+impl Ord for Run<'_> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.asks[..NAME_AT + 32].cmp(&other.asks[..NAME_AT + 32]).then_with(|| self.test.cmp(other.test))
+    }
+}
+
+impl PartialOrd for Run<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A postings record, open: checked once, read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct Postings<'r> {
@@ -168,6 +228,23 @@ impl<'r> Postings<'r> {
         let mut test = [0; 32];
         test.copy_from_slice(&rows[at + TEST_AT..at + TEST_AT + 32]);
         (rows[at], &rows[at + NAME_AT..at + NAME_AT + 32], TestId(test))
+    }
+
+    /// Every function some kept result asked, each once and in name order: the rows are sorted
+    /// by ask, so a function's rows are adjacent and only the first of each is yielded.
+    pub fn fns(&self) -> impl Iterator<Item = FnName> + use<'r> {
+        let rows: &'r [u8] = self.rows;
+        let mut last: Option<&'r [u8]> = None;
+        rows.chunks_exact(ROW).filter_map(move |row| {
+            let name = &row[NAME_AT..NAME_AT + 32];
+            if row[0] != 0 || last == Some(name) {
+                return None;
+            }
+            last = Some(name);
+            let mut out = [0; 32];
+            out.copy_from_slice(name);
+            Some(FnName(out))
+        })
     }
 
     /// Pushes to `out` every test whose kept result asked `ask`, in id order. One binary search

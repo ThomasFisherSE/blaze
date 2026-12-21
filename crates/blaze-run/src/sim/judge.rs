@@ -15,7 +15,15 @@ use blaze_own::{AVec, Alloc, Vec as OwnVec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
-use crate::head::{Head, HeadRow, ReadDigest, encode};
+use crate::head::{Head, HeadRow, ReadDigest, RowAsks, encode, encode_with_postings};
+
+/// A drawn row's asks: the draw gives every row as a run's (`Given`).
+fn asks_of<'r>(row: &HeadRow<'r>) -> &'r [Ask] {
+    match row.asks {
+        RowAsks::Given(asks) => asks,
+        RowAsks::Kept(_) => unreachable!("the draw builds no kept rows"),
+    }
+}
 use crate::judge::{
     Budget, Change, JudgeFinding, JudgeRecordError, JudgeRow, Kind, RECORD, TestItem, judge, open,
 };
@@ -227,7 +235,7 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         .map(|(i, asks)| {
             let failed = drawn[*i as usize].failed;
             let last = if failed { Last::Failed } else { Last::Passed { address: Address(key(200 + i)) } };
-            HeadRow { test: base_id(*i), last, micros: 1, asks }
+            HeadRow { test: base_id(*i), last, micros: 1, asks: RowAsks::Given(asks) }
         })
         .collect();
     let asked_reads = drawn.iter().filter(|one| one.has_head).fold(0, |all, one| all | one.reads);
@@ -235,6 +243,13 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         (0..READS).filter(|k| bit(asked_reads, *k)).map(|k| (read(k), ReadDigest(key(80 + k)))).collect();
     let head_bytes = encode(&rows, &reads, Alloc::global()).map_err(harness)?;
     let head = Head::open(head_bytes.as_slice()).map_err(harness)?;
+    // The postings merged from the head's rows are the record of its (ask, test) pairs, and
+    // the head written beside them is `encode`'s.
+    let (with_head, merged) = encode_with_postings(&rows, &reads, Alloc::global()).map_err(harness)?;
+    oracle(with_head.as_slice() == head_bytes.as_slice(), || "the head written with its postings is not `encode`'s".to_owned())?;
+    let pairs: Vec<(Ask, TestId)> = rows.iter().flat_map(|row| asks_of(row).iter().map(move |ask| (*ask, row.test))).collect();
+    let sorted = crate::postings::encode(&pairs, Alloc::global()).map_err(harness)?;
+    oracle(merged.as_slice() == sorted.as_slice(), || "the postings merged from the head are not its pairs' record".to_owned())?;
 
     let mut moved: Vec<FnName> = (0..CODE).filter(|k| bit(code_moved, *k)).map(code).collect();
     moved.extend(drawn.iter().filter(|one| one.own_moved || one.deleted).map(|one| own(one.i)));
@@ -343,7 +358,7 @@ fn each_kind_says_its_words_and_round_trips() {
         .enumerate()
         .map(|(i, asks)| {
             let last = if i == 0 { Last::Failed } else { Last::Passed { address: Address(key(200 + i as u64)) } };
-            HeadRow { test: base_id(i as u64), last, micros: 1, asks }
+            HeadRow { test: base_id(i as u64), last, micros: 1, asks: RowAsks::Given(asks) }
         })
         .collect();
     let reads = [(read(0), ReadDigest(key(80))), (read(1), ReadDigest(key(81)))];

@@ -4533,6 +4533,7 @@ pub(crate) fn prepare_suites<'a, 'm: 'a, D: blaze_core::Driver>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     watch: &dyn Watch,
     bump: blaze_own::Bump<'a>,
+    tables: Alloc<'static>,
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let sel_cx = cx.span("blaze test: check test cache");
     let now = || Nanos(u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX));
@@ -4547,7 +4548,7 @@ pub(crate) fn prepare_suites<'a, 'm: 'a, D: blaze_core::Driver>(
         Ok(())
     };
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Testing));
-    let prepared = prepare_suites_with(specs, ids, certificate, tools_digest, config, args, lent, &now, &mut print, bump)?;
+    let prepared = prepare_suites_with(specs, ids, certificate, tools_digest, config, args, lent, &now, &mut print, bump, tables)?;
     if matches!(prepared, PreparedSuites::Done(_)) {
         watch.see(blaze_screen::Step::Says);
     }
@@ -4568,10 +4569,15 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
     now: &dyn Fn() -> Nanos,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     bump: blaze_own::Bump<'a>,
+    tables: Alloc<'static>,
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
+    // The cache's tables and the loop's (each run's asks, the records it writes) grow with the
+    // tests run and die before the command ends: from the command's heap (`tables`), never the
+    // frame's bump, which frees nothing, not even a grown vector's old buffer. The suite's two
+    // records alone were 451 MB of it (sim's 763 tests, 2026-12-21).
     let (mut cache, heads_vec, postings_list, moved) =
-        crate::test_cache::TestCache::open(lent, specs, ids, certificate, tools_digest, alloc);
+        crate::test_cache::TestCache::open(lent, specs, ids, certificate, tools_digest, tables);
     let mut heads_bump: Vec<Head<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(heads_vec.len(), bump);
     for head in heads_vec {
         heads_bump.push(head);
@@ -4644,7 +4650,7 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
     cache.set_owners(rows.as_slice(), owners);
 
     let most = STEPS_FIXED.saturating_add(STEPS_PER_TEST.saturating_mul(rows.len()));
-    let mut machine = TestLoop::new(config, alloc)?;
+    let mut machine = TestLoop::new(config, tables)?;
     let mut out_effects: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
     let mut effects: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
     let mut pending_runs: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
@@ -5807,7 +5813,7 @@ mod zero_spawn_tests {
                 Ok(())
             };
             let cfg1 = make_config(0xaa);
-            let prepared1 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, cfg1, &[], &lent1, &clock, &mut cold_print, blaze_own::testing::bump());
+            let prepared1 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, cfg1, &[], &lent1, &clock, &mut cold_print, blaze_own::testing::bump(), blaze_own::testing::heap().alloc());
             let Ok(PreparedSuites::Dirty(mut dirty1)) = prepared1 else { panic!("cold run must be Dirty") };
             assert!(dirty1.is_suite_dirty(0) && dirty1.is_suite_dirty(1), "both suites dirty on cold run");
             assert_eq!(dirty1.pending_count(), 2);
@@ -5860,7 +5866,7 @@ mod zero_spawn_tests {
             }
             Ok(())
         };
-        let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
+        let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump(), blaze_own::testing::heap().alloc());
         match prepared2 {
             Ok(PreparedSuites::Done(status)) => {
                 assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0 });
@@ -5883,7 +5889,7 @@ mod zero_spawn_tests {
             }
             Ok(())
         };
-        let prepared3 = prepare_suites_with(&specs2, &ids2, &cert2, tools_digest, make_config(0xbb), &[], &lent2, &clock, &mut partial_print, blaze_own::testing::bump());
+        let prepared3 = prepare_suites_with(&specs2, &ids2, &cert2, tools_digest, make_config(0xbb), &[], &lent2, &clock, &mut partial_print, blaze_own::testing::bump(), blaze_own::testing::heap().alloc());
         match prepared3 {
             Ok(PreparedSuites::Dirty(dirty3)) => {
                 assert!(dirty3.is_suite_dirty(0), "changed suite 0 must be dirty");

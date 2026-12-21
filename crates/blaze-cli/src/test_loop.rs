@@ -36,9 +36,9 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
-use blaze_run::head::{self, Head, HeadError, HeadRow, ReadDigest};
+use blaze_run::head::{self, Head, HeadError, HeadRow, ReadDigest, RowAsks};
 use blaze_run::plan::{self, Address, Asked, Config, Exit, Failure, Kept, Last, Outcome, Plan, PlanError, Ran};
-use blaze_run::postings::{self, Ask, Postings, PostingsError, ReadName};
+use blaze_run::postings::{Ask, Postings, PostingsError, ReadName};
 use blaze_run::report::{self, Ending, Entry, Format, NotRun, ReportError, Style};
 use blaze_run::result::{self, AtAddress, Captured, Ended, Failed, Filing, Finding, Passed, Place, Refusal, ResultError, Slot, Verdict};
 use blaze_run::{CheckoutKey, Nanos, TestId};
@@ -1104,11 +1104,18 @@ fn file<'a>(
 
 /// Writes the suite's new head and postings: every old row that did not move, every row that
 /// did, and the reads they ask (a read's newest digest wins).
+///
+/// Nothing here copies the suite's asks (4 M in one 763-test suite, 2026-12-21): a row that
+/// moved gives its run's asks where the pool holds them, a row that stands gives its old head's
+/// bytes ([`RowAsks::Kept`]), and the postings are merged from the new head's rows
+/// ([`head::encode_with_postings`]). Before, the asks were copied into one list, again into
+/// (ask, test) pairs, and each of those again by its encoder: ~1 GB beside the two records.
 fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut AVec<'_, Effect<'a>>) -> Result<(), LoopError> {
     let suite = current.suite;
     current.changes.sort_by_key(|change| change.test);
-    let mut all: AVec<'_, Ask> = Vec::new_in(alloc);
-    let mut spec: AVec<'_, (TestId, Last, u64, usize, usize)> = Vec::new_in(alloc);
+    let current = &*current;
+    let mut rows: AVec<'_, HeadRow<'_>> = Vec::with_capacity_in(current.head.len() + current.changes.len(), alloc);
+    let mut asked_reads: AVec<'_, ReadName> = Vec::new_in(alloc);
     let mut olds = current.head.rows().peekable();
     let mut next_change = 0;
     loop {
@@ -1134,33 +1141,33 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
                 (None, Some(change))
             }
         };
-        let start = all.len();
         let (test, last, micros) = match (row, change) {
             (_, Some(Change { last: None, .. })) => continue,
             (_, Some(Change { test, last: Some(last), micros, .. })) => (test, last, micros),
             (Some(row), None) => (row.kept.test, row.kept.last, row.kept.micros),
             (None, None) => break,
         };
-        match (change.and_then(|change| change.asks), row) {
-            (Some((from, len)), _) => all.extend_from_slice(&current.pool[from..from + len]),
+        let asks = match (change.and_then(|change| change.asks), row) {
+            (Some((from, len)), _) => {
+                let asks = &current.pool[from..from + len];
+                asked_reads.extend(asks.iter().filter_map(|ask| match ask {
+                    Ask::Read(name) => Some(*name),
+                    Ask::Fn(_) => None,
+                }));
+                RowAsks::Given(asks)
+            }
             (None, Some(row)) => {
-                for ask in current.head.asks(row) {
-                    all.push(ask);
-                }
+                let asks = current.head.asks(row);
+                asked_reads.extend(asks.filter_map(|ask| match ask {
+                    Ask::Read(name) => Some(name),
+                    Ask::Fn(_) => None,
+                }));
+                RowAsks::Kept(asks)
             }
             // An unsettled row with no old row cannot be: an unsettle names a head row.
             (None, None) => return Err(LoopError::UnknownTest { test }),
-        }
-        spec.push((test, last, micros, start, all.len() - start));
-    }
-    let mut rows: AVec<'_, HeadRow<'_>> = Vec::with_capacity_in(spec.len(), alloc);
-    let mut pairs: AVec<'_, (Ask, TestId)> = Vec::with_capacity_in(all.len(), alloc);
-    for (test, last, micros, start, len) in spec.iter().copied() {
-        let asks = &all[start..start + len];
+        };
         rows.push(HeadRow { test, last, micros, asks });
-        for ask in asks {
-            pairs.push((*ask, test));
-        }
     }
     // The reads: this request's first (newest), then the head's; one per name; only those asked.
     let mut reads: AVec<'_, (ReadName, u8, ReadDigest)> = Vec::new_in(alloc);
@@ -1172,12 +1179,6 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
     }
     reads.sort_unstable();
     reads.dedup_by(|later, first| later.0 == first.0);
-    let mut asked_reads: AVec<'_, ReadName> = Vec::new_in(alloc);
-    for ask in all.iter() {
-        if let Ask::Read(name) = ask {
-            asked_reads.push(*name);
-        }
-    }
     asked_reads.sort_unstable();
     asked_reads.dedup();
     let mut kept_reads: AVec<'_, (ReadName, ReadDigest)> = Vec::with_capacity_in(reads.len(), alloc);
@@ -1186,8 +1187,8 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
             kept_reads.push((*name, *digest));
         }
     }
-    let head_bytes = head::encode(&rows, &kept_reads, alloc).map_err(|error| LoopError::Head { suite, error })?;
-    let postings_bytes = postings::encode(&pairs, alloc).map_err(|error| LoopError::Postings { suite, error })?;
+    let (head_bytes, postings_bytes) =
+        head::encode_with_postings(&rows, &kept_reads, alloc).map_err(|error| LoopError::Head { suite, error })?;
     out.push(Effect::WriteHead { suite, bytes: head_bytes });
     out.push(Effect::WritePostings { suite, bytes: postings_bytes });
     Ok(())
@@ -1473,12 +1474,10 @@ mod filtered_cache_tests {
             let asks_a = [Ask::Fn(fn_a)];
             let asks_b = [Ask::Fn(helper)];
             let head_rows = [
-                HeadRow { test: test_a.test, last: Last::Passed { address: addr_a1 }, micros: 5, asks: &asks_a },
-                HeadRow { test: test_b.test, last: Last::Passed { address: addr_b1 }, micros: 7, asks: &asks_b },
+                HeadRow { test: test_a.test, last: Last::Passed { address: addr_a1 }, micros: 5, asks: RowAsks::Given(&asks_a) },
+                HeadRow { test: test_b.test, last: Last::Passed { address: addr_b1 }, micros: 7, asks: RowAsks::Given(&asks_b) },
             ];
-            let h1_buf = head::encode(&head_rows, &[], alloc).map_err(|_| "encode head")?;
-            let pairs = [(Ask::Fn(fn_a), test_a.test), (Ask::Fn(helper), test_b.test)];
-            let p1_buf = postings::encode(&pairs, alloc).map_err(|_| "encode postings")?;
+            let (h1_buf, p1_buf) = head::encode_with_postings(&head_rows, &[], alloc).map_err(|_| "encode head")?;
             let head_1 = Head::open(h1_buf.as_slice()).map_err(|_| "open head")?;
             let postings_1 = Postings::open(p1_buf.as_slice()).map_err(|_| "open postings")?;
 

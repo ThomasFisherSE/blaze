@@ -1437,8 +1437,13 @@ struct SuiteSlot<'a, 'm> {
     result_keys: AVec<'a, CasKey>,
     /// Result keys newly filed during this command invocation.
     new_result_keys: AVec<'a, CasKey>,
-    new_head: Option<(CasKey, AVec<'a, u8>)>,
-    new_postings: Option<CasKey>,
+    /// The new head's key and its rows' result keys (a pass's or an unsettled pass's): all
+    /// [`TestCache::commit`] needs of the head, taken when it is written, so its bytes are not
+    /// kept (161 MB for one 763-test suite, 2026-12-21).
+    new_head: Option<(CasKey, AVec<'a, CasKey>)>,
+    /// The new postings' key and every function some row asks, each once and in name order:
+    /// read off the postings (sorted by ask) when they are written.
+    new_postings: Option<(CasKey, AVec<'a, FnName>)>,
     dirty: bool,
     /// Existing persisted `(verified_ptr, verified_state)` keys if already in CAS for today's
     /// closed or full suite digest.
@@ -1857,8 +1862,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 }
                 continue;
             }
-            let (head_key, head_bytes_slice): (CasKey, &[u8]) = match &slot.new_head {
-                Some((key, bytes)) => (*key, bytes.as_slice()),
+            let (head_key, head_results) = match slot.new_head.take() {
+                Some(head) => head,
                 None => {
                     if verified_changed || has_extra_code {
                         let mut pinned: AVec<'_, CasKey> =
@@ -1876,26 +1881,17 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     continue;
                 }
             };
-            let Some(postings_key) = slot.new_postings else { continue };
-            // Keep only `FnEntry` rows still referenced by the new head, and collect live head
-            // result keys (both `Last::Passed` and `Last::Unsettled` stay pinned for undo lookups).
-            let mut live_fns: AVec<'_, FnName> = Vec::new_in(self.alloc);
-            let mut head_results: AVec<'_, CasKey> = Vec::new_in(self.alloc);
-            if let Ok(head) = Head::open(head_bytes_slice) {
-                for row in head.rows() {
-                    if let Last::Passed { address } | Last::Unsettled { address } = row.kept.last {
-                        head_results.push(result_slot_key(address, Slot::Pass));
-                    }
-                    for ask in head.asks(row) {
-                        if let Ask::Fn(name) = ask {
-                            live_fns.push(name);
-                        }
-                    }
-                }
-            }
-            live_fns.sort_unstable();
-            live_fns.dedup();
-            // Prune historical `BZTR` pins to all current head rows plus a bounded MRU undo ring.
+            // The loop writes a suite's postings with its head, always both (test_loop.rs
+            // `write_records`).
+            let Some((postings_key, live_fns)) = slot.new_postings.take() else {
+                return Err(DriveError::CacheStore {
+                    what: "committing a test suite",
+                    why: CacheError::Corrupt("a new suite head was written without its postings"),
+                });
+            };
+            // Keep only `FnEntry` rows still referenced by the new head (`live_fns`), and the live
+            // head result keys (both `Last::Passed` and `Last::Unsettled` stay pinned for undo
+            // lookups). Prune historical `BZTR` pins to all current head rows plus a bounded MRU undo ring.
             let live_results = prune_result_keys(
                 slot.result_keys.as_slice(),
                 slot.new_result_keys.as_slice(),
@@ -2039,9 +2035,17 @@ impl<D: Driver> Filed for TestCache<'_, '_, D> {
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test head record", why: CacheError::Store(e) };
         self.lent.put(&key, Namespace::LOCAL, TestIndex::TAG, bytes).map_err(store_err)?;
         if let Some(s) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) {
-            let mut copy = Vec::with_capacity_in(bytes.len(), self.alloc);
-            copy.extend_from_slice(bytes);
-            s.new_head = Some((key, copy));
+            let head = Head::open(bytes).map_err(|_| DriveError::CacheStore {
+                what: "reading the test head record it wrote",
+                why: CacheError::Corrupt("the loop's head record does not open (blaze-run head.rs `encode`)"),
+            })?;
+            let mut results = Vec::with_capacity_in(head.len(), self.alloc);
+            for row in head.rows() {
+                if let Last::Passed { address } | Last::Unsettled { address } = row.kept.last {
+                    results.push(result_slot_key(address, Slot::Pass));
+                }
+            }
+            s.new_head = Some((key, results));
             s.dirty = true;
         }
         Ok(())
@@ -2052,7 +2056,13 @@ impl<D: Driver> Filed for TestCache<'_, '_, D> {
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test postings record", why: CacheError::Store(e) };
         self.lent.put(&key, Namespace::LOCAL, TestPostings::TAG, bytes).map_err(store_err)?;
         if let Some(s) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) {
-            s.new_postings = Some(key);
+            let postings = Postings::open(bytes).map_err(|_| DriveError::CacheStore {
+                what: "reading the test postings record it wrote",
+                why: CacheError::Corrupt("the loop's postings record does not open (blaze-run postings.rs `of_head`)"),
+            })?;
+            let mut fns = Vec::new_in(self.alloc);
+            fns.extend(postings.fns());
+            s.new_postings = Some((key, fns));
             s.dirty = true;
         }
         Ok(())
