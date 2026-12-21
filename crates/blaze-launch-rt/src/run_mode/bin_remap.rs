@@ -15,6 +15,15 @@
 //! process-launching entry point (`execv`/`execve`/`execvp`/`execvpe`/`execvP`/`execl`/`execlp`/
 //! `execle`/`posix_spawn`/`posix_spawnp`/`system`/`popen`).
 //!
+//! The same table maps a guest TREE, a folder the build showed the crate under a constant name,
+//! to its host folder on every OS: a workspace member's `env!("CARGO_MANIFEST_DIR")` is
+//! `/workspace/<member dir>` (decision D96, blaze-expand seen.rs `WORKSPACE_ROOT`), so a test or
+//! program that reads `concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt")` at run time is sent to
+//! `<checkout>/<member dir>/data.txt` (`test.md` piece 20). A tree line is `<guest>/\t<host>/`;
+//! a path under it is joined in the calling wrapper's stack frame (no allocation, so the
+//! `exec*` wrappers stay async-signal-safe), and a joined path longer than `PATH_MAX` is the
+//! kernel's own answer for it, `ENAMETOOLONG`.
+//!
 //! Installed once on the launcher's main thread before any guest thread starts (from
 //! `BLAZE_LAUNCH_BIN_MAP`, which is removed from the process environment immediately after).
 //! Pre-allocates a demand-paged anonymous scratch pool ONCE at `install()` time (before any thread
@@ -49,9 +58,13 @@ const SCRATCH_SLOTS: usize = 16;
 const SCRATCH_SLOT_BYTES: usize = 256 * 1024;
 
 struct Entry {
+    /// The guest path; a tree's without its trailing `/`.
     guest: AVec<'static, u8>,
-    /// NUL-terminated host stub path bytes.
+    /// NUL-terminated host stub path bytes (a tree's host folder, without a trailing `/`).
     host: AVec<'static, u8>,
+    /// A tree (`<guest>/\t<host>/`): every path under `guest` maps to the same path under
+    /// `host`, not only `guest` itself.
+    tree: bool,
 }
 
 struct ScratchSlot {
@@ -82,6 +95,9 @@ pub enum BinRemapError {
     MalformedLine,
     /// The guest path did not begin with `/target/debug/bin/`.
     BadGuestPrefix,
+    /// A tree line's guest or host was not an absolute folder ending in `/` (both must), or
+    /// its guest was `/` itself or overlapped `/target/debug/bin`.
+    BadTree,
     /// Either path contained an embedded NUL byte.
     NulByte,
     /// Pre-mapping the async-signal-safe scratch pool at startup failed.
@@ -93,6 +109,7 @@ impl core::fmt::Display for BinRemapError {
         match self {
             BinRemapError::MalformedLine => f.write_str("BLAZE_LAUNCH_BIN_MAP holds a line without `<guest>\\t<host>`"),
             BinRemapError::BadGuestPrefix => f.write_str("BLAZE_LAUNCH_BIN_MAP guest path does not start with `/target/debug/bin/`"),
+            BinRemapError::BadTree => f.write_str("BLAZE_LAUNCH_BIN_MAP holds a tree line whose guest and host are not both absolute folders ending in `/` (guest neither `/` nor overlapping `/target/debug/bin`)"),
             BinRemapError::NulByte => f.write_str("BLAZE_LAUNCH_BIN_MAP holds a path with an embedded NUL byte"),
             BinRemapError::ScratchAllocFailed => f.write_str("BLAZE_LAUNCH_BIN_MAP failed to reserve scratch pool"),
         }
@@ -100,15 +117,17 @@ impl core::fmt::Display for BinRemapError {
 }
 
 /// Derives the common `<host_root>` (without trailing `/`) corresponding to `/target/debug/bin`
-/// from `entries`, when every entry has the form `/target/debug/bin/<rel> -> <host_root>/<rel>`.
+/// from `entries`' stubs, when every stub has the form `/target/debug/bin/<rel> -> <host_root>/<rel>`
+/// (a tree entry is no stub and takes no part).
 fn derive_host_root(entries: &[Entry], alloc: Alloc<'static>) -> AVec<'static, u8> {
     let mut out = Vec::new_in(alloc);
-    let Some(first) = entries.first() else { return out };
+    let mut stubs = entries.iter().filter(|e| !e.tree);
+    let Some(first) = stubs.next() else { return out };
     let Some(rel) = first.guest.strip_prefix(GUEST_PREFIX) else { return out };
     let host_no_nul = first.host.get(..first.host.len().saturating_sub(1)).unwrap_or(&[]);
     let Some(prefix_with_slash) = host_no_nul.strip_suffix(rel) else { return out };
     let Some(root) = prefix_with_slash.strip_suffix(b"/") else { return out };
-    for entry in entries.iter().skip(1) {
+    for entry in stubs {
         let Some(r) = entry.guest.strip_prefix(GUEST_PREFIX) else { return out };
         let h = entry.host.get(..entry.host.len().saturating_sub(1)).unwrap_or(&[]);
         let Some(p) = h.strip_suffix(r).and_then(|s| s.strip_suffix(b"/")) else { return out };
@@ -157,9 +176,9 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
         let mut h = Vec::with_capacity_in(host_root.len() + 1, alloc);
         h.extend_from_slice(host_root);
         h.push(0);
-        dirs.push(Entry { guest: g, host: h });
+        dirs.push(Entry { guest: g, host: h, tree: false });
     }
-    for entry in entries.iter() {
+    for entry in entries.iter().filter(|e| !e.tree) {
         let Some(slash_g) = entry.guest.iter().rposition(|&b| b == b'/') else { continue };
         let Some(guest_dir) = entry.guest.get(..slash_g) else { continue };
         if guest_dir.len() <= GUEST_ROOT.len() {
@@ -179,12 +198,12 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
         let mut h = Vec::with_capacity_in(host_dir.len() + 1, alloc);
         h.extend_from_slice(host_dir);
         h.push(0);
-        dirs.push(Entry { guest: g, host: h });
+        dirs.push(Entry { guest: g, host: h, tree: false });
     }
     dirs
 }
 
-/// Parses `raw` (`<guest>\t<host>\n` lines), reserves the demand-paged async-signal-safe scratch
+/// Parses `raw` (`<guest>\t<host>\n` lines; a tree's `<guest>/\t<host>/`), reserves the demand-paged async-signal-safe scratch
 /// pool, and installs the process-wide immutable remap table.
 /// Returns `Ok(true)` if at least one mapping was installed, `Ok(false)` if `raw` was empty.
 pub fn install(raw: &[u8], alloc: Alloc<'static>) -> Result<bool, BinRemapError> {
@@ -229,18 +248,29 @@ fn parse_entries(raw: &[u8], alloc: Alloc<'static>) -> Result<AVec<'static, Entr
         if guest.is_empty() || host.is_empty() {
             return Err(BinRemapError::MalformedLine);
         }
-        if !guest.starts_with(GUEST_PREFIX) {
-            return Err(BinRemapError::BadGuestPrefix);
-        }
         if guest.contains(&0) || host.contains(&0) {
             return Err(BinRemapError::NulByte);
         }
+        let (guest, host, tree) = match guest.strip_suffix(b"/") {
+            Some(tree_guest) => {
+                let Some(tree_host) = host.strip_suffix(b"/") else { return Err(BinRemapError::BadTree) };
+                let absolute = |p: &[u8]| p.len() > 1 && p.first() == Some(&b'/') && p.last() != Some(&b'/');
+                let under = |p: &[u8], dir: &[u8]| p.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'));
+                let overlaps = under(tree_guest, GUEST_ROOT) || under(GUEST_ROOT, tree_guest);
+                if !absolute(tree_guest) || !absolute(tree_host) || overlaps {
+                    return Err(BinRemapError::BadTree);
+                }
+                (tree_guest, tree_host, true)
+            }
+            None if guest.starts_with(GUEST_PREFIX) => (guest, host, false),
+            None => return Err(BinRemapError::BadGuestPrefix),
+        };
         let mut guest_buf = Vec::with_capacity_in(guest.len(), alloc);
         guest_buf.extend_from_slice(guest);
         let mut host_buf = Vec::with_capacity_in(host.len() + 1, alloc);
         host_buf.extend_from_slice(host);
         host_buf.push(0);
-        out.push(Entry { guest: guest_buf, host: host_buf });
+        out.push(Entry { guest: guest_buf, host: host_buf, tree });
     }
     Ok(out)
 }
@@ -368,53 +398,48 @@ enum MeasureResult {
     NeedsBytes(usize),
 }
 
+/// The first guest path spelled in `input` at or after `from`: where it starts and the longest
+/// entry spelled there. It starts at a `/` no path byte comes before ([`is_path_cont`]); a stub's
+/// guest ends where no path byte follows, and a tree's also where a `/` follows (a path under
+/// it), so `/workspace/x` is under the tree `/workspace` and `/workspacex` is not.
+fn next_guest<'e>(input: &[u8], from: usize, entries: &'e [Entry]) -> Option<(usize, &'e Entry)> {
+    let mut at = from;
+    while let Some(hit) = find_subslice(input, b"/", at) {
+        at = hit + 1;
+        if hit > 0 && input.get(hit - 1).is_some_and(|&b| is_path_cont(b)) {
+            continue;
+        }
+        let Some(rest) = input.get(hit..) else { return None };
+        let mut matched: Option<&Entry> = None;
+        for entry in entries.iter() {
+            let g = entry.guest.as_slice();
+            if !rest.starts_with(g) {
+                continue;
+            }
+            let ends = rest.get(g.len()).is_none_or(|&b| !is_path_cont(b) || (entry.tree && b == b'/'));
+            if ends && matched.is_none_or(|m| g.len() > m.guest.len()) {
+                matched = Some(entry);
+            }
+        }
+        if let Some(entry) = matched {
+            return Some((hit, entry));
+        }
+    }
+    None
+}
+
 /// Measures whether `input` requires rewriting and, if embedded rewriting is needed, returns the
 /// exact output byte count (including trailing NUL) without allocating.
 fn measure_rewrite(input: &[u8], entries: &[Entry]) -> Result<MeasureResult, ()> {
-    let Some(first_hit) = find_subslice(input, GUEST_PREFIX, 0) else {
-        return Ok(MeasureResult::Unchanged);
-    };
-    if first_hit == 0 {
-        for entry in entries.iter() {
-            if entry.guest.as_slice() == input {
-                return Ok(MeasureResult::Exact(entry.host.as_ptr().cast::<c_char>()));
-            }
-        }
+    if let Some(entry) = entries.iter().find(|e| e.guest.as_slice() == input) {
+        return Ok(MeasureResult::Exact(entry.host.as_ptr().cast::<c_char>()));
     }
     let mut pos = 0usize;
     let mut out_len = 0usize;
     let mut changed = false;
-    while pos < input.len() {
-        let Some(hit) = find_subslice(input, GUEST_PREFIX, pos) else {
-            break;
-        };
-        let prev_ok = hit == 0 || input.get(hit - 1).is_none_or(|&b| !is_path_cont(b));
-        let mut matched: Option<&Entry> = None;
-        if prev_ok {
-            for entry in entries.iter() {
-                let g = entry.guest.as_slice();
-                if input.get(hit..hit + g.len()) == Some(g) {
-                    let next_ok = input.get(hit + g.len()).is_none_or(|&b| !is_path_cont(b));
-                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.len()) {
-                        matched = Some(entry);
-                    }
-                }
-            }
-        }
-        let Some(entry) = matched else {
-            let copy_end = hit + GUEST_PREFIX.len();
-            if changed {
-                out_len = out_len.checked_add(copy_end - pos).ok_or(())?;
-            }
-            pos = copy_end;
-            continue;
-        };
-        if !changed {
-            changed = true;
-            out_len = hit;
-        } else {
-            out_len = out_len.checked_add(hit - pos).ok_or(())?;
-        }
+    while let Some((hit, entry)) = next_guest(input, pos, entries) {
+        changed = true;
+        out_len = out_len.checked_add(hit - pos).ok_or(())?;
         let host_len = entry.host.len().saturating_sub(1);
         out_len = out_len.checked_add(host_len).ok_or(())?;
         pos = hit + entry.guest.len();
@@ -441,59 +466,18 @@ fn rewrite_bytes(
     scratch: &mut [u8],
     cursor: &mut usize,
 ) -> Result<RewriteResult, ()> {
-    let Some(first_hit) = find_subslice(input, GUEST_PREFIX, 0) else {
-        return Ok(RewriteResult::Unchanged);
-    };
-    if first_hit == 0 {
-        for entry in entries.iter() {
-            if entry.guest.as_slice() == input {
-                return Ok(RewriteResult::Exact(entry.host.as_ptr().cast::<c_char>()));
-            }
-        }
+    if let Some(entry) = entries.iter().find(|e| e.guest.as_slice() == input) {
+        return Ok(RewriteResult::Exact(entry.host.as_ptr().cast::<c_char>()));
     }
     let start = *cursor;
     let mut pos = 0usize;
     let mut changed = false;
-    while pos < input.len() {
-        let Some(hit) = find_subslice(input, GUEST_PREFIX, pos) else {
-            break;
-        };
-        let prev_ok = hit == 0 || input.get(hit - 1).is_none_or(|&b| !is_path_cont(b));
-        let mut matched: Option<&Entry> = None;
-        if prev_ok {
-            for entry in entries.iter() {
-                let g = entry.guest.as_slice();
-                if input.get(hit..hit + g.len()) == Some(g) {
-                    let next_ok = input.get(hit + g.len()).is_none_or(|&b| !is_path_cont(b));
-                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.len()) {
-                        matched = Some(entry);
-                    }
-                }
-            }
-        }
-        let Some(entry) = matched else {
-            let copy_end = hit + GUEST_PREFIX.len();
-            if changed {
-                let seg = input.get(pos..copy_end).ok_or(())?;
-                let dst = scratch.get_mut(*cursor..cursor.checked_add(seg.len()).ok_or(())?).ok_or(())?;
-                dst.copy_from_slice(seg);
-                *cursor += seg.len();
-            }
-            pos = copy_end;
-            continue;
-        };
-        if !changed {
-            changed = true;
-            let prefix = input.get(..hit).ok_or(())?;
-            let dst = scratch.get_mut(*cursor..cursor.checked_add(prefix.len()).ok_or(())?).ok_or(())?;
-            dst.copy_from_slice(prefix);
-            *cursor += prefix.len();
-        } else {
-            let gap = input.get(pos..hit).ok_or(())?;
-            let dst = scratch.get_mut(*cursor..cursor.checked_add(gap.len()).ok_or(())?).ok_or(())?;
-            dst.copy_from_slice(gap);
-            *cursor += gap.len();
-        }
+    while let Some((hit, entry)) = next_guest(input, pos, entries) {
+        changed = true;
+        let gap = input.get(pos..hit).ok_or(())?;
+        let dst = scratch.get_mut(*cursor..cursor.checked_add(gap.len()).ok_or(())?).ok_or(())?;
+        dst.copy_from_slice(gap);
+        *cursor += gap.len();
         let host_bytes = entry.host.get(..entry.host.len().saturating_sub(1)).ok_or(())?;
         let dst = scratch.get_mut(*cursor..cursor.checked_add(host_bytes.len()).ok_or(())?).ok_or(())?;
         dst.copy_from_slice(host_bytes);
@@ -814,37 +798,53 @@ fn set_errno(val: c_int) {
     }
 }
 
-/// Maps `path` to its host launcher stub (or stub parent directory `/target/debug/bin[/<pkg>]`)
-/// C string when it matches an installed guest path; otherwise returns `path` unchanged.
+/// The longest path a joined host path may have, NUL included: the kernel refuses a longer one
+/// (`ENAMETOOLONG`), so [`joined`] answers it the same way without asking.
+/// `PATH_MAX` is a positive C constant (4096 Linux, 1024 Darwin), so the cast keeps its value.
+const HOST_PATH_MAX: usize = libc::PATH_MAX as usize;
+
+/// What one path argument is on the host ([`host_path`]).
+enum HostPath<'t> {
+    /// No guest path: the argument as given.
+    Same,
+    /// A stub, a stub's folder, or a tree's own folder: a NUL-terminated host string of the table.
+    Fixed(*const c_char),
+    /// A path under a tree: the tree's host folder (no NUL) and the rest of the path from its
+    /// `/` (inside the caller's argument), joined by [`joined`].
+    Under { host: &'t [u8], rest: *const c_char },
+}
+
+/// Maps `path` through the installed table ([`host_path_in`]); [`HostPath::Same`] when none is.
 /// Lock-free, zero-allocation, and async-signal-safe.
 #[inline]
-pub(crate) unsafe fn remap_cstr(path: *const c_char) -> *const c_char {
+unsafe fn host_path(path: *const c_char) -> HostPath<'static> {
     if path.is_null() {
-        return path;
+        return HostPath::Same;
     }
     // Fast-path exit for every relative path (single byte load).
     // SAFETY: caller passes a valid NUL-terminated C string pointer when non-null.
     if unsafe { *path.cast::<u8>() } != b'/' {
-        return path;
+        return HostPath::Same;
     }
     let ptr = MAP.load(Ordering::Acquire);
     if ptr.is_null() {
-        return path;
+        return HostPath::Same;
     }
     // SAFETY: `ptr` was published once and never freed for the life of the process.
-    let table = unsafe { &*ptr };
-    // SAFETY: caller passes a valid NUL-terminated C string pointer.
+    let table: &'static RemapTable = unsafe { &*ptr };
+    // SAFETY: `path` is a non-null NUL-terminated C string (checked above, caller's contract).
+    unsafe { host_path_in(path, table.entries.as_slice(), table.dir_entries.as_slice()) }
+}
+
+/// Maps the absolute `path` to its host launcher stub (or stub parent directory
+/// `/target/debug/bin[/<pkg>]`), or into a tree's host folder, when it matches one of `entries`
+/// or `dir_entries`; [`HostPath::Same`] otherwise. Zero-allocation and async-signal-safe.
+///
+/// # Safety
+/// `path` is a non-null NUL-terminated C string.
+unsafe fn host_path_in<'t>(path: *const c_char, entries: &'t [Entry], dir_entries: &'t [Entry]) -> HostPath<'t> {
+    // SAFETY: the caller's contract.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    if !bytes.starts_with(GUEST_ROOT) {
-        return path;
-    }
-    if bytes.starts_with(GUEST_PREFIX) {
-        for entry in table.entries.as_slice().iter() {
-            if entry.guest.as_slice() == bytes {
-                return entry.host.as_ptr().cast::<c_char>();
-            }
-        }
-    }
     let mut trimmed = bytes;
     while trimmed.len() > 1 && trimmed.last().copied() == Some(b'/') {
         if let Some(shorter) = trimmed.get(..trimmed.len() - 1) {
@@ -853,12 +853,75 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char) -> *const c_char {
             break;
         }
     }
-    for dir in table.dir_entries.as_slice().iter() {
-        if dir.guest.as_slice() == trimmed {
-            return dir.host.as_ptr().cast::<c_char>();
+    let mut under: Option<&'t Entry> = None;
+    for entry in entries.iter() {
+        let g = entry.guest.as_slice();
+        if g == bytes || (entry.tree && g == trimmed) {
+            return HostPath::Fixed(entry.host.as_ptr().cast::<c_char>());
+        }
+        if entry.tree
+            && bytes.get(g.len()) == Some(&b'/')
+            && bytes.starts_with(g)
+            && under.is_none_or(|m| g.len() > m.guest.len())
+        {
+            under = Some(entry);
         }
     }
-    path
+    if let Some(tree) = under {
+        let host = tree.host.get(..tree.host.len().saturating_sub(1)).unwrap_or(&[]);
+        // SAFETY: `tree.guest.len() < bytes.len()` (a `/` follows it), inside `path`'s string.
+        return HostPath::Under { host, rest: unsafe { path.add(tree.guest.len()) } };
+    }
+    if !bytes.starts_with(GUEST_ROOT) {
+        return HostPath::Same;
+    }
+    for dir in dir_entries.iter() {
+        if dir.guest.as_slice() == trimmed {
+            return HostPath::Fixed(dir.host.as_ptr().cast::<c_char>());
+        }
+    }
+    HostPath::Same
+}
+
+/// Calls `f` with `path`'s host path ([`host_path`]). `fail` is `f`'s failure value: returned
+/// with `errno` `ENAMETOOLONG` when a path under a tree joins past [`HOST_PATH_MAX`].
+/// Async-signal-safe: the join is in [`joined`]'s stack frame, made only for a path under a tree.
+#[inline]
+unsafe fn on_host<R>(path: *const c_char, fail: R, f: impl FnOnce(*const c_char) -> R) -> R {
+    // SAFETY: the caller passes `path` as the wrapped libc call takes it (null or NUL-terminated).
+    unsafe { through(path, host_path(path), fail, f) }
+}
+
+/// Calls `f` with the host path `mapped` names for `path` ([`on_host`]).
+///
+/// # Safety
+/// `mapped` was made from `path` ([`host_path_in`]), so an `Under`'s `rest` is inside it.
+unsafe fn through<R>(path: *const c_char, mapped: HostPath<'_>, fail: R, f: impl FnOnce(*const c_char) -> R) -> R {
+    match mapped {
+        HostPath::Same => f(path),
+        HostPath::Fixed(host) => f(host),
+        // SAFETY: `rest` is the tail of the caller's NUL-terminated `path`.
+        HostPath::Under { host, rest } => joined(host, unsafe { CStr::from_ptr(rest) }.to_bytes(), fail, f),
+    }
+}
+
+/// Joins a tree's host folder and the rest of a guest path under it in a [`HOST_PATH_MAX`]
+/// stack buffer and calls `f` with it; `fail` with `errno` `ENAMETOOLONG` when it does not fit.
+/// Kept out of line so a wrapper's frame holds the buffer only for a path under a tree.
+#[cold]
+#[inline(never)]
+fn joined<R>(host: &[u8], rest: &[u8], fail: R, f: impl FnOnce(*const c_char) -> R) -> R {
+    // Zeroed, so the byte after the joined path (inside the buffer when it fits) ends it.
+    let mut buf = [0u8; HOST_PATH_MAX];
+    let total = host.len().saturating_add(rest.len());
+    let fits = total < HOST_PATH_MAX
+        && buf.get_mut(..host.len()).map(|d| d.copy_from_slice(host)).is_some()
+        && buf.get_mut(host.len()..total).map(|d| d.copy_from_slice(rest)).is_some();
+    if !fits {
+        set_errno(libc::ENAMETOOLONG);
+        return fail;
+    }
+    f(buf.as_ptr().cast::<c_char>())
 }
 
 pub(crate) extern "C" fn remap_execve(
@@ -876,8 +939,8 @@ pub(crate) extern "C" fn remap_execve(
         set_errno(libc::E2BIG);
         return -1;
     };
-    // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execve`.
-    unsafe { libc::execve(remap_cstr(path), new_argv, new_envp) }
+    // SAFETY: the host path, `new_argv`, and `new_envp` stay live across `execve`.
+    unsafe { on_host(path, -1, |p| libc::execve(p, new_argv, new_envp)) }
 }
 
 pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
@@ -886,8 +949,8 @@ pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_
         set_errno(libc::E2BIG);
         return -1;
     };
-    // SAFETY: `remap_cstr` and `new_argv` stay live across `execv`.
-    unsafe { libc::execv(remap_cstr(path), new_argv) }
+    // SAFETY: the host path and `new_argv` stay live across `execv`.
+    unsafe { on_host(path, -1, |p| libc::execv(p, new_argv)) }
 }
 
 pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
@@ -896,8 +959,8 @@ pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c
         set_errno(libc::E2BIG);
         return -1;
     };
-    // SAFETY: `remap_cstr` and `new_argv` stay live across `execvp`.
-    unsafe { libc::execvp(remap_cstr(file), new_argv) }
+    // SAFETY: the host path and `new_argv` stay live across `execvp`.
+    unsafe { on_host(file, -1, |p| libc::execvp(p, new_argv)) }
 }
 
 #[cfg(target_os = "linux")]
@@ -916,8 +979,8 @@ pub(crate) extern "C" fn remap_execvpe(
         set_errno(libc::E2BIG);
         return -1;
     };
-    // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execvpe`.
-    unsafe { libc::execvpe(remap_cstr(file), new_argv, new_envp) }
+    // SAFETY: the host path, `new_argv`, and `new_envp` stay live across `execvpe`.
+    unsafe { on_host(file, -1, |p| libc::execvpe(p, new_argv, new_envp)) }
 }
 
 #[cfg(target_os = "macos")]
@@ -937,8 +1000,8 @@ pub(crate) extern "C" fn remap_execvP(
         set_errno(libc::E2BIG);
         return -1;
     };
-    // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
-    unsafe { libc::execvP(remap_cstr(file), new_path, new_argv.cast()) }
+    // SAFETY: the host path, `new_path`, and `new_argv` stay live across Darwin `execvP`.
+    unsafe { on_host(file, -1, |p| libc::execvP(p, new_path, new_argv.cast())) }
 }
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer
@@ -1062,14 +1125,9 @@ pub(crate) extern "C" fn remap_posix_spawn(
     };
     // SAFETY: POSIX `posix_spawn` never mutates `argv`/`envp` strings; buffers outlive the call.
     unsafe {
-        libc::posix_spawn(
-            pid,
-            remap_cstr(path),
-            file_actions,
-            attrp,
-            new_argv.cast::<*mut c_char>(),
-            new_envp.cast::<*mut c_char>(),
-        )
+        on_host(path, libc::ENAMETOOLONG, |p| {
+            libc::posix_spawn(pid, p, file_actions, attrp, new_argv.cast::<*mut c_char>(), new_envp.cast::<*mut c_char>())
+        })
     }
 }
 
@@ -1093,14 +1151,9 @@ pub(crate) extern "C" fn remap_posix_spawnp(
     };
     // SAFETY: POSIX `posix_spawnp` never mutates `argv`/`envp` strings; buffers outlive the call.
     unsafe {
-        libc::posix_spawnp(
-            pid,
-            remap_cstr(file),
-            file_actions,
-            attrp,
-            new_argv.cast::<*mut c_char>(),
-            new_envp.cast::<*mut c_char>(),
-        )
+        on_host(file, libc::ENAMETOOLONG, |p| {
+            libc::posix_spawnp(pid, p, file_actions, attrp, new_argv.cast::<*mut c_char>(), new_envp.cast::<*mut c_char>())
+        })
     }
 }
 
@@ -1111,9 +1164,10 @@ pub(crate) extern "C" fn remap_posix_spawn_file_actions_addopen(
     oflag: c_int,
     mode: libc::mode_t,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call; the
+    // file action copies the string (glibc and Darwin `strdup` it), so a joined one may go.
     unsafe {
-        libc::posix_spawn_file_actions_addopen(file_actions, fildes, remap_cstr(path), oflag, mode)
+        on_host(path, libc::ENAMETOOLONG, |p| libc::posix_spawn_file_actions_addopen(file_actions, fildes, p, oflag, mode))
     }
 }
 
@@ -1130,18 +1184,19 @@ pub(crate) extern "C" fn remap_posix_spawn_file_actions_addchdir_np(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     path: *const c_char,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path)) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call; Darwin
+    // copies the string into the file action.
+    unsafe { on_host(path, libc::ENAMETOOLONG, |p| posix_spawn_file_actions_addchdir_np(file_actions, p)) }
 }
 
 pub(crate) extern "C" fn remap_chdir(path: *const c_char) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { libc::chdir(remap_cstr(path)) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::chdir(p)) }
 }
 
 pub(crate) extern "C" fn remap_opendir(path: *const c_char) -> *mut libc::DIR {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { libc::opendir(remap_cstr(path)) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, ptr::null_mut(), |p| libc::opendir(p)) }
 }
 
 pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
@@ -1174,13 +1229,13 @@ pub(crate) extern "C" fn remap_popen(
 }
 
 pub(crate) extern "C" fn remap_stat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::stat(remap_cstr(path), buf) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::stat(p, buf)) }
 }
 
 pub(crate) extern "C" fn remap_lstat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::lstat(remap_cstr(path), buf) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::lstat(p, buf)) }
 }
 
 pub(crate) extern "C" fn remap_fstatat(
@@ -1189,20 +1244,20 @@ pub(crate) extern "C" fn remap_fstatat(
     buf: *mut libc::stat,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fstatat(dirfd, remap_cstr(path), buf, flags) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::fstatat(dirfd, p, buf, flags)) }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::stat64(remap_cstr(path), buf) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::stat64(p, buf)) }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::lstat64(remap_cstr(path), buf) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::lstat64(p, buf)) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1212,8 +1267,8 @@ pub(crate) extern "C" fn remap_fstatat64(
     buf: *mut libc::stat64,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fstatat64(dirfd, remap_cstr(path), buf, flags) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::fstatat64(dirfd, p, buf, flags)) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1224,13 +1279,13 @@ pub(crate) extern "C" fn remap_statx(
     mask: libc::c_uint,
     buf: *mut libc::statx,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::statx(dirfd, remap_cstr(path), flags, mask, buf) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::statx(dirfd, p, flags, mask, buf)) }
 }
 
 pub(crate) extern "C" fn remap_access(path: *const c_char, amode: c_int) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::access(remap_cstr(path), amode) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::access(p, amode)) }
 }
 
 pub(crate) extern "C" fn remap_faccessat(
@@ -1239,16 +1294,16 @@ pub(crate) extern "C" fn remap_faccessat(
     amode: c_int,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::faccessat(dirfd, remap_cstr(path), amode, flags) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::faccessat(dirfd, p, amode, flags)) }
 }
 
 pub(crate) extern "C" fn remap_realpath(
     path: *const c_char,
     resolved: *mut c_char,
 ) -> *mut c_char {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::realpath(remap_cstr(path), resolved) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, ptr::null_mut(), |p| libc::realpath(p, resolved)) }
 }
 
 pub(crate) extern "C" fn remap_readlink(
@@ -1256,8 +1311,8 @@ pub(crate) extern "C" fn remap_readlink(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::readlink(remap_cstr(path), buf, bufsiz) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::readlink(p, buf, bufsiz)) }
 }
 
 pub(crate) extern "C" fn remap_readlinkat(
@@ -1266,16 +1321,26 @@ pub(crate) extern "C" fn remap_readlinkat(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::readlinkat(dirfd, remap_cstr(path), buf, bufsiz) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, -1, |p| libc::readlinkat(dirfd, p, buf, bufsiz)) }
 }
 
 pub(crate) extern "C" fn remap_fopen(
     path: *const c_char,
     mode: *const c_char,
 ) -> *mut libc::FILE {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fopen(remap_cstr(path), mode) }
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe { on_host(path, ptr::null_mut(), |p| libc::fopen(p, mode)) }
+}
+
+/// Whether `open`/`openat` with `oflag` takes a mode argument: glibc's `__OPEN_NEEDS_MODE`,
+/// `O_CREAT` or (Linux) `O_TMPFILE`, whose bits hold `O_DIRECTORY`, so all of them are asked.
+fn needs_mode(oflag: c_int) -> bool {
+    #[cfg(target_os = "linux")]
+    let tmpfile = (oflag & libc::O_TMPFILE) == libc::O_TMPFILE;
+    #[cfg(not(target_os = "linux"))]
+    let tmpfile = false;
+    (oflag & libc::O_CREAT) != 0 || tmpfile
 }
 
 pub(crate) unsafe extern "C" fn remap_open(
@@ -1283,12 +1348,14 @@ pub(crate) unsafe extern "C" fn remap_open(
     oflag: c_int,
     mut args: ...
 ) -> c_int {
-    let remapped = unsafe { remap_cstr(path) };
-    if (oflag & libc::O_CREAT) != 0 {
-        let mode: libc::c_uint = unsafe { args.next_arg() };
-        unsafe { libc::open(remapped, oflag, mode) }
-    } else {
-        unsafe { libc::open(remapped, oflag) }
+    // SAFETY: the caller passes a third (`mode_t`) argument exactly when the flags need one.
+    let mode: Option<libc::c_uint> = needs_mode(oflag).then(|| unsafe { args.next_arg() });
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe {
+        on_host(path, -1, |p| match mode {
+            Some(mode) => libc::open(p, oflag, mode),
+            None => libc::open(p, oflag),
+        })
     }
 }
 
@@ -1298,12 +1365,14 @@ pub(crate) unsafe extern "C" fn remap_openat(
     oflag: c_int,
     mut args: ...
 ) -> c_int {
-    let remapped = unsafe { remap_cstr(path) };
-    if (oflag & libc::O_CREAT) != 0 {
-        let mode: libc::c_uint = unsafe { args.next_arg() };
-        unsafe { libc::openat(dirfd, remapped, oflag, mode) }
-    } else {
-        unsafe { libc::openat(dirfd, remapped, oflag) }
+    // SAFETY: the caller passes a fourth (`mode_t`) argument exactly when the flags need one.
+    let mode: Option<libc::c_uint> = needs_mode(oflag).then(|| unsafe { args.next_arg() });
+    // SAFETY: `on_host` passes `path` or a NUL-terminated host path live for the call.
+    unsafe {
+        on_host(path, -1, |p| match mode {
+            Some(mode) => libc::openat(dirfd, p, oflag, mode),
+            None => libc::openat(dirfd, p, oflag),
+        })
     }
 }
 
@@ -1315,9 +1384,9 @@ mod tests {
     use blaze_own::Vec;
 
     use super::{
-        BinRemapError, MallocBuf, RewriteResult, SCRATCH_SLOTS, SCRATCH_SLOT_BYTES, SlotGuard,
-        alloc_scratch_slots, derive_dir_entries, derive_host_root, parse_entries,
-        remap_cmd_cstr_malloc_with, remap_cstr_list_with, rewrite_bytes, rewrite_search_path,
+        BinRemapError, Entry, MallocBuf, RewriteResult, SCRATCH_SLOTS, SCRATCH_SLOT_BYTES, SlotGuard,
+        alloc_scratch_slots, derive_dir_entries, derive_host_root, host_path_in, parse_entries,
+        remap_cmd_cstr_malloc_with, remap_cstr_list_with, rewrite_bytes, rewrite_search_path, through,
     };
 
     #[test]
@@ -1474,6 +1543,85 @@ mod tests {
         unsafe {
             let _ = libc::munmap(slots[0].base.cast(), SCRATCH_SLOTS * SCRATCH_SLOT_BYTES);
         }
+    }
+
+    /// A tree line refuses what is not two absolute folders, a guest of `/`, and a guest that
+    /// overlaps the stubs' `/target/debug/bin`.
+    #[test]
+    fn a_tree_line_is_two_absolute_folders_apart_from_the_stubs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ok = parse_entries(b"/workspace/\t/home/u/ws/\n/target/tmp/\t/tmp/t/\n", alloc).expect("tree lines");
+        assert_eq!((ok[0].guest.as_slice(), ok[0].host.as_slice(), ok[0].tree), (&b"/workspace"[..], &b"/home/u/ws\0"[..], true));
+        assert_eq!((ok[1].guest.as_slice(), ok[1].tree), (&b"/target/tmp"[..], true));
+        for bad in [&b"/workspace/\t/home/u/ws"[..], b"/\t/h/", b"rel/\t/h/", b"/w/\trel/", b"/target/\t/h/", b"/target/debug/bin/a/\t/h/"] {
+            assert_eq!(parse_entries(bad, alloc).err(), Some(BinRemapError::BadTree), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// `test.md` piece 20: a path under a tree reaches the same path under its host folder, so a
+    /// test's run-time read of `concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt")`
+    /// (`/workspace/<member>/data.txt`) finds the checkout's file. The control drops the tree
+    /// line and the same read finds nothing; a joined path past `PATH_MAX` is `ENAMETOOLONG`
+    /// without the call.
+    #[test]
+    fn a_path_under_a_tree_reaches_the_host_folder() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = std::env::temp_dir().join(std::format!("bin-remap-tree-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/app")).expect("make the checkout");
+        std::fs::write(dir.join("crates/app/data.txt"), b"seen").expect("write the member's file");
+        let host = dir.to_str().expect("a UTF-8 temp dir");
+        let tree = parse_entries(std::format!("/workspace/\t{host}/\n").as_bytes(), alloc).expect("a tree line");
+        let stub = parse_entries(b"/target/debug/bin/app/cli\t/tmp/stub/cli\n", alloc).expect("a stub line");
+        let access = |path: &CStr, entries: &[Entry]| -> Result<(), i32> {
+            let mut called = false;
+            // SAFETY: `path` is NUL-terminated and the mapping is made from it.
+            let status = unsafe {
+                through(path.as_ptr(), host_path_in(path.as_ptr(), entries, &[]), -2, |p| {
+                    called = true;
+                    libc::access(p, libc::F_OK)
+                })
+            };
+            match status {
+                0 => Ok(()),
+                -2 => Err(-2 - i32::from(called)),
+                _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+            }
+        };
+        assert_eq!(access(c"/workspace/crates/app/data.txt", tree.as_slice()), Ok(()), "the member's file through the tree");
+        assert_eq!(access(c"/workspace/crates/app/", tree.as_slice()), Ok(()), "a folder under the tree");
+        assert_eq!(access(c"/workspace", tree.as_slice()), Ok(()), "the tree's own folder");
+        assert_eq!(access(c"/workspace/", tree.as_slice()), Ok(()), "the tree's own folder, slashed");
+        assert_eq!(access(c"/workspace/crates/app/data.txt", stub.as_slice()), Err(libc::ENOENT), "control: no tree line, no file");
+        assert_eq!(access(c"/workspacex/crates/app/data.txt", tree.as_slice()), Err(libc::ENOENT), "a sibling name is not under it");
+        let mut long = std::vec::Vec::from(&b"/workspace/"[..]);
+        long.resize(long.len() + super::HOST_PATH_MAX, b'a');
+        long.push(0);
+        let long = CStr::from_bytes_with_nul(&long).expect("one NUL");
+        let refused = access(long, tree.as_slice());
+        assert_eq!(refused, Err(-2), "past PATH_MAX: the failure value, the call not made");
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENAMETOOLONG));
+
+        // The same paths inside an argument or a command line.
+        let mut scratch = [0u8; 4096];
+        let mut cursor = 0usize;
+        let rewritten = |input: &[u8], scratch: &mut [u8], cursor: &mut usize| -> std::vec::Vec<u8> {
+            match rewrite_bytes(input, tree.as_slice(), scratch, cursor).expect("fits") {
+                RewriteResult::Unchanged => input.to_vec(),
+                // SAFETY: the table's host strings are NUL-terminated.
+                RewriteResult::Exact(p) => unsafe { CStr::from_ptr(p) }.to_bytes().to_vec(),
+                RewriteResult::Rewritten { start, end } => scratch[start..end - 1].to_vec(),
+            }
+        };
+        let joined = |rest: &str| std::format!("{host}{rest}").into_bytes();
+        let mut cat = b"cat ".to_vec();
+        cat.extend(joined("/crates/app/data.txt"));
+        assert_eq!(rewritten(b"cat /workspace/crates/app/data.txt", &mut scratch, &mut cursor), cat);
+        assert_eq!(rewritten(b"/workspace", &mut scratch, &mut cursor), joined(""));
+        let mut dir_arg = b"--dir=".to_vec();
+        dir_arg.extend(joined(" x"));
+        assert_eq!(rewritten(b"--dir=/workspace x", &mut scratch, &mut cursor), dir_arg);
+        assert_eq!(rewritten(b"x/workspace/a /workspacex", &mut scratch, &mut cursor), b"x/workspace/a /workspacex".to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

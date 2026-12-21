@@ -216,6 +216,9 @@ pub(crate) struct OwnOverrides<'a> {
 pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
     launch: &Launch<'_>,
+    // The checkout's root as text (`None` in a simulated world): the program's guest-path map
+    // ([`start_env`]).
+    checkout: Option<&str>,
     package: &str,
     builder: Builder,
     front: F,
@@ -308,8 +311,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     // 4. Its environment: the command's own, then the run mode's.
     let mut granted = [0u8; MOST_BYTES];
+    let guest_map = checkout.map(|root| {
+        let mut map = bstd::mem::String::new_in(frame);
+        run_parent::workspace_tree_line(root, &mut map);
+        map
+    });
     let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
-    start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, frame, &mut vars)?;
+    start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, guest_map.as_ref().map(|m| m.as_str()), frame, &mut vars)?;
     // `launch_env` left out any `BLAZE_LAUNCH_NATIVE` of the command's own: the parent's word.
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
@@ -585,7 +593,11 @@ fn explore_env<'e>(
 /// `form`) and the command line's grants: the ONE place both are put. A HOSTED program is given
 /// `BLAZE_LAUNCH_GRANTS`, even when empty: each `--grant` read by host_grants.rs `host_grant`,
 /// written by blaze-launch grants.rs `format` into `granted`. Any other form is given no grants
-/// variable, and a `--grant` for it is refused by count, never dropped.
+/// variable, and a `--grant` for it is refused by count, never dropped. `guest_map` is the
+/// guest-path map of the checkout ([`run_parent::workspace_tree_line`]; `None` in a simulated
+/// world): a `c-main` or `unit` program is given it (`BLAZE_LAUNCH_BIN_MAP`), so its compiled
+/// `/workspace/..` paths reach the checkout; a hosted program reaches files through its host
+/// table, never the launcher's libc wrappers, and is not.
 #[expect(clippy::too_many_arguments, reason = "the environment's one home: each argument one part of it")]
 fn start_env<'e>(
     env: impl Iterator<Item = (&'e str, &'e str)>,
@@ -594,6 +606,7 @@ fn start_env<'e>(
     form: EntryForm,
     grants: &'e [(&'e str, &'e str)],
     granted: &'e mut [u8; MOST_BYTES],
+    guest_map: Option<&'e str>,
     frame: &Frame,
     out: &mut Vec<(&'e str, &'e str), &Frame>,
 ) -> Result<(), OwnError> {
@@ -613,6 +626,9 @@ fn start_env<'e>(
         }
     };
     run_parent::launch_env(env, store, entry, value, out);
+    if let (Some(map), EntryForm::Unit | EntryForm::CMain) = (guest_map, form) {
+        out.push(("BLAZE_LAUNCH_BIN_MAP", map));
+    }
     Ok(())
 }
 
@@ -630,29 +646,36 @@ mod tests {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
         assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), "/opt/blaze/bin/blaze-launcher");
         assert!(matches!(launcher_beside("blaze", &frame), Err(OwnError::NoLauncherFolder { .. })));
-        let command = [("PATH", "/bin"), ("BLAZE_LAUNCH_ENTRY", "theirs")];
+        let command = [("PATH", "/bin"), ("BLAZE_LAUNCH_ENTRY", "theirs"), ("BLAZE_LAUNCH_BIN_MAP", "theirs")];
         let var = |vars: &[(&str, &str)], name: &str| vars.iter().filter(|(n, _)| *n == name).map(|(_, v)| std::string::String::from(*v)).collect::<std::vec::Vec<_>>();
+        let map = Some("/workspace/\t/w/one/\n");
 
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &[], &mut granted, &frame, &mut vars).expect("a hosted start");
+        start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &[], &mut granted, map, &frame, &mut vars).expect("a hosted start");
         assert_eq!(var(&vars, grants::VAR), [""], "a hosted program with no grant is not told so");
         assert_eq!(var(&vars, "BLAZE_LAUNCH_ENTRY"), ["hosted:00"], "the command's own entry variable was kept");
+        assert!(var(&vars, "BLAZE_LAUNCH_BIN_MAP").is_empty(), "a hosted program reaches files through its host table: no guest-path map");
 
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
         let given = [("out", "whole")];
-        start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &given, &mut granted, &frame, &mut vars).expect("a hosted start");
+        start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &given, &mut granted, None, &frame, &mut vars).expect("a hosted start");
         assert_eq!(var(&vars, grants::VAR).len(), 1);
         assert!(var(&vars, grants::VAR)[0].contains("out"), "the grant's name is not in the value: {:?}", var(&vars, grants::VAR));
 
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &[], &mut granted, &frame, &mut vars).expect("a c-main start");
+        start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &[], &mut granted, map, &frame, &mut vars).expect("a c-main start");
         assert!(var(&vars, grants::VAR).is_empty(), "a c-main program was given a grants variable");
+        assert_eq!(var(&vars, "BLAZE_LAUNCH_BIN_MAP"), ["/workspace/\t/w/one/\n"], "a c-main program is given the checkout's tree, once, over the command's own");
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        let refused = start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars);
+        start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &[], &mut granted, None, &frame, &mut vars).expect("a c-main start");
+        assert!(var(&vars, "BLAZE_LAUNCH_BIN_MAP").is_empty(), "no checkout (a simulated world): no map, and the command's own is not passed on");
+        let mut granted = [0u8; MOST_BYTES];
+        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let refused = start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, None, &frame, &mut vars);
         assert!(matches!(refused, Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain })), "a grant for a c-main program was not refused");
         println!("own process: the launcher beside the binary; grants for a hosted entry alone");
     }

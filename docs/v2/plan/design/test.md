@@ -326,6 +326,14 @@ protocol to the parent; better: a crash fails one test, and results are kept.
 19. A result valid by its reach, as a sans-IO core: not built. A crate of it was written and
     never wired, and was deleted on 2026-11-27
     (`git show 50dac12595:crates/blaze-test-reach/src/lib.rs`).
+20. Compiled guest paths at run time: built for the workspace's tree. A member's
+    `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>` (D96); `run` and `test` give the
+    launcher the tree line `/workspace/` → the checkout (run_parent.rs `workspace_tree_line`), and
+    its libc path wrappers join a path under it to the checkout (blaze-launch-rt bin_remap.rs),
+    on every OS. Not mapped, each still a missing file at run time: `/package` (one name for
+    every dependency), `OUT_DIR` (its files are a record, not a folder), `CARGO_TARGET_TMPDIR`
+    (`/target/tmp`: writing it needs `mkdir` and friends wrapped), and a path reached without
+    the launcher's wrappers (a raw syscall, a hosted program's host table).
 
 ## End state: property, differential and end-to-end tests (architect, 2026-11-16)
 

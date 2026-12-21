@@ -3297,9 +3297,14 @@ impl<'c> Launched<'c, '_, '_> {
             let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
             vars.push(("BLAZE_LAUNCH_NATIVE", value));
         }
-        if let Some(map) = bin_map_text.as_ref() {
-            vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
+        // The guest-path map: the workspace's tree (every OS, `test.md` piece 20), then the
+        // binaries' stubs where they are not mounted (macOS).
+        let mut guest_map: String<&Frame> = String::new_in(frame);
+        run_parent::workspace_tree_line(self.place.checkout, &mut guest_map);
+        if let Some(stubs) = bin_map_text.as_ref() {
+            guest_map.push_str(stubs.as_str());
         }
+        vars.push(("BLAZE_LAUNCH_BIN_MAP", guest_map.as_str()));
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
         #[cfg(target_os = "macos")]
@@ -4366,6 +4371,9 @@ pub(crate) struct Suite<'s, 'h> {
 pub(crate) struct PackageRun<'s> {
     /// The package's root, absolute: the tests' working directory.
     pub dir: &'s str,
+    /// The checkout's root, absolute: what the workspace the member was shown
+    /// (`/workspace`, D96) is at run time ([`run_parent::workspace_tree_line`]).
+    pub checkout: &'s str,
     /// Each variable, sorted by name, each name once.
     pub vars: &'s [(&'s str, &'s str)],
 }
@@ -4417,7 +4425,8 @@ pub(crate) fn package_run<'a>(checkout: Option<&str>, facts: blaze_scope::crate_
     }
     vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let vars: &'a [(&'a str, &'a str)] = vars.into_bump_slice();
-    Ok(PackageRun { dir, vars })
+    let checkout: &'a str = bump.alloc_str(root.trim_end_matches('/'));
+    Ok(PackageRun { dir, checkout, vars })
 }
 
 /// The child pool addresses rows across the request. Each launch and precheck uses
@@ -5205,6 +5214,14 @@ mod package_run_tests {
         let compiled = CrateEnv::of(facts(member), alloc).unwrap_or_else(|why| panic!("{why}"));
         let seen = compiled.get("CARGO_MANIFEST_DIR").unwrap_or_else(|_| panic!("known")).unwrap_or_else(|| panic!("set"));
         assert_ne!(Some(seen), get(&run, "CARGO_MANIFEST_DIR"), "planted: the compile's value would send a test's reads to {seen}");
+        // The guest-path map's tree line sends that compiled value to the package's root at run
+        // time (`test.md` piece 20; the launcher's join is bin_remap.rs's).
+        let mut map: String<&Frame> = String::new_in(&frame);
+        run_parent::workspace_tree_line(run.checkout, &mut map);
+        assert_eq!(map.as_str(), "/workspace/\t/w/tempo/\n", "one tree line, both sides folders");
+        let (guest, host) = map.as_str().trim_end_matches('\n').split_once('\t').unwrap_or_else(|| panic!("a tab"));
+        let under = seen.strip_prefix(guest.trim_end_matches('/')).unwrap_or_else(|| panic!("{seen} is under {guest}"));
+        assert_eq!(std::format!("{}{under}", host.trim_end_matches('/')), run.dir, "the compiled folder joins to the run's folder");
 
         let root = package_run(Some("/w/one"), facts(SeenRoot::Member { dir: "" }), bump).unwrap_or_else(|why| panic!("{why}"));
         assert_eq!(root.dir, "/w/one", "the workspace's root package runs in the checkout's root");

@@ -87,6 +87,9 @@ pub(crate) fn run<'h>(
     cx: &Cx,
     _root: &Dir<ReadWrite>,
     launch: &Launch<'_>,
+    // The checkout's root as text (engine_script_reads.rs `Served::root_text`; `None` in a
+    // simulated world): where the program's compiled `/workspace/..` paths go (own_process.rs).
+    checkout: Option<&str>,
     picked: &crate::run_package::Program<'_>,
     units: blaze_drive::Key,
     native: Option<crate::engine_native::NativeSend<'_>>,
@@ -140,7 +143,7 @@ pub(crate) fn run<'h>(
     // The make watch's clock starts here, at the command's edge (rule 75).
     let make_watch = crate::run_parent::command_make_watch();
     let front = crate::run_parent::CommandFront::new(names, ids, typed, builder, heap.alloc(), roots.handle(), watch, exports, make_watch, Some(verified));
-    crate::own_process::run_own(&cx, launch, package, builder, front, native, lent, today, overrides, run_verified_id, closed_crates_digest, counted, frame)
+    crate::own_process::run_own(&cx, launch, checkout, package, builder, front, native, lent, today, overrides, run_verified_id, closed_crates_digest, counted, frame)
         .map_err(move |error| CliError::OwnProcess(blaze_own::Box::new_in(error, heap.alloc())))
 }
 
