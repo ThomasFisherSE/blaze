@@ -93,21 +93,40 @@ fn sota_record(func: &Func<Global>, profile: Profile) -> Result<CodeRecord<'stat
     })
 }
 
-/// `exec`'s answer on `args` (at most four integer parameters of at most 64 bits, one integer
-/// return), with `garbage` in the arguments' bits above their widths, masked to the return.
+/// Two integer words back, in `rax` then `rdx` (psABI 3.2.3: an `i128`'s low and high words).
+#[repr(C)]
+struct Words(u64, u64);
+
+/// `exec`'s answer on `args` (integer parameters filling at most the six integer registers, an
+/// `i128` two of them in a row; one integer return, an `i128` in `rax:rdx`), with `garbage` in
+/// the arguments' bits above their widths, masked to the return.
 fn call(exec: &Executable, func: &Func<Global>, args: &[u128], garbage: u64) -> u128 {
     let view = func.view();
-    // SAFETY: an emitted System V function of at most four integer parameters (rdi, rsi, rdx,
-    // rcx; one of fewer ignores the rest) returning one integer in rax, mapped while `exec`
-    // lives.
-    let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
+    // SAFETY: an emitted System V function of integer parameters in at most rdi, rsi, rdx, rcx,
+    // r8 and r9 (one of fewer ignores the rest) returning one integer in rax (and rdx, its high
+    // word, for an `i128`; `Words` is that class), mapped while `exec` lives.
+    let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> Words = unsafe { exec.as_fn() };
     let ret_bits = Ty(view.sig(blaze_lir::func::SigId(view.head.sig)).rets[0].ty).bits(64);
-    let mut machine = [0u64; 4];
-    for (at, (inst, &arg)) in view.params(Block(0)).zip(args).enumerate() {
+    let mut machine = [0u64; 6];
+    let mut at = 0;
+    for (inst, &arg) in view.params(Block(0)).zip(args) {
         let bits = view.ty(Value(inst as u32)).bits(64);
-        machine[at] = arg as u64 | (garbage & !mask(bits));
+        if bits == 128 {
+            assert!(at + 2 <= machine.len(), "an i128 argument past the integer registers");
+            machine[at] = arg as u64;
+            machine[at + 1] = (arg >> 64) as u64;
+            at += 2;
+        } else {
+            assert!(at < machine.len(), "an argument past the integer registers");
+            machine[at] = arg as u64 | (garbage & !mask(bits));
+            at += 1;
+        }
     }
-    u128::from(f(machine[0], machine[1], machine[2], machine[3]) & mask(ret_bits))
+    let Words(lo, hi) = f(machine[0], machine[1], machine[2], machine[3], machine[4], machine[5]);
+    match ret_bits {
+        128 => u128::from(lo) | u128::from(hi) << 64,
+        bits => u128::from(lo & mask(bits)),
+    }
 }
 
 /// Whether `exec` agrees with the evaluator on every one of `cases`, under three garbages.
@@ -529,7 +548,8 @@ fn sota_float_operations_agree_with_rust() {
 /// The test callees by place: `Outside::Func(k)` is the `k`th of pass_x64_run_tests.rs's.
 struct Callees;
 
-const CALLEES: [&str; 4] = ["blaze_test_two_ints", "blaze_test_two_floats", "blaze_test_int_float", "blaze_test_whole"];
+const CALLEES: [&str; 7] =
+    ["blaze_test_two_ints", "blaze_test_two_floats", "blaze_test_int_float", "blaze_test_whole", "blaze_test_wide", "blaze_test_many", "snprintf"];
 
 /// The C convention's edges: an `sret` function hands its pointer back in `rax`; a narrow
 /// return or argument marked `sext` goes sign-extended through the register (what clang's code
@@ -821,7 +841,21 @@ enum Plant {
 /// A random program (tests.rs `random::program`, the tier harness's generator) at both Sota
 /// profiles against the evaluator, with garbage above the arguments' widths.
 fn sota_program_agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let (func, args) = random::program(tape).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
+    sota_shaped_program_agrees(tape, plant, None)
+}
+
+/// A random program of the generator widened to `i128` and more operations (`random::WIDE`),
+/// as [`sota_program_agrees`].
+fn sota_wide_program_agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    sota_shaped_program_agrees(tape, plant, Some(&random::WIDE))
+}
+
+fn sota_shaped_program_agrees(tape: &Tape, plant: Plant, shape: Option<&'static random::Shape>) -> Result<(), Broke> {
+    let made = match shape {
+        Some(shape) => random::program_with(tape, shape),
+        None => random::program(tape),
+    };
+    let (func, args) = made.map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = func.view();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
     let want = match eval::run_in(view, &args, FUEL, Global).map_err(|why| Broke::Harness(format!("the evaluator refused a generated program: {why}")))? {
@@ -851,12 +885,13 @@ fn sota_program_agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             continue;
         }
         tape.reached("a Sota record ran");
+        let hex: String = record.code.as_slice().iter().map(|b| format!("{b:02x}")).collect();
         let exec = placed_record(record);
         let got = call(&exec, &func, &ints, garbage) & u128::from(u64::MAX);
         PROGRAMS.with(|t| t.borrow_mut().compared += 1);
         if got != want {
             return Err(Broke::Oracle(format!(
-                "at {profile:?} the code returned {got:#x}, the evaluator {want:#x}, on {args:x?}\n{}{}",
+                "at {profile:?} the code returned {got:#x}, the evaluator {want:#x}, on {args:x?}\ncode: {hex}\n{}{}",
                 blaze_lir::print(view),
                 if profile == Profile::Hot { hot_form_answer(view, &args) } else { String::new() }
             )));
@@ -907,4 +942,699 @@ fn sota_random_programs_agree_with_the_evaluator() {
 #[test]
 fn random_programs_catch_a_return_one_more() {
     blaze_sim::control(Config::cases(400), Plant::Clean, Plant::ReturnPlusOne, "the code returned", sota_program_agrees);
+}
+
+/// The random programs widened to `i128`, the rotates, minima and maxima, saturating
+/// operations, bit counts and overflow pairs (`random::WIDE`). Its tally is its own test
+/// thread's.
+#[test]
+fn sota_wide_random_programs_agree_with_the_evaluator() {
+    blaze_sim::check_kept(Config::cases(1000), blaze_sim::sim_kept!(), |tape| sota_wide_program_agrees(tape, Plant::Clean));
+    PROGRAMS.with(|t| t.borrow().report("sota wide random programs"));
+}
+
+/// The control of the wide random programs: a return one more than computed is caught.
+#[test]
+fn wide_random_programs_catch_a_return_one_more() {
+    blaze_sim::control(Config::cases(400), Plant::Clean, Plant::ReturnPlusOne, "the code returned", sota_wide_program_agrees);
+}
+
+/// `i128`'s edges: the ends of each word and of the whole, carries across the words, each
+/// shift's edge counts (0, 63, 64, 127, and 128 and past, taken modulo 128), and mixed words.
+fn wide_edges() -> Vec<u128> {
+    let mut out: Vec<u128> = vec![
+        0,
+        1,
+        2,
+        3,
+        63,
+        64,
+        65,
+        100,
+        127,
+        128,
+        200,
+        u128::from(u64::MAX),
+        1 << 64,
+        (1 << 64) + 1,
+        u128::from(u64::MAX) << 64,
+        1 << 63,
+        i128::MAX as u128,
+        i128::MIN as u128,
+        (i128::MIN + 1) as u128,
+        u128::MAX,
+        u128::MAX - 1,
+        (-2i128) as u128,
+        (-64i128) as u128,
+        0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        0x5a5a_5a5a_5a5a_5a5a_a5a5_a5a5_a5a5_a5a5,
+        0x8000_0000_0000_0000_0000_0000_0000_0001,
+    ];
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Rust's own answer of a binary `op` at `i128`, `None` where LIR traps (a zero divisor, `MIN /
+/// -1`); each shift and rotate by its count modulo 128, as LIR's.
+fn rust_wide_binary(op: Op, a: u128, b: u128) -> Option<u128> {
+    let (sa, sb) = (a as i128, b as i128);
+    let k = (b % 128) as u32;
+    Some(match op {
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::Mul => a.wrapping_mul(b),
+        Op::And => a & b,
+        Op::Or => a | b,
+        Op::Xor => a ^ b,
+        Op::Shl => a << k,
+        Op::Lshr => a >> k,
+        Op::Ashr => (sa >> k) as u128,
+        Op::Rotl => a.rotate_left(k),
+        Op::Rotr => a.rotate_right(k),
+        Op::Udiv => a.checked_div(b)?,
+        Op::Urem => a.checked_rem(b)?,
+        Op::Sdiv => sa.checked_div(sb)? as u128,
+        Op::Srem if sb == 0 => return None,
+        Op::Srem => sa.wrapping_rem(sb) as u128,
+        Op::Umin => a.min(b),
+        Op::Umax => a.max(b),
+        Op::Smin => sa.min(sb) as u128,
+        Op::Smax => sa.max(sb) as u128,
+        Op::UaddSat => a.saturating_add(b),
+        Op::SaddSat => sa.saturating_add(sb) as u128,
+        Op::UsubSat => a.saturating_sub(b),
+        Op::SsubSat => sa.saturating_sub(sb) as u128,
+        _ => panic!("no Rust answer for {op:?}"),
+    })
+}
+
+/// `func` at each profile, never refused, against `want` (Rust's own answer, `None` where LIR
+/// traps) on every case; the evaluator is held to the same answer first.
+fn check_wide(func: &Func<Global>, cases: &[Vec<u128>], want: impl Fn(&[u128]) -> Option<u128>, tally: &mut Tally) {
+    for args in cases {
+        assert_eq!(reference(func, args), want(args), "the evaluator against Rust on {args:x?}\n{}", blaze_lir::print(func.view()));
+    }
+    for profile in PROFILES {
+        let record = sota_record(func, profile).unwrap_or_else(|why| panic!("{profile:?}: refused: {why}\n{}", blaze_lir::print(func.view())));
+        let exec = placed_record(record);
+        for args in cases {
+            let Some(want) = want(args) else { continue };
+            for garbage in [0, u64::MAX, 0x5a5a_a5a5_0f0f_f0f0] {
+                let got = call(&exec, func, args, garbage);
+                assert_eq!(got, want, "{profile:?}: args {args:x?} (garbage {garbage:#x})\n{}", blaze_lir::print(func.view()));
+            }
+        }
+        tally.compared += 1;
+    }
+}
+
+/// Every binary integer operation at `i128` against Rust's own `i128`/`u128` on the edges, at
+/// both profiles, never refused: in place (`add`/`adc`, the logic ops, shifts by a constant),
+/// staged (`mul`, shifts and rotates by a register, minima and maxima, saturation) and by
+/// compiler_builtins' routine (the divisions, after LIR's traps).
+#[test]
+fn sota_i128_binary_operations_agree_with_rust() {
+    let ops = [
+        Op::Add,
+        Op::Sub,
+        Op::Mul,
+        Op::And,
+        Op::Or,
+        Op::Xor,
+        Op::Shl,
+        Op::Lshr,
+        Op::Ashr,
+        Op::Rotl,
+        Op::Rotr,
+        Op::Udiv,
+        Op::Sdiv,
+        Op::Urem,
+        Op::Srem,
+        Op::Umin,
+        Op::Umax,
+        Op::Smin,
+        Op::Smax,
+        Op::UaddSat,
+        Op::SaddSat,
+        Op::UsubSat,
+        Op::SsubSat,
+    ];
+    let values = wide_edges();
+    let cases = pairs(&values);
+    let mut tally = Tally::default();
+    for op in ops {
+        let func = one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[1]));
+        check_wide(&func, &cases, |a| rust_wide_binary(op, a[0], a[1]), &mut tally);
+        // By each constant (the in-place shifts; a narrow constant's zero high word for `mul`).
+        for &k in &values {
+            let func = one(&[Ty::I128], Ty::I128, |b, v| {
+                let c = b.iconst(Ty::I128, k);
+                b.binary(op, Flags::NONE, v[0], c)
+            });
+            let singles: Vec<Vec<u128>> = values.iter().map(|&a| vec![a]).collect();
+            check_wide(&func, &singles, |a| rust_wide_binary(op, a[0], k), &mut tally);
+        }
+    }
+    // A product of two zero-extended words (one `mul`), and of one (`mul` and `imul`).
+    for (wide_a, wide_b) in [(false, false), (true, false), (false, true)] {
+        let ty = |wide: bool| if wide { Ty::I128 } else { Ty::I64 };
+        let func = one(&[ty(wide_a), ty(wide_b)], Ty::I128, |b, v| {
+            let x = if wide_a { v[0] } else { b.convert(Op::Zext, Flags::NONE, Ty::I128, v[0]) };
+            let y = if wide_b { v[1] } else { b.convert(Op::Zext, Flags::NONE, Ty::I128, v[1]) };
+            b.binary(Op::Mul, Flags::NONE, x, y)
+        });
+        let narrow = |v: u128, wide: bool| if wide { v } else { v & u128::from(u64::MAX) };
+        let cases: Vec<Vec<u128>> = pairs(&values).into_iter().map(|c| vec![narrow(c[0], wide_a), narrow(c[1], wide_b)]).collect();
+        check_wide(&func, &cases, |a| Some(a[0].wrapping_mul(a[1])), &mut tally);
+    }
+    tally.report("sota i128 binary operations");
+}
+
+/// The unary operations, every comparison, `select`, the overflow pairs and the conversions
+/// at `i128`, against Rust's own, at both profiles, never refused.
+#[test]
+fn sota_i128_unary_comparisons_overflow_and_conversions_agree_with_rust() {
+    let values = wide_edges();
+    let singles: Vec<Vec<u128>> = values.iter().map(|&a| vec![a]).collect();
+    let cases = pairs(&values);
+    let mut tally = Tally::default();
+    for op in [Op::Neg, Op::Not, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap, Op::Bitrev, Op::Freeze] {
+        let func = one(&[Ty::I128], Ty::I128, |b, v| b.unary(op, Flags::NONE, v[0]));
+        let want = move |a: &[u128]| {
+            let a = a[0];
+            Some(match op {
+                Op::Neg => a.wrapping_neg(),
+                Op::Not => !a,
+                Op::Clz => u128::from(a.leading_zeros()),
+                Op::Ctz => u128::from(a.trailing_zeros()),
+                Op::Popcnt => u128::from(a.count_ones()),
+                Op::Bswap => a.swap_bytes(),
+                Op::Bitrev => a.reverse_bits(),
+                _ => a,
+            })
+        };
+        check_wide(&func, &singles, want, &mut tally);
+    }
+    for cond in IntCond::ALL {
+        let holds = move |a: u128, b: u128| {
+            let (sa, sb) = (a as i128, b as i128);
+            match cond {
+                IntCond::Eq => a == b,
+                IntCond::Ne => a != b,
+                IntCond::Ult => a < b,
+                IntCond::Ule => a <= b,
+                IntCond::Ugt => a > b,
+                IntCond::Uge => a >= b,
+                IntCond::Slt => sa < sb,
+                IntCond::Sle => sa <= sb,
+                IntCond::Sgt => sa > sb,
+                IntCond::Sge => sa >= sb,
+            }
+        };
+        let func = one(&[Ty::I128, Ty::I128], Ty::I1, |b, v| b.icmp(cond, v[0], v[1]));
+        check_wide(&func, &cases, |a| Some(u128::from(holds(a[0], a[1]))), &mut tally);
+        let func = one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| {
+            let c = b.icmp(cond, v[0], v[1]);
+            b.select(Flags::NONE, c, v[0], v[1])
+        });
+        check_wide(&func, &cases, |a| Some(if holds(a[0], a[1]) { a[0] } else { a[1] }), &mut tally);
+    }
+    for op in [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow] {
+        let answer = move |a: u128, b: u128| {
+            let (sa, sb) = (a as i128, b as i128);
+            let signed = |(value, flag): (i128, bool)| (value as u128, flag);
+            match op {
+                Op::UaddOverflow => a.overflowing_add(b),
+                Op::UsubOverflow => a.overflowing_sub(b),
+                Op::UmulOverflow => a.overflowing_mul(b),
+                Op::SaddOverflow => signed(sa.overflowing_add(sb)),
+                Op::SsubOverflow => signed(sa.overflowing_sub(sb)),
+                _ => signed(sa.overflowing_mul(sb)),
+            }
+        };
+        for k in 0..2u32 {
+            let ret = if k == 0 { Ty::I128 } else { Ty::I1 };
+            let func = one(&[Ty::I128, Ty::I128], ret, |b, v| {
+                let pair = b.overflow(op, v[0], v[1]);
+                b.project(pair, k)
+            });
+            check_wide(
+                &func,
+                &cases,
+                |a| {
+                    let (value, flag) = answer(a[0], a[1]);
+                    Some(if k == 0 { value } else { u128::from(flag) })
+                },
+                &mut tally,
+            );
+        }
+    }
+    // To and from each narrower width; the high word read as a view (`trunc(lshr(x, 64))`).
+    for narrow in [Ty::I1, Ty::I8, Ty::I32, Ty::I64] {
+        let bits = narrow.bits(64);
+        let m = u128::from(mask(bits));
+        let narrows: Vec<Vec<u128>> = values.iter().map(|&a| vec![a & m]).collect();
+        let sign = move |a: u128| if bits < 128 && a >> (bits - 1) & 1 == 1 { a | !m } else { a };
+        let func = one(&[narrow], Ty::I128, |b, v| b.convert(Op::Zext, Flags::NONE, Ty::I128, v[0]));
+        check_wide(&func, &narrows, |a| Some(a[0]), &mut tally);
+        let func = one(&[narrow], Ty::I128, |b, v| b.convert(Op::Sext, Flags::NONE, Ty::I128, v[0]));
+        check_wide(&func, &narrows, |a| Some(sign(a[0])), &mut tally);
+        let func = one(&[Ty::I128], narrow, |b, v| b.convert(Op::Trunc, Flags::NONE, narrow, v[0]));
+        check_wide(&func, &singles, |a| Some(a[0] & m), &mut tally);
+    }
+    let func = one(&[Ty::I128], Ty::I64, |b, v| {
+        let k = b.iconst(Ty::I128, 64);
+        let high = b.binary(Op::Lshr, Flags::NONE, v[0], k);
+        b.convert(Op::Trunc, Flags::NONE, Ty::I64, high)
+    });
+    check_wide(&func, &singles, |a| Some(a[0] >> 64), &mut tally);
+    tally.report("sota i128 unary, comparisons, overflow and conversions");
+}
+
+/// Float to `i128` and back, at `f64` and `f32`, against Rust's `as` (saturating, `NaN` to 0):
+/// compiler_builtins' `__fix*ti`/`__float*ti*` after the out-of-range values decided inline.
+#[test]
+fn sota_i128_float_conversions_agree_with_rust() {
+    let floats = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        -1.0,
+        -1.5,
+        1.5,
+        1e18,
+        -1e18,
+        1.8446744073709552e19,
+        3.0e38,
+        -3.0e38,
+        1.7014118346046923e38,
+        -1.7014118346046923e38,
+        3.402823669209385e38,
+        1e300,
+        -1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for profile in PROFILES {
+        for fty in [Ty::F64, Ty::F32] {
+            let double = fty == Ty::F64;
+            for op in [Op::FptoSi, Op::FptoUi] {
+                let func = one(&[fty], Ty::I128, |b, v| b.convert(op, Flags::NONE, Ty::I128, v[0]));
+                let exec = sota_exec(&func, profile);
+                for &x in &floats {
+                    let (got, want) = if double {
+                        // SAFETY: an emitted System V function of one `f64` (xmm0) returning an
+                        // `i128` in rax:rdx, mapped while `exec` lives.
+                        let f: extern "C" fn(f64) -> Words = unsafe { exec.as_fn() };
+                        (f(x), if op == Op::FptoSi { x as i128 as u128 } else { x as u128 })
+                    } else {
+                        // SAFETY: as above, of one `f32`.
+                        let f: extern "C" fn(f32) -> Words = unsafe { exec.as_fn() };
+                        let x = x as f32;
+                        (f(x), if op == Op::FptoSi { x as i128 as u128 } else { x as u128 })
+                    };
+                    let got = u128::from(got.0) | u128::from(got.1) << 64;
+                    assert_eq!(got, want, "{profile:?}: {op:?} {fty:?} of {x:e}");
+                }
+            }
+            for op in [Op::SitoFp, Op::UitoFp] {
+                let func = one(&[Ty::I128], fty, |b, v| b.convert(op, Flags::NONE, fty, v[0]));
+                let exec = sota_exec(&func, profile);
+                for a in wide_edges() {
+                    let (lo, hi) = (a as u64, (a >> 64) as u64);
+                    let (got, want) = if double {
+                        // SAFETY: an emitted System V function of one `i128` (rdi:rsi) returning
+                        // an `f64` in xmm0, mapped while `exec` lives.
+                        let f: extern "C" fn(u64, u64) -> f64 = unsafe { exec.as_fn() };
+                        (f(lo, hi).to_bits(), if op == Op::SitoFp { (a as i128 as f64).to_bits() } else { (a as f64).to_bits() })
+                    } else {
+                        // SAFETY: as above, returning an `f32`.
+                        let f: extern "C" fn(u64, u64) -> f32 = unsafe { exec.as_fn() };
+                        let got = u64::from(f(lo, hi).to_bits());
+                        (got, u64::from(if op == Op::SitoFp { (a as i128 as f32).to_bits() } else { (a as f32).to_bits() }))
+                    };
+                    assert_eq!(got, want, "{profile:?}: {op:?} {fty:?} of {a:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// System V's `i128` passing: in two integer registers in a row (here after one, so not
+/// aligned to a pair), back in `rax:rdx`, and into and out of a call (`blaze_test_wide`), with
+/// values live across it. At both profiles, never refused, against Rust.
+#[test]
+fn sota_i128_parameters_calls_and_returns_are_the_psabis() {
+    // `f(a: i64, b: i128, c: i64, d: i128) -> i128 = wide(c, b, a) + d`: `b` in rsi:rdx, `d` in
+    // r8:r9; the callee's `i128` argument in rsi:rdx, `a`, `d` live across the call.
+    let func = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let params = [Param::of(Ty::I64), Param::of(Ty::I128), Param::of(Ty::I64), Param::of(Ty::I128)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I128)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let v: Vec<Value> = params.iter().map(|p| b.param(p.ty)).collect();
+        let callee = b.reference(RefKind::Func, 4);
+        let csig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I128), Param::of(Ty::I64)], &[Param::of(Ty::I128)]);
+        let back = b.call(Flags::NONE, callee, csig, &[v[2], v[1], v[0]]);
+        let sum = b.binary(Op::Add, Flags::NONE, back, v[3]);
+        let wide_a = b.convert(Op::Zext, Flags::NONE, Ty::I128, v[0]);
+        let out = b.binary(Op::Xor, Flags::NONE, sum, wide_a);
+        b.ret(&[out]);
+        b.finish_checked().expect("builds")
+    };
+    let values = wide_edges();
+    for profile in PROFILES {
+        let exec = sota_exec(&func, profile);
+        // SAFETY: an emitted System V function of an `i64`, an `i128`, an `i64` and an `i128`
+        // (rdi, rsi:rdx, rcx, r8:r9) returning an `i128` in rax:rdx, mapped while it lives.
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> Words = unsafe { exec.as_fn() };
+        for &x in &values {
+            for &y in &values {
+                let (a, c) = (x as u64, (y >> 32) as u64);
+                let (bw, d) = (y, x.rotate_left(17));
+                let Words(lo, hi) = f(a, bw as u64, (bw >> 64) as u64, c, d as u64, (d >> 64) as u64);
+                let got = u128::from(lo) | u128::from(hi) << 64;
+                let back = crate::pass_x64_run_tests::blaze_test_wide(c, bw as u64, (bw >> 64) as u64, a);
+                let want = (u128::from(back.0) | u128::from(back.1) << 64).wrapping_add(d) ^ u128::from(a);
+                assert_eq!(got, want, "{profile:?}: of {a:#x}, {bw:#x}, {c:#x}, {d:#x}");
+            }
+        }
+    }
+}
+
+/// `blaze_test_many`'s parameters (pass_x64_run_tests.rs): six `i64`s, an `i128`, an `i8`
+/// marked `sext`, an `i64` and nine `f64`s; past System V's registers from the `i128` on.
+fn many_params() -> Vec<Param> {
+    let mut params = vec![Param::of(Ty::I64); 6];
+    params.push(Param::of(Ty::I128));
+    params.push(Param { ext: blaze_lir::func::Ext::Sext, ..Param::of(Ty::I8) });
+    params.push(Param::of(Ty::I64));
+    params.extend([Param::of(Ty::F64); 9]);
+    params
+}
+
+/// The type of a function of [`many_params`] as Rust calls it: the `i128` as its two words
+/// (stacked at offset 0, 16-aligned, as two `u64`s are), the `i8` as its whole eightbyte.
+type Many = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> u64;
+
+/// Stacked parameters and arguments (psABI 3.2.3): a function of more parameters than System
+/// V's registers hold reads the rest from its caller's argument area (an `i128` whole at a
+/// 16-aligned offset, a narrow one cleared past its width, the ninth `f64`); a function calling
+/// one stores them in its own (a narrow `sext` one extended), with values live across the call.
+/// Each at both profiles, never refused, against Rust's own function of the same signature.
+#[test]
+fn sota_stacked_parameters_and_arguments_are_the_psabis() {
+    // The callee: `blaze_test_many`'s fold, made by the tier.
+    let callee = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let params = many_params();
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let v: Vec<Value> = params.iter().map(|p| b.param(p.ty)).collect();
+        let mut words: Vec<Value> = v[..6].to_vec();
+        words.push(b.convert(Op::Trunc, Flags::NONE, Ty::I64, v[6]));
+        let k = b.iconst(Ty::I128, 64);
+        let high = b.binary(Op::Lshr, Flags::NONE, v[6], k);
+        words.push(b.convert(Op::Trunc, Flags::NONE, Ty::I64, high));
+        let int = b.convert(Op::Sext, Flags::NONE, Ty::I32, v[7]);
+        words.push(b.convert(Op::Zext, Flags::NONE, Ty::I64, int));
+        words.push(v[8]);
+        for &f in &v[9..] {
+            words.push(b.convert(Op::Bitcast, Flags::NONE, Ty::I64, f));
+        }
+        let mut acc = b.iconst(Ty::I64, 0);
+        for w in words {
+            let turn = b.iconst(Ty::I64, 7);
+            acc = b.binary(Op::Rotl, Flags::NONE, acc, turn);
+            acc = b.binary(Op::Xor, Flags::NONE, acc, w);
+        }
+        b.ret(&[acc]);
+        b.finish_checked().expect("builds")
+    };
+    // The caller: `f(a, b) = blaze_test_many(..from a and b..) ^ a ^ b`.
+    let caller = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+        let mut args = Vec::new();
+        for k in 0..6u128 {
+            let c = b.iconst(Ty::I64, k * 0x0101_0101_0101_0101);
+            args.push(b.binary(if k % 2 == 0 { Op::Xor } else { Op::Add }, Flags::NONE, if k < 3 { x } else { y }, c));
+        }
+        let (wx, wy) = (b.convert(Op::Zext, Flags::NONE, Ty::I128, x), b.convert(Op::Zext, Flags::NONE, Ty::I128, y));
+        let k = b.iconst(Ty::I128, 64);
+        let high = b.binary(Op::Shl, Flags::NONE, wy, k);
+        args.push(b.binary(Op::Or, Flags::NONE, wx, high));
+        args.push(b.convert(Op::Trunc, Flags::NONE, Ty::I8, x));
+        args.push(b.binary(Op::Sub, Flags::NONE, y, x));
+        for k in 0..9u128 {
+            let c = b.iconst(Ty::I64, k * 0x1111_1111_1111_1111);
+            let w = b.binary(Op::Xor, Flags::NONE, x, c);
+            args.push(b.convert(Op::Bitcast, Flags::NONE, Ty::F64, w));
+        }
+        let callee = b.reference(RefKind::Func, 5);
+        let csig = b.sig(Conv::C, Variadic::No, &many_params(), &[Param::of(Ty::I64)]);
+        let back = b.call(Flags::NONE, callee, csig, &args);
+        let back = b.binary(Op::Xor, Flags::NONE, back, x);
+        let back = b.binary(Op::Xor, Flags::NONE, back, y);
+        b.ret(&[back]);
+        b.finish_checked().expect("builds")
+    };
+    let many = crate::pass_x64_run_tests::blaze_test_many;
+    let float = |x: u64, k: u64| f64::from_bits(x ^ k.wrapping_mul(0x1111_1111_1111_1111));
+    let values: Vec<u64> = edges(64).into_iter().map(|it| it as u64).chain([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3280]).collect();
+    for profile in PROFILES {
+        let (e_callee, e_caller) = (sota_exec(&callee, profile), sota_exec(&caller, profile));
+        // SAFETY: `e_callee` an emitted System V function of `many_params` (`Many` its words as
+        // Rust passes them), `e_caller` of two integers returning one, mapped while they live.
+        let (f_callee, f_caller): (Many, extern "C" fn(u64, u64) -> u64) = unsafe { (e_callee.as_fn(), e_caller.as_fn()) };
+        for &x in &values {
+            for &y in &values {
+                let narrow = x | 0xa5a5_a5a5_a5a5_a500;
+                let sext = u64::from(x as i8 as i32 as u32);
+                let fs: Vec<f64> = (0..9).map(|k| float(y, k)).collect();
+                let got = f_callee(x, y, !x, x ^ y, 1, 2, y, x, narrow, x.wrapping_add(y), fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8]);
+                let want = many(x, y, !x, x ^ y, 1, 2, y, x, sext, x.wrapping_add(y), fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8]);
+                assert_eq!(got, want, "{profile:?}: stacked parameters of {x:#x}, {y:#x}");
+                let words: Vec<u64> = (0..6u64)
+                    .map(|k| {
+                        let (v, c) = (if k < 3 { x } else { y }, k.wrapping_mul(0x0101_0101_0101_0101));
+                        if k % 2 == 0 { v ^ c } else { v.wrapping_add(c) }
+                    })
+                    .collect();
+                let fs: Vec<f64> = (0..9).map(|k| float(x, k)).collect();
+                let want = many(words[0], words[1], words[2], words[3], words[4], words[5], x, y, sext, y.wrapping_sub(x), fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8])
+                    ^ x
+                    ^ y;
+                assert_eq!(f_caller(x, y), want, "{profile:?}: stacked arguments of {x:#x}, {y:#x}");
+            }
+        }
+    }
+}
+
+/// A variadic C call (psABI 3.5.7): `snprintf(buf, 32, "%.3f|%ld", x, n)` reads its `double`
+/// from `xmm0` only when `al` says a vector register holds one. At both profiles, never
+/// refused, against Rust's formatting of the same.
+#[test]
+fn sota_variadic_calls_say_their_vector_registers() {
+    let func = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let (x, n) = (b.param(Ty::I64), b.param(Ty::I64));
+        let (format_slot, buf_slot) = (b.slot(16, 3, SlotKind::Temp), b.slot(32, 3, SlotKind::Temp));
+        let (format, buf) = (b.slot_addr(format_slot), b.slot_addr(buf_slot));
+        let mut text = [0u8; 16];
+        text[..9].copy_from_slice(b"%.3f|%ld\0");
+        for (k, word) in text.chunks(8).enumerate() {
+            let w = b.iconst(Ty::I64, u128::from(u64::from_le_bytes(word.try_into().expect("8 bytes"))));
+            b.store(Flags::NONE, w, format, 8 * k as i32, MemAttrs::aligned(3));
+        }
+        let zero = b.iconst(Ty::I64, 0);
+        for k in 0..4 {
+            b.store(Flags::NONE, zero, buf, 8 * k, MemAttrs::aligned(3));
+        }
+        let len = b.iconst(Ty::I64, 32);
+        let float = b.convert(Op::Bitcast, Flags::NONE, Ty::F64, x);
+        let callee = b.reference(RefKind::Func, 6);
+        let csig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+        b.call(Flags::NONE, callee, csig, &[buf, len, format, float, n]);
+        let first = b.load(Ty::I64, Flags::NONE, buf, 0, MemAttrs::aligned(3));
+        b.ret(&[first]);
+        b.finish_checked().expect("builds")
+    };
+    for profile in PROFILES {
+        let exec = sota_exec(&func, profile);
+        // SAFETY: an emitted System V function of two integers returning one, mapped while
+        // `exec` lives.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+        for (x, n) in [(3.14159f64, 7i64), (-2.71828, -12), (100.0, 0), (0.0627, 123_456)] {
+            let mut text = format!("{x:.3}|{n}").into_bytes();
+            text.resize(8, 0);
+            let want = u64::from_le_bytes(text[..8].try_into().expect("8 bytes"));
+            assert_eq!(f(x.to_bits(), n as u64), want, "{profile:?}: snprintf of {x}, {n}");
+        }
+    }
+}
+
+/// core's `hint::spin_loop` (`llvm.x86.sse2.pause`) is `pause` (`F3 90`), at both profiles.
+#[test]
+fn sota_spin_loop_hint_is_pause() {
+    let func = {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let void = b.sig(Conv::C, Variadic::No, &[], &[]);
+        let pause = b.intrinsic("llvm.x86.sse2.pause", void);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        b.target_intrinsic(pause, &[]);
+        let one = b.iconst(Ty::I64, 1);
+        let r = b.binary(Op::Add, Flags::NONE, x, one);
+        b.ret(&[r]);
+        b.finish_checked().expect("builds")
+    };
+    for profile in PROFILES {
+        let record = sota_record(&func, profile).unwrap_or_else(|why| panic!("{profile:?}: refused: {why}"));
+        assert!(record.code.as_slice().windows(2).any(|w| w == [0xf3, 0x90]), "{profile:?}: no `pause` in the code");
+        let exec = placed_record(record);
+        assert_eq!(call(&exec, &func, &[41], 0), 42, "{profile:?}");
+    }
+}
+
+/// The `i128` divisions LIR traps: by zero (each of the four) and `sdiv MIN / -1`.
+const WIDE_TRAPS: [(&str, Op, u128, u128); 5] = [
+    ("udiv by zero", Op::Udiv, 7, 0),
+    ("urem by zero", Op::Urem, 7, 0),
+    ("sdiv by zero", Op::Sdiv, 7, 0),
+    ("srem by zero", Op::Srem, i128::MIN as u128, 0),
+    ("sdiv MIN by -1", Op::Sdiv, i128::MIN as u128, u128::MAX),
+];
+const WIDE_TRAP_CHILD: &str = "BLAZE_SOTA_I128_TRAP_CHILD";
+
+/// Each trapping `i128` division stops its process on its trap (`ud1`, SIGILL) at both
+/// profiles, where the evaluator traps too: each run in a child of this test binary.
+#[test]
+fn sota_i128_divisions_trap_as_lir_says() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let func_of = |op: Op| one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[1]));
+    if let Ok(which) = std::env::var(WIDE_TRAP_CHILD) {
+        let (name, profile) = which.split_once('@').expect("the child's case");
+        let &(_, op, a, b) = WIDE_TRAPS.iter().find(|t| t.0 == name).expect("a known case");
+        let profile = if profile == "Fast" { Profile::Fast } else { Profile::Hot };
+        let func = func_of(op);
+        let exec = placed_record(sota_record(&func, profile).expect("the Sota tier makes it"));
+        call(&exec, &func, &[a, b], 0);
+        panic!("{which} returned instead of trapping");
+    }
+    let exe = std::env::current_exe().expect("the test binary's path");
+    for (name, op, a, b) in WIDE_TRAPS {
+        let func = func_of(op);
+        let reference = eval::run_in(func.view(), &[Val::Int(a), Val::Int(b)], FUEL, Global).expect("the evaluator runs it");
+        assert!(matches!(reference, Outcome::Trapped(_)), "{name}: the evaluator says {reference:?}");
+        for profile in PROFILES {
+            let mut child = Command::new(&exe)
+                .args(["--exact", "sota_x64_run_tests::sota_i128_divisions_trap_as_lir_says", "--test-threads=1"])
+                .env(WIDE_TRAP_CHILD, format!("{name}@{profile:?}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("the child starts");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("the child is waited on") {
+                    break status;
+                }
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    panic!("{name} at {profile:?}: the child ran past its deadline");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(status.signal(), Some(4), "{name} at {profile:?}: the child ended {status:?}, not by SIGILL");
+        }
+    }
+}
+
+/// An `adc`'s code in `record` made an `add` (`REX.W 11 /r` to `REX.W 01 /r`): the planted bug.
+fn adc_as_add(record: &mut CodeRecord<'_>) -> bool {
+    let code = record.code.as_mut_slice();
+    for at in 0..code.len().saturating_sub(2) {
+        if matches!(code[at], 0x48 | 0x49 | 0x4c | 0x4d) && code[at + 1] == 0x11 && code[at + 2] >= 0xc0 {
+            code[at + 1] = 0x01;
+            return true;
+        }
+    }
+    false
+}
+
+/// The control of the `i128` checks: an `i128` `add` whose high word's `adc` is planted an
+/// `add` loses the carry of `u64::MAX + 1`, which the same comparison catches.
+#[test]
+fn the_oracle_catches_an_i128_carry_dropped() {
+    let func = one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| b.binary(Op::Add, Flags::NONE, v[0], v[1]));
+    let cases = vec![vec![u128::from(u64::MAX), 1], vec![5, 7]];
+    for profile in PROFILES {
+        let clean = sota_record(&func, profile).expect("the Sota tier makes an i128 add");
+        agrees_on(&placed_record(clean), &func, &cases).expect("the clean code agrees");
+        let mut planted = sota_record(&func, profile).expect("the Sota tier makes an i128 add");
+        assert!(adc_as_add(&mut planted), "{profile:?}: the code holds an `adc r64, r64`");
+        let caught = agrees_on(&placed_record(planted), &func, &cases).expect_err("the planted `add` is caught");
+        assert!(caught.contains("the evaluator 0x10000000000000000"), "{caught}");
+    }
+    println!("sota control: an i128 add's carry dropped is caught at both profiles");
+}
+
+/// foldhash's and ahash's folded multiply, `(a as u128 * b as u128)` and the xor of its words:
+/// one `mul` at each profile (`Fast`: the zero-extended operands' one product and the words as
+/// views; `Hot`: the mid-end's `mul` and `umulhi` fused, `MulWide`), no call, no `imul`. The
+/// code is printed for a disassembler.
+#[test]
+fn sota_folded_multiply_is_one_mul() {
+    let func = one(&[Ty::I64, Ty::I64], Ty::I64, |b, v| {
+        let (x, y) = (b.convert(Op::Zext, Flags::NONE, Ty::I128, v[0]), b.convert(Op::Zext, Flags::NONE, Ty::I128, v[1]));
+        let full = b.binary(Op::Mul, Flags::NONE, x, y);
+        let low = b.convert(Op::Trunc, Flags::NONE, Ty::I64, full);
+        let k = b.iconst(Ty::I128, 64);
+        let shifted = b.binary(Op::Lshr, Flags::NONE, full, k);
+        let high = b.convert(Op::Trunc, Flags::NONE, Ty::I64, shifted);
+        b.binary(Op::Xor, Flags::NONE, low, high)
+    });
+    let values: Vec<u128> = edges(64).into_iter().chain([0x9E37_79B9_7F4A_7C15, 0x243F_6A88_85A3_08D3]).collect();
+    let cases = pairs(&values);
+    for profile in PROFILES {
+        let record = sota_record(&func, profile).expect("the Sota tier makes the folded multiply");
+        let code = record.code.as_slice().to_vec();
+        let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
+        println!("folded multiply at {profile:?}: {} bytes: {hex}", code.len());
+        assert!(record.sites.is_empty(), "{profile:?}: the folded multiply calls nothing");
+        // `REX.W F7 /4` (`mul r64`), and no `REX.W 0F AF` (`imul r64, r/m64`).
+        let muls = code.windows(3).filter(|w| matches!(w[0], 0x48 | 0x49) && w[1] == 0xf7 && w[2] & 0xf8 == 0xe0).count();
+        let imuls = code.windows(3).filter(|w| w[0] & 0xf0 == 0x40 && w[1] == 0x0f && w[2] == 0xaf).count();
+        assert_eq!((muls, imuls), (1, 0), "{profile:?}: one `mul` and no `imul` in {hex}\n{}", hot_form_answer(func.view(), &[Val::Int(1), Val::Int(2)]));
+        let exec = placed_record(record);
+        let want = |a: &[u128]| {
+            let p = a[0] * a[1];
+            Some((p as u64 ^ (p >> 64) as u64) as u128)
+        };
+        for args in &cases {
+            assert_eq!(Some(call(&exec, &func, args, 0)), want(args), "{profile:?}: of {args:x?}");
+        }
+    }
 }

@@ -156,3 +156,9 @@ Format for new entries:
 - **Kind**: `stricter`
 - **Friction / Bug**: a crate's names task reads its files' `Surface`s (item-relative), so a blank line above a call moves no cell it reads. A proc macro that asks its call site's line now also reads its file's bytes (`ExpandCx::read_written_file`, a data read of the file), so it is asked again; `line!()`/`column!()` in eager input (`concat!(line!())`) still records only a `Line`/`Column` read of the expansion, which nothing asks again until something else re-solves the crate: its answer stays stale across such an edit.
 - **Request**: the eager `Line`/`Column` reads take the same file-bytes read (`Recorder::place` asking `read_written_file`, one home for "an answer counted from the file's text"), with a test that adds a line above `concat!(line!())` and sees the crate solved again.
+### 2026-12-02 — An emitter reads an operand from the raw `data` column of the wrong layout
+
+- **Area**: `crates/blaze-emit/src/sota/x86_64.rs` (and the other Sota emitters reading `view.data`/`view.extra` raw)
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: A unary op's `data` word is its operand; a binary op's is where its operands are in `extra`. The x86-64 Sota tier's i128 classification read an overflow op's operand type from `data`, so an `i8` `uadd_overflow` was made as an `i128` one whenever that index named an `i128` value: a miscompile only a random program found (blaze-emit `sim-kept.tapes`). blaze-lir already has the typed reader, `View::operands(inst)`, which the Reference tiers use and the Sota emitters bypass.
+- **Request**: A lint refuses `view.data`/`view.extra` indexing outside blaze-lir's own layout code, so an emitter reads operands through `View::operands` (whose accessors are per layout), never by hand.

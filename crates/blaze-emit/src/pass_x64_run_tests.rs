@@ -43,6 +43,11 @@ unsafe extern "C" {
     fn __floatuntidf(a: u128) -> f64;
     fn __fixdfti(a: f64) -> i128;
     fn __fixunsdfti(a: f64) -> u128;
+    fn __floattisf(a: i128) -> f32;
+    fn __floatuntisf(a: u128) -> f32;
+    fn __fixsfti(a: f32) -> i128;
+    fn __fixunssfti(a: f32) -> u128;
+    fn snprintf(buf: *mut u8, len: usize, format: *const u8, ...) -> i32;
 }
 
 /// Two integers back, in `rax` then `rdx` (psABI 3.2.3).
@@ -79,10 +84,56 @@ pub(crate) extern "C" fn blaze_test_whole(a: u64) -> u64 {
     a
 }
 
+/// A test callee of `(c: i64, b: i128, a: i64) -> i128` as System V passes it (`b` in rsi:rdx,
+/// the return in rax:rdx), each word of each argument in its answer.
+pub(crate) extern "C" fn blaze_test_wide(c: u64, b_lo: u64, b_hi: u64, a: u64) -> TwoInts {
+    let b = u128::from(b_lo) | u128::from(b_hi) << 64;
+    let r = b.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u128::from(c) << 70 ^ u128::from(a.rotate_left(5));
+    TwoInts(r as u64, (r >> 64) as u64)
+}
+
+/// A test callee of more arguments than System V's registers hold: six integers, an `i128`
+/// (stacked whole, at offset 0, as two words), a narrow integer marked `sext` (its eightbyte
+/// read, its low 32 bits what the callee may assume), an integer, and nine `f64`s (the ninth
+/// stacked). Each word folded in by rotate-and-xor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) extern "C" fn blaze_test_many(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    lo: u64,
+    hi: u64,
+    narrow: u64,
+    a6: u64,
+    f0: f64,
+    f1: f64,
+    f2: f64,
+    f3: f64,
+    f4: f64,
+    f5: f64,
+    f6: f64,
+    f7: f64,
+    f8: f64,
+) -> u64 {
+    let words = [a0, a1, a2, a3, a4, a5, lo, hi, u64::from(narrow as u32), a6];
+    let floats = [f0, f1, f2, f3, f4, f5, f6, f7, f8];
+    words.into_iter().chain(floats.map(f64::to_bits)).fold(0u64, |acc, w| acc.rotate_left(7) ^ w)
+}
+
 /// The routines a test function may call, by C name, with their addresses.
-fn routines() -> [(&'static str, u64); 20] {
+fn routines() -> [(&'static str, u64); 27] {
     [
+        ("blaze_test_many", blaze_test_many as usize as u64),
+        ("snprintf", snprintf as usize as u64),
         ("blaze_test_whole", blaze_test_whole as usize as u64),
+        ("blaze_test_wide", blaze_test_wide as usize as u64),
+        ("__floattisf", __floattisf as usize as u64),
+        ("__floatuntisf", __floatuntisf as usize as u64),
+        ("__fixsfti", __fixsfti as usize as u64),
+        ("__fixunssfti", __fixunssfti as usize as u64),
         ("blaze_test_two_ints", blaze_test_two_ints as usize as u64),
         ("blaze_test_two_floats", blaze_test_two_floats as usize as u64),
         ("blaze_test_int_float", blaze_test_int_float as usize as u64),

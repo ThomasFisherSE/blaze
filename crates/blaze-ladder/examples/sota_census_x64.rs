@@ -38,7 +38,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use blaze_code::record::Symbol;
-use blaze_emit::{Isa, Machine, Os, RecordEmitError, RoutinePlaces, SotaRecordAbiOpts, emit_record_measured, emit_sota_x64_record};
+use blaze_emit::{Isa, Machine, Named, Names, Os, Outside, RecordEmitError, RoutinePlaces, SotaRecordAbiOpts, emit_record_measured, emit_sota_x64_record};
+use blaze_lir::legalize::SoftFloat;
 use blaze_ladder::code_records::{Builder, Callee, InstanceNames, LirSeen, MemoryStore, RecordRun, SeenInstance, Settings};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, RunError, SurveyCounts, census_records_new};
@@ -287,6 +288,38 @@ impl Column {
     }
 }
 
+/// A body's names with every soft-float routine bound after its own function references, as
+/// a run binds the ones compiler_builtins gives (front2/builtins_shim.rs `Bound::bind` appends
+/// them to `funcs`): so a body's `f128` operation is counted by what the tier makes of it, not
+/// refused for want of a routine the census never looked up.
+struct WithRoutines<'n> {
+    names: &'n InstanceNames<'n>,
+    first: u32,
+}
+
+impl WithRoutines<'_> {
+    fn places(&self) -> RoutinePlaces {
+        let mut places = RoutinePlaces::NONE;
+        for (k, r) in (0u32..).zip(SoftFloat::ALL) {
+            places.bind(r, self.first + k);
+        }
+        places
+    }
+}
+
+impl Names for WithRoutines<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::Func(place) if place >= self.first => SoftFloat::ALL.get((place - self.first) as usize).map(|r| Named::C(r.symbol())),
+            _ => self.names.name(of),
+        }
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        self.places()
+    }
+}
+
 fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     let args: Vec<String> = std::env::args().collect();
     let [_, folder, package, edition, shelf] = args.as_slice() else {
@@ -352,15 +385,17 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     ];
     for body in bodies.iter() {
         let callees = body.callees();
-        let names = InstanceNames { funcs: &callees, statics: &body.statics, c_statics: &[], vtables: &body.vtables, tls: &body.tls };
+        let own = InstanceNames { funcs: &callees, statics: &body.statics, c_statics: &[], vtables: &body.vtables, tls: &body.tls };
+        let names = WithRoutines { names: &own, first: u32::try_from(callees.len()).expect("a body's callees fit a u32") };
+        let places = names.places();
         for (k, column) in columns.iter_mut().enumerate() {
             let _ = PHASES.take();
             let from = Instant::now();
             let made = blaze_trace::with_thread_sink(&PHASES, || catch_unwind(AssertUnwindSafe(|| match k {
-                0 => emit_record_measured(body.func.verified(), &names, &RoutinePlaces::NONE, isa, &[], alloc).map(|(_, insts, _)| u64::from(insts)),
-                1 => emit_sota_x64_record(body.func.verified(), &names, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine_fast(machine), &[], alloc)
+                0 => emit_record_measured(body.func.verified(), &names, &places, isa, &[], alloc).map(|(_, insts, _)| u64::from(insts)),
+                1 => emit_sota_x64_record(body.func.verified(), &names, &places, SotaRecordAbiOpts::for_machine_fast(machine), &[], alloc)
                     .map(|(_, insts, _, _)| u64::from(insts)),
-                _ => emit_sota_x64_record(body.func.verified(), &names, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine(machine), &[], alloc)
+                _ => emit_sota_x64_record(body.func.verified(), &names, &places, SotaRecordAbiOpts::for_machine(machine), &[], alloc)
                     .map(|(_, insts, _, _)| u64::from(insts)),
             })));
             let ns = from.elapsed().as_nanos() as u64;

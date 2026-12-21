@@ -225,6 +225,14 @@ enum X64Fusion {
     CmpSelect { cond: IntCond, a: u32, b: u32, op_ty: Ty },
     /// Contractible `fadd(acc, fmul(a, b))` -> FMA3 `vfmadd231{sd,ss,pd,ps}` / `vfmadd213`!
     Fma { a: u32, b: u32, acc: u32 },
+    /// A `trunc` to `i64` that is a view of an `i128`'s low or high half: not made, its
+    /// location the half's (set once the allocator has placed `src`).
+    HalfOf { src: u32, hi: bool },
+    /// At the first of a 64-bit `mul` (`lo`) and `umulhi` (`hi`) of the same operands: one
+    /// `mul` writes `rdx:rax`, each moved to its value's location.
+    MulWide { lo: u32, hi: u32 },
+    /// At the second of those two: made by `first`'s `mul`, its location taken there.
+    MadeBy { first: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +241,8 @@ struct ActiveX64 {
     reg: XReg,
     inst: usize,
     weight: u32,
+    /// The high half of an `i128` (its location in `loc_hi`).
+    hi: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -311,15 +321,113 @@ fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     }
 }
 
+/// An `i128` constant's bits: an `iconst`'s one word sign-extended (as pass_x64/wide.rs reads
+/// it), an `iconst_wide`'s four words, lowest first.
+fn extract_const_u128(view: &View<'_>, inst: usize) -> Option<u128> {
+    if ty_at(view.tys, inst) != Ty::I128 {
+        return None;
+    }
+    match view.op(inst) {
+        Op::Iconst => Some(i128::from(at_u32(view.data, inst).cast_signed()).cast_unsigned()),
+        Op::IconstWide => {
+            let at = to_idx(at_u32(view.data, inst));
+            Some((0..4).fold(0u128, |acc, k| acc | (u128::from(at_u32(view.extra, at + k)) << (32 * k))))
+        }
+        _ => None,
+    }
+}
+
+/// Where one 64-bit half of an `i128` (or a narrow value read as a low half) is, as a source:
+/// its allocated location, or the bits a constant or a `zext`'s high half holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum X64Half {
+    Loc(X64Loc),
+    Imm(u64),
+}
+
+/// What an `i128` operation needs of the registers. The tier keeps an `i128` as two 64-bit
+/// halves, each allocated as an integer of its own (`loc_of` the low, `loc_hi` the high).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum X64Wide {
+    /// Done in `r10`/`r11` alone, each half read from and written to where it is.
+    InPlace,
+    /// Its operands staged into fixed registers (`rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`,
+    /// `r9`) by a parallel move, computed there and moved out: no value lives in one of those
+    /// across it (the allocator's `clobber_pos`).
+    Staged,
+    /// A call of a compiler_builtins routine (`__udivti3` and kin, `__floattidf` and kin):
+    /// staged as [`X64Wide::Staged`], a call position (`call_pos`).
+    Routine,
+}
+
+/// How the tier makes `inst` when it makes or reads an `i128`, or `None` for an instruction
+/// of no `i128` (or one the general arms take: a parameter, a call, a `project`, a
+/// terminator). `check_x64_subset` admits exactly the instructions this names.
+fn x64_wide_kind(view: &View<'_>, inst: usize) -> Option<X64Wide> {
+    let op = view.op(inst);
+    let ty = ty_at(view.tys, inst);
+    // A unary op's operand is its `data`; a binary op's `data` is where its operands are in
+    // `extra`.
+    let first = || ty_at(view.tys, to_idx(at_u32(view.data, inst)));
+    let wide_operand = || {
+        let at = to_idx(at_u32(view.data, inst));
+        match op {
+            Op::Icmp => ty_at(view.tys, to_idx(at_u32(view.extra, at + 1))) == Ty::I128,
+            Op::Store => ty_at(view.tys, to_idx(at_u32(view.extra, at))) == Ty::I128,
+            _ if is_x64_overflow_op(op) => ty_at(view.tys, to_idx(at_u32(view.extra, at))) == Ty::I128,
+            _ => false,
+        }
+    };
+    if ty == Ty::I128 {
+        return match op {
+            Op::Iconst | Op::IconstWide | Op::Uninit | Op::Freeze | Op::Zext | Op::Sext | Op::Not | Op::Neg | Op::Add | Op::Sub
+            | Op::And | Op::Or | Op::Xor | Op::Select | Op::Load => Some(X64Wide::InPlace),
+            Op::Shl | Op::Lshr | Op::Ashr => {
+                let amount = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1));
+                Some(if extract_const_u128(view, amount).is_some() { X64Wide::InPlace } else { X64Wide::Staged })
+            }
+            Op::Mul | Op::Rotl | Op::Rotr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddSat | Op::SaddSat | Op::UsubSat
+            | Op::SsubSat | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => Some(X64Wide::Staged),
+            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::FptoSi | Op::FptoUi => Some(X64Wide::Routine),
+            _ => None,
+        };
+    }
+    match op {
+        Op::Trunc if first() == Ty::I128 => Some(X64Wide::InPlace),
+        Op::Icmp | Op::Store if wide_operand() => Some(X64Wide::InPlace),
+        Op::SitoFp | Op::UitoFp if first() == Ty::I128 => Some(X64Wide::Routine),
+        _ if is_x64_overflow_op(op) && wide_operand() => Some(X64Wide::Staged),
+        _ => None,
+    }
+}
+
+/// The refusal of an operation on or of an `i128` the tier does not make, by its kind.
+fn x64_wide_refusal(op: Op) -> &'static str {
+    match op {
+        Op::Bitcast => "an x86-64 i128 bitcast",
+        Op::Umulhi | Op::Smulhi => "an x86-64 i128 high multiply",
+        Op::Switch => "an x86-64 switch on an i128",
+        Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg => "an x86-64 i128 atomic (not lock-free on the base set)",
+        Op::Zext | Op::Sext => "an x86-64 widening to i128 of other than an integer of at most 64 bits",
+        Op::FptoSi | Op::FptoUi | Op::SitoFp | Op::UitoFp => "an x86-64 i128 conversion of other than f32 or f64",
+        _ => "an x86-64 i128 operation of another kind",
+    }
+}
+
 fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<(), TierError> {
     let Some(rec) = view.sigs.get(sig_id.index()) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "missing signature" });
     };
-    if Conv::from_byte(rec.conv) != Some(Conv::C) || (rec.bits & blaze_lir::func::SigRec::VARIADIC != 0) {
-        return Err(TierError::Refused { tier: TIER, inst, what: "non-C/variadic x86-64 signature" });
+    // `extern "sysv64"` is the C convention here (Linux and macOS x86-64 are System V).
+    if !matches!(Conv::from_byte(rec.conv), Some(Conv::C | Conv::SysV64)) {
+        return Err(TierError::Refused { tier: TIER, inst, what: "a non-C x86-64 signature" });
+    }
+    // A variadic callee is called as any other, `al` its vector registers' count; a variadic
+    // function of its own reads its arguments by `va_start`, which the tier has not.
+    if inst.is_none() && rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+        return Err(TierError::Refused { tier: TIER, inst, what: "a variadic x86-64 function" });
     }
     let sig = view.sig(sig_id);
-    let (mut gpr_n, mut fp_n) = (0usize, 0usize);
     for (k, p) in sig.params.iter().enumerate() {
         if !matches!(ParamKind::from_byte(p.kind), Some(ParamKind::Value | ParamKind::Sret)) {
             return Err(TierError::Refused { tier: TIER, inst, what: "byval parameter on x86-64" });
@@ -329,28 +437,99 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
             return Err(TierError::Refused { tier: TIER, inst, what: "an x86-64 `sret` parameter not first or beside a return" });
         }
         let ty = Ty(p.ty);
-        if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
+        if !is_x64_value_ty(ty) {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 param type" });
         }
-        if is_fp_ty(ty).is_some() {
-            fp_n += 1;
-        } else {
-            gpr_n += 1;
-        }
-    }
-    if gpr_n > SYSV_ARG_GPR.len() || fp_n > SYSV_ARG_FP.len() {
-        return Err(TierError::Refused { tier: TIER, inst, what: "stacked x86-64 params (>6 GPR or >8 XMM)" });
     }
     if sig.rets.len() > 2 {
         return Err(TierError::Refused { tier: TIER, inst, what: "x86-64 return > 2 values" });
     }
     for r in sig.rets {
         let ty = Ty(r.ty);
-        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !is_supported_x64_scalar(ty) || ty == Ty::NONE {
+        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !is_x64_value_ty(ty) {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 return type" });
+        }
+        // An `i128` comes back in `rax:rdx` (psABI 3.2.3, class INTEGER twice): alone.
+        if ty == Ty::I128 && sig.rets.len() != 1 {
+            return Err(TierError::Refused { tier: TIER, inst, what: "an x86-64 i128 return beside another value" });
         }
     }
     Ok(())
+}
+
+/// A type the tier keeps in registers: a scalar of at most 64 bits, a float, a pointer, or an
+/// `i128` (two 64-bit halves).
+#[inline]
+fn is_x64_value_ty(ty: Ty) -> bool {
+    ty != Ty::NONE && (is_supported_x64_scalar(ty) || ty == Ty::I128)
+}
+
+/// Where System V passes one parameter (psABI 3.2.3, "Parameter Passing").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum X64Arg {
+    Gpr(XReg),
+    /// An `i128`: two consecutive integer registers, the low half first.
+    Gpr2(XReg, XReg),
+    Xmm(XReg),
+    /// An eightbyte of the argument area at this offset (from the caller's `rsp` at the call).
+    Stack(u32),
+    /// An `i128` in memory, 16-byte aligned (its alignment), when fewer than two integer
+    /// registers are left: whole, never split, and the registers stay for the parameters after.
+    Stack2(u32),
+}
+
+/// A call's signature, where its arguments start in `extra`, and how many there are (a
+/// variadic callee's past its signature's parameters too); an `invoke`'s two blocks come before
+/// its arguments.
+fn x64_call_args(view: &View<'_>, inst: usize) -> (SigId, usize, usize) {
+    let at = to_idx(at_u32(view.data, inst));
+    let args_at = if matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) { at + 5 } else { at + 3 };
+    (SigId(at_u32(view.extra, at + 1)), args_at, to_idx(at_u32(view.extra, args_at - 1)))
+}
+
+/// The bytes of a call's argument area (System V's stacked arguments), 0 when every argument
+/// is in a register.
+fn x64_call_stack_bytes(view: &View<'_>, inst: usize) -> u32 {
+    let (_, args_at, argc) = x64_call_args(view, inst);
+    let mut sysv = SysvArgs::default();
+    for k in 0..argc {
+        sysv.next(ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k))));
+    }
+    sysv.stack
+}
+
+/// System V's classification of a signature's parameters in order: each takes the next free
+/// register of its class or the next place in the argument area.
+#[derive(Default)]
+struct SysvArgs {
+    gpr: usize,
+    fp: usize,
+    stack: u32,
+}
+
+impl SysvArgs {
+    fn next(&mut self, ty: Ty) -> X64Arg {
+        if is_fp_ty(ty).is_some() {
+            if let Some(&r) = SYSV_ARG_FP.get(self.fp) {
+                self.fp += 1;
+                return X64Arg::Xmm(r);
+            }
+        } else if ty == Ty::I128 {
+            if let (Some(&lo), Some(&hi)) = (SYSV_ARG_GPR.get(self.gpr), SYSV_ARG_GPR.get(self.gpr + 1)) {
+                self.gpr += 2;
+                return X64Arg::Gpr2(lo, hi);
+            }
+            let at = self.stack.next_multiple_of(16);
+            self.stack = at + 16;
+            return X64Arg::Stack2(at);
+        } else if let Some(&r) = SYSV_ARG_GPR.get(self.gpr) {
+            self.gpr += 1;
+            return X64Arg::Gpr(r);
+        }
+        let at = self.stack;
+        self.stack += 8;
+        X64Arg::Stack(at)
+    }
 }
 
 #[inline]
@@ -390,10 +569,46 @@ fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bo
         let ty = ty_at(view.tys, inst);
         let vec_ty = is_x64_vec_ty(ty, has_avx2, has_avx512);
         let mask_ty = is_vec_mask_ty(ty);
-        if !is_supported_x64_scalar(ty) && vec_ty.is_none() && mask_ty.is_none() && !is_x64_pair(view, inst) {
+        if !is_supported_x64_scalar(ty) && ty != Ty::I128 && vec_ty.is_none() && mask_ty.is_none() && !is_x64_pair(view, inst) {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 type" });
         }
         let op = view.op(inst);
+        // An `i128` made or read: by `x64_wide_kind`'s arms, or by the general ones that pass it
+        // whole (a parameter, a call's arguments and result, a `project` of a pair, an edge's
+        // arguments, a return).
+        let passes_wide = matches!(
+            op,
+            Op::Param
+                | Op::Project
+                | Op::Call
+                | Op::CallIndirect
+                | Op::Invoke
+                | Op::InvokeIndirect
+                | Op::TailCall
+                | Op::TailCallIndirect
+                | Op::Jump
+                | Op::Br
+                | Op::Return
+        );
+        if x64_wide_kind(view, inst).is_none() && !passes_wide {
+            let mut reads_wide = ty == Ty::I128;
+            regalloc::for_each_use(view, inst, |v| reads_wide |= ty_at(view.tys, to_idx(v)) == Ty::I128);
+            if reads_wide {
+                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: x64_wide_refusal(op) });
+            }
+        }
+        if matches!(op, Op::Zext | Op::Sext) && ty == Ty::I128 {
+            let from = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
+            if !(from.is_scalar() && from.is_int() && from.bits(64) <= 64) {
+                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: x64_wide_refusal(op) });
+            }
+        }
+        if matches!(op, Op::FptoSi | Op::FptoUi) && ty == Ty::I128 && is_fp_ty(ty_at(view.tys, to_idx(at_u32(view.data, inst)))).is_none() {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: x64_wide_refusal(op) });
+        }
+        if matches!(op, Op::SitoFp | Op::UitoFp) && ty_at(view.tys, to_idx(at_u32(view.data, inst))) == Ty::I128 && is_fp_ty(ty).is_none() {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: x64_wide_refusal(op) });
+        }
         // A `project` is in its pair's block: its location is taken at the producer, so its
         // live range starts there (the allocator's loop extension sees the block's values alone).
         if op == Op::Project {
@@ -553,14 +768,14 @@ fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bo
         if op == Op::Fma && !has_fma && !ty.is_scalar() {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "a vector x86-64 fma without Machine::FMA" });
         }
-        if matches!(op, Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat) && !(ty.is_scalar() && ty.is_int() && matches!(ty.bits(64), 8 | 16 | 32 | 64)) {
+        if matches!(op, Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat) && ty != Ty::I128 && !(ty.is_scalar() && ty.is_int() && matches!(ty.bits(64), 8 | 16 | 32 | 64)) {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 saturating op on other than an integer of 8 to 64 bits" });
         }
         // `lzcnt`, `tzcnt` and `popcnt` are past the x86-64 base set: on a core without LZCNT
         // `F3 0F BD` runs as `bsr` and gives another answer, silently. Every core with BMI2
         // (Intel Haswell and later, AMD Excavator and Zen) has all three (LZCNT, BMI1, POPCNT);
         // without it the emitter scans with `bsr`/`bsf` and counts by SWAR, at most 64 bits.
-        if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) && !has_bmi2 && ty.bits(64) > 64 {
+        if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) && !has_bmi2 && ty != Ty::I128 && ty.bits(64) > 64 {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "a bit count past 64 bits" });
         }
         if mask_ty.is_some() {
@@ -619,7 +834,10 @@ fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bo
             let at = to_idx(at_u32(view.data, inst));
             let name = view.intrinsic_name(IntrinsicId(at_u32(view.extra, at)));
             let argc = to_idx(at_u32(view.extra, at + 1));
-            let tok = if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
+            // core's `hint::spin_loop` (stdarch's `_mm_pause`): no operand, no value.
+            let tok = if name == b"llvm.x86.sse2.pause" {
+                argc == 0 && ty == Ty::NONE
+            } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
             } else if has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 {
@@ -724,6 +942,16 @@ fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bo
             let at = to_idx(at_u32(view.data, inst));
             let sig_id = SigId(at_u32(view.extra, at + 1));
             check_x64_sig(view, sig_id, Some(u32_of(inst)))?;
+            // A variadic callee's arguments past its parameters are of the same types.
+            let (_, args_at, argc) = x64_call_args(view, inst);
+            if (0..argc).any(|k| !is_x64_value_ty(ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k))))) {
+                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 param type" });
+            }
+            // A tail call's stacked arguments would go in the caller's own argument area,
+            // whose size this function does not know.
+            if matches!(op, Op::TailCall | Op::TailCallIndirect) && x64_call_stack_bytes(view, inst) > 0 {
+                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 tail call with stacked arguments" });
+            }
             if matches!(op, Op::TailCall | Op::TailCallIndirect) {
                 let sig = view.sig(sig_id);
                 let func_sig = view.sig(SigId(view.head.sig));
@@ -1051,14 +1279,27 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         || (has_avx512 && (0..len).any(|i| is_vec512_ty(ty_at(view.tys, i)).is_some()))
         || uses_sdot_ymm;
     let blocks = view.blocks();
-    let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, crate::Os::Linux, alloc);
+    let mut tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, crate::Os::Linux, alloc);
+    // The outgoing argument area at `[rsp + 0..]`: the most any call stacks (16-aligned, so
+    // `rsp` is the area's start at the call), and no call that stacks one is made a tail call
+    // (the detector reads AAPCS64's eight registers; System V has six).
+    let mut out_area = 0u64;
+    for inst in 0..len {
+        if matches!(view.op(inst), Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect) {
+            let bytes = x64_call_stack_bytes(&view, inst);
+            if bytes > 0 {
+                set_at(&mut tail_calls, inst, false);
+            }
+            out_area = out_area.max(u64::from(bytes).next_multiple_of(16));
+        }
+    }
     let block_order = compute_block_layout(&view, alloc).order;
 
     drop(phase);
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: slots, uses and constants").entered();
 
-    // 0. Layout local stack slots at `[rsp + 0..spill_base]`.
-    let mut slot_cursor = 0u64;
+    // 0. Layout local stack slots at `[rsp + out_area..spill_base]`.
+    let mut slot_cursor = out_area;
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
     for slot in view.slots {
         let align = 1u64 << slot.align.min(12);
@@ -1167,7 +1408,11 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     let v = at_u32(view.extra, at);
                     (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed(), ty_at(view.tys, to_idx(v)))
                 };
-                let bytes = if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
+                // An `i128` is two 8-byte accesses at `off` and `off + 8`: a displacement, never a
+                // scaled index (no SIB scale is 16).
+                let bytes = if access_ty == Ty::I128 {
+                    16u8
+                } else if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
                     match vw {
                         VecW::W128 => 16u8,
                         VecW::W256 => 32u8,
@@ -1204,7 +1449,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                                     set_at(&mut skip_emit, pi, true);
                                     continue;
                                 }
-                            } else if off == 0 && pop == Op::PtrAdd {
+                            } else if off == 0 && pop == Op::PtrAdd && bytes <= 8 {
                                 let ri = to_idx(r);
                                 let want_sc = u8_of(bytes.trailing_zeros());
                                 if want_sc > 0 && at_u32(&use_count, ri) == 1 && at_u32(&inst_block, ri) == b && view.op(ri) == Op::Shl && !at_bool(&skip_emit, ri) {
@@ -1308,6 +1553,75 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     }
                 }
             }
+            // An `i128` constant and a `zext` to `i128` are views, never made: each reader takes
+            // their halves where they are (`half_src`: the constant's bits, the source and 0).
+            Op::Iconst | Op::IconstWide | Op::Zext if ty == Ty::I128 => set_at(&mut skip_emit, inst, true),
+            // `trunc` to `i64` of a made `i128` is its low half, and of `lshr(x, 64)` (its one
+            // use) `x`'s high half: views, their location the half's (`HalfOf`).
+            Op::Trunc if bits == 64 && ty_at(view.tys, to_idx(at_u32(view.data, inst))) == Ty::I128 => {
+                let si = to_idx(at_u32(view.data, inst));
+                let made = |v: usize| !matches!(view.op(v), Op::Iconst | Op::IconstWide | Op::Zext);
+                let high_of = (view.op(si) == Op::Lshr && at_u32(&use_count, si) == 1 && at_u32(&inst_block, si) == b && !at_bool(&skip_emit, si))
+                    .then(|| {
+                        let sat = to_idx(at_u32(view.data, si));
+                        (to_idx(at_u32(view.extra, sat)), to_idx(at_u32(view.extra, sat + 1)))
+                    })
+                    .filter(|&(x, k)| made(x) && extract_const_u128(&view, k) == Some(64))
+                    .map(|(x, _)| x);
+                if let Some(x) = high_of {
+                    set_at(&mut fusion, inst, X64Fusion::HalfOf { src: u32_of(x), hi: true });
+                    set_at(&mut skip_emit, inst, true);
+                    set_at(&mut skip_emit, si, true);
+                } else if made(si) {
+                    set_at(&mut fusion, inst, X64Fusion::HalfOf { src: u32_of(si), hi: false });
+                    set_at(&mut skip_emit, inst, true);
+                }
+            }
+            // `umulhi(a, b)` beside `mul(a, b)` at 64 bits in its block (a 128-bit product's two
+            // halves, the mid-end's form of `(a as u128 * b as u128)`): one `mul` makes both,
+            // at the first of the two (`MulWide`), the second's location taken there (`MadeBy`).
+            // Both used: a dead half (a form's leftover) would take the fusion from a live one.
+            Op::Umulhi if bits == 64 && at_u32(&use_count, inst) > 0 => {
+                let at = to_idx(at_u32(view.data, inst));
+                let (a, bv) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                let range = view.block(Block(b));
+                let near = range.start.max(inst.saturating_sub(64))..range.end.min(inst + 64);
+                // The high word of an earlier `mul i128` of the same two words zero-extended (the
+                // mid-end keeps it for the low word): a view of its high half (`HalfOf`).
+                let zext_of = |v: usize| (view.op(v) == Op::Zext && ty_at(view.tys, to_idx(at_u32(view.data, v))) == Ty::I64).then(|| at_u32(view.data, v));
+                let product = (near.start..inst).rev().find(|&m| {
+                    if view.op(m) != Op::Mul || ty_at(view.tys, m) != Ty::I128 || at_bool(&skip_emit, m) {
+                        return false;
+                    }
+                    let mat = to_idx(at_u32(view.data, m));
+                    let (x, y) = (zext_of(to_idx(at_u32(view.extra, mat))), zext_of(to_idx(at_u32(view.extra, mat + 1))));
+                    (x, y) == (Some(a), Some(bv)) || (x, y) == (Some(bv), Some(a))
+                });
+                if let Some(m) = product {
+                    set_at(&mut fusion, inst, X64Fusion::HalfOf { src: u32_of(m), hi: true });
+                    set_at(&mut skip_emit, inst, true);
+                    continue;
+                }
+                let found = near.into_iter().find(|&m| {
+                    if m == inst
+                        || view.op(m) != Op::Mul
+                        || ty_at(view.tys, m) != Ty::I64
+                        || at_u32(&use_count, m) == 0
+                        || at_bool(&skip_emit, m)
+                        || at_fusion(&fusion, m) != X64Fusion::None
+                    {
+                        return false;
+                    }
+                    let mat = to_idx(at_u32(view.data, m));
+                    let (ma, mb) = (at_u32(view.extra, mat), at_u32(view.extra, mat + 1));
+                    (ma, mb) == (a, bv) || (ma, mb) == (bv, a)
+                });
+                if let Some(m) = found {
+                    let first = inst.min(m);
+                    set_at(&mut fusion, first, X64Fusion::MulWide { lo: u32_of(m), hi: u32_of(inst) });
+                    set_at(&mut fusion, inst.max(m), X64Fusion::MadeBy { first: u32_of(first) });
+                }
+            }
             _ => {}
         }
     }
@@ -1343,7 +1657,11 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     inc_u32(&mut imm_uses, to_idx(bv));
                 }
             }
-            X64Fusion::MemRspOff { .. } | X64Fusion::Fma { .. } => {}
+            X64Fusion::MemRspOff { .. }
+            | X64Fusion::Fma { .. }
+            | X64Fusion::HalfOf { .. }
+            | X64Fusion::MulWide { .. }
+            | X64Fusion::MadeBy { .. } => {}
             X64Fusion::None => {
                 let op = view.op(inst);
                 let ty = ty_at(view.tys, inst);
@@ -1412,6 +1730,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     let mut has_any_use: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut use_weight: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut call_pos: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+    let mut clobber_pos: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
     for i in 0..len {
         last_use.push(i);
         has_any_use.push(false);
@@ -1433,6 +1752,17 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             {
                 call_pos.push(inst);
             }
+            // An `i128` operation computed in fixed registers, and the one `mul` of a 64-bit
+            // product's two halves: no integer value lives in a caller-saved register across
+            // it. A routine's call is a call.
+            if !at_bool(&skip_emit, inst) {
+                match x64_wide_kind(&view, inst) {
+                    Some(X64Wide::Routine) => call_pos.push(inst),
+                    Some(X64Wide::Staged) => clobber_pos.push(inst),
+                    _ if matches!(at_fusion(&fusion, inst), X64Fusion::MulWide { .. }) => clobber_pos.push(inst),
+                    _ => {}
+                }
+            }
             if let Some(slot) = use_weight.get_mut(inst) {
                 *slot = slot.saturating_add(bw);
             }
@@ -1453,6 +1783,16 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     for inst in (0..len).rev() {
         if at_bool(&skip_emit, inst) {
             let end = at_usize(&last_use, inst);
+            // A view of another value's half (`HalfOf`) lives in that value's location.
+            if let X64Fusion::HalfOf { src, .. } = at_fusion(&fusion, inst)
+                && at_bool(&has_any_use, inst)
+            {
+                let si = to_idx(src);
+                set_at(&mut has_any_use, si, true);
+                if end > at_usize(&last_use, si) {
+                    set_at(&mut last_use, si, end);
+                }
+            }
             regalloc::for_each_use(&view, inst, |v| {
                 let vi = to_idx(v);
                 if vi < len && end > at_usize(&last_use, vi) {
@@ -1486,6 +1826,11 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         for inst in (0..len).rev() {
             if at_bool(&skip_emit, inst) {
                 let end = at_usize(&last_use, inst);
+                if let X64Fusion::HalfOf { src, .. } = at_fusion(&fusion, inst)
+                    && end > at_usize(&last_use, to_idx(src))
+                {
+                    set_at(&mut last_use, to_idx(src), end);
+                }
                 regalloc::for_each_use(&view, inst, |v| {
                     let vi = to_idx(v);
                     if vi < len && end > at_usize(&last_use, vi) {
@@ -1511,26 +1856,44 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         set_at(&mut has_any_use, p, true);
     }
 
+    // An `i128`'s low half is where `loc_of` says, its high half where `loc_hi` says; each
+    // half is allocated as a 64-bit integer of its own (`ActiveX64::hi`), with its own hint.
     let mut loc_of: Vec<X64Loc, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
+    let mut loc_hi: Vec<X64Loc, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut hint: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
+    let mut hint_hi: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut phi_partner: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     for _ in 0..len {
         loc_of.push(X64Loc::None);
+        loc_hi.push(X64Loc::None);
         hint.push(u8::MAX);
+        hint_hi.push(u8::MAX);
         phi_partner.push(u32::MAX);
     }
 
     let entry_params = view.params(Block(0));
-    let (mut g_arg, mut f_arg) = (0usize, 0usize);
+    let mut entry_places = SysvArgs::default();
     for p in entry_params.start..entry_params.end {
-        if is_fp_ty(ty_at(view.tys, p)).is_some() {
-            if let Some(&reg) = SYSV_ARG_FP.get(f_arg) {
-                set_at(&mut hint, p, reg);
-                f_arg += 1;
+        match entry_places.next(ty_at(view.tys, p)) {
+            X64Arg::Gpr(reg) | X64Arg::Xmm(reg) => set_at(&mut hint, p, reg),
+            X64Arg::Gpr2(lo, hi) => {
+                set_at(&mut hint, p, lo);
+                set_at(&mut hint_hi, p, hi);
             }
-        } else if let Some(&reg) = SYSV_ARG_GPR.get(g_arg) {
-            set_at(&mut hint, p, reg);
-            g_arg += 1;
+            X64Arg::Stack(_) | X64Arg::Stack2(_) => {}
+        }
+    }
+    // The results of an `i128` op staged in `rax:rdx` (and a 64-bit product's halves) want
+    // those registers.
+    for inst in 0..len {
+        let staged = matches!(x64_wide_kind(&view, inst), Some(X64Wide::Staged | X64Wide::Routine)) && ty_at(view.tys, inst) == Ty::I128;
+        if staged || (ty_at(view.tys, inst) == Ty::I128 && matches!(view.op(inst), Op::Call | Op::CallIndirect)) {
+            set_at(&mut hint, inst, RAX);
+            set_at(&mut hint_hi, inst, RDX);
+        }
+        if let X64Fusion::MulWide { lo, hi } = at_fusion(&fusion, inst) {
+            set_at(&mut hint, to_idx(lo), RAX);
+            set_at(&mut hint, to_idx(hi), RDX);
         }
     }
     for b in 0..blocks {
@@ -1549,6 +1912,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                 let rv0 = to_idx(at_u32(view.extra, at + 1));
                 if rv0 < len && at_u8(&hint, rv0) == u8::MAX {
                     set_at(&mut hint, rv0, if is_fp_ty(ty_at(view.tys, rv0)).is_some() { 0 } else { RAX });
+                }
+                if rv0 < len && ty_at(view.tys, rv0) == Ty::I128 && at_u8(&hint_hi, rv0) == u8::MAX {
+                    set_at(&mut hint_hi, rv0, RDX);
                 }
             }
             if retc == 2 {
@@ -1612,18 +1978,26 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: allocation sweep").entered();
     let mut sweep: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     for pos in 0..len {
-        if x64_pair_project_src(&view, pos).is_some() {
+        if x64_pair_project_src(&view, pos).is_some() || matches!(at_fusion(&fusion, pos), X64Fusion::MadeBy { .. }) {
             continue;
         }
         sweep.push((pos, pos));
+        // The other half of a 64-bit product made by this one `mul`.
+        if let X64Fusion::MulWide { lo, hi } = at_fusion(&fusion, pos) {
+            sweep.push((pos, to_idx(if to_idx(lo) == pos { hi } else { lo })));
+        }
         let mut j = at_u32(&pair_first, pos);
         while j != u32::MAX {
             sweep.push((pos, to_idx(j)));
             j = at_u32(&pair_next, to_idx(j));
         }
     }
-    // Where a value's location starts: its producer's position for a pair's `project`.
-    let def_at = |v: usize| x64_pair_project_src(&view, v).unwrap_or(v);
+    // Where a value's location starts: its producer's position for a pair's `project`, the
+    // `mul`'s for a product's half made by it.
+    let def_at = |v: usize| match at_fusion(&fusion, v) {
+        X64Fusion::MadeBy { first } => to_idx(first),
+        _ => x64_pair_project_src(&view, v).unwrap_or(v),
+    };
 
     for &(pos, inst) in sweep.iter() {
         let mut w = 0;
@@ -1657,8 +2031,13 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                 _ => {}
             }
         }
+        if at_u8(&hint_hi, inst) == u8::MAX && pp != u32::MAX && let X64Loc::Gpr(r) = at_loc(&loc_hi, to_idx(pp)) {
+            set_at(&mut hint_hi, inst, r);
+        }
         let end = at_usize(&last_use, inst);
         let crosses_call = call_pos.iter().any(|&c| c > pos && c < end);
+        // An integer also stays out of the caller-saved registers across a staged operation.
+        let crosses_gpr_clobber = crosses_call || clobber_pos.iter().any(|&c| c > pos && c < end);
         let weight = at_u32(&use_weight, inst);
 
         let vinfo = is_x64_vec_ty(inst_ty, has_avx2, has_avx512);
@@ -1715,65 +2094,76 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                 if let Some(r) = chosen {
                     set_at(&mut loc_of, inst, X64Loc::Xmm(r));
                     set_at(&mut xmm_used, to_idx(r), true);
-                    active_xmm.push(ActiveX64 { end, reg: r, inst, weight });
+                    active_xmm.push(ActiveX64 { end, reg: r, inst, weight, hi: false });
                 } else {
                     set_at(&mut loc_of, inst, spill_loc(&mut spill_busy, &mut num_spills));
                 }
             }
         } else {
             let is_cs = |r: XReg| matches!(r, RBX | R12 | R13 | R14 | R15);
-            let h = at_u8(&hint, inst);
-            let chosen = if crosses_call {
-                if h != u8::MAX && is_cs(h) && !at_bool(&gpr_used, to_idx(h)) {
+            // An `i128`'s two halves, each a 64-bit integer of the same range.
+            for hi in [false, true].into_iter().take(if inst_ty == Ty::I128 { 2 } else { 1 }) {
+                let h = at_u8(if hi { &hint_hi } else { &hint }, inst);
+                let chosen = if crosses_gpr_clobber {
+                    if h != u8::MAX && is_cs(h) && !at_bool(&gpr_used, to_idx(h)) {
+                        Some(h)
+                    } else {
+                        CALLEE_SAVED_X64.iter().copied().find(|&r| !at_bool(&gpr_used, to_idx(r)))
+                    }
+                } else if h != u8::MAX && !at_bool(&gpr_used, to_idx(h)) && h != RSP && h != RBP && h != R10 && h != R11 {
                     Some(h)
                 } else {
-                    CALLEE_SAVED_X64.iter().copied().find(|&r| !at_bool(&gpr_used, to_idx(r)))
-                }
-            } else if h != u8::MAX && !at_bool(&gpr_used, to_idx(h)) && h != RSP && h != RBP && h != R10 && h != R11 {
-                Some(h)
-            } else {
-                CALLER_SAVED_X64
-                    .iter()
-                    .copied()
-                    .chain(CALLEE_SAVED_X64.iter().copied())
-                    .find(|&r| !at_bool(&gpr_used, to_idx(r)))
-            };
-            if let Some(r) = chosen {
-                set_at(&mut loc_of, inst, X64Loc::Gpr(r));
-                set_at(&mut gpr_used, to_idx(r), true);
-                if is_cs(r) {
-                    set_at(&mut used_callee, to_idx(r), true);
-                }
-                active_gpr.push(ActiveX64 { end, reg: r, inst, weight });
-            } else {
-                // Loop-weighted Belady eviction: evict a strictly colder active register!
-                let mut victim_best: Option<(usize, u32, usize)> = None;
-                for (idx, a) in active_gpr.iter().enumerate() {
-                    if a.weight >= weight || (crosses_call && !is_cs(a.reg)) {
-                        continue;
+                    CALLER_SAVED_X64
+                        .iter()
+                        .copied()
+                        .chain(CALLEE_SAVED_X64.iter().copied())
+                        .find(|&r| !at_bool(&gpr_used, to_idx(r)))
+                };
+                let place = if hi { &mut loc_hi } else { &mut loc_of };
+                if let Some(r) = chosen {
+                    set_at(place, inst, X64Loc::Gpr(r));
+                    set_at(&mut gpr_used, to_idx(r), true);
+                    if is_cs(r) {
+                        set_at(&mut used_callee, to_idx(r), true);
                     }
-                    let better = match victim_best {
-                        None => true,
-                        Some((_, bw, bend)) => a.weight < bw || (a.weight == bw && a.end > bend),
-                    };
-                    if better {
-                        victim_best = Some((idx, a.weight, a.end));
-                    }
-                }
-                if let Some((vidx, _, _)) = victim_best {
-                    let victim = active_gpr.remove_swap(vidx);
-                    let s = alloc_spill(&mut spill_busy, &mut num_spills, def_at(victim.inst), victim.end);
-                    set_at(&mut loc_of, victim.inst, X64Loc::GprSpill(s));
-                    set_at(&mut loc_of, inst, X64Loc::Gpr(victim.reg));
-                    if is_cs(victim.reg) {
-                        set_at(&mut used_callee, to_idx(victim.reg), true);
-                    }
-                    active_gpr.push(ActiveX64 { end, reg: victim.reg, inst, weight });
+                    active_gpr.push(ActiveX64 { end, reg: r, inst, weight, hi });
                 } else {
-                    let s = alloc_spill(&mut spill_busy, &mut num_spills, pos, end);
-                    set_at(&mut loc_of, inst, X64Loc::GprSpill(s));
+                    // Loop-weighted Belady eviction: evict a strictly colder active register!
+                    let mut victim_best: Option<(usize, u32, usize)> = None;
+                    for (idx, a) in active_gpr.iter().enumerate() {
+                        if a.weight >= weight || (crosses_gpr_clobber && !is_cs(a.reg)) {
+                            continue;
+                        }
+                        let better = match victim_best {
+                            None => true,
+                            Some((_, bw, bend)) => a.weight < bw || (a.weight == bw && a.end > bend),
+                        };
+                        if better {
+                            victim_best = Some((idx, a.weight, a.end));
+                        }
+                    }
+                    if let Some((vidx, _, _)) = victim_best {
+                        let victim = active_gpr.remove_swap(vidx);
+                        let s = alloc_spill(&mut spill_busy, &mut num_spills, def_at(victim.inst), victim.end);
+                        set_at(if victim.hi { &mut loc_hi } else { &mut loc_of }, victim.inst, X64Loc::GprSpill(s));
+                        set_at(if hi { &mut loc_hi } else { &mut loc_of }, inst, X64Loc::Gpr(victim.reg));
+                        if is_cs(victim.reg) {
+                            set_at(&mut used_callee, to_idx(victim.reg), true);
+                        }
+                        active_gpr.push(ActiveX64 { end, reg: victim.reg, inst, weight, hi });
+                    } else {
+                        let s = alloc_spill(&mut spill_busy, &mut num_spills, pos, end);
+                        set_at(place, inst, X64Loc::GprSpill(s));
+                    }
                 }
             }
+        }
+    }
+    // A half's view takes the half's location, now final.
+    for inst in 0..len {
+        if let X64Fusion::HalfOf { src, hi } = at_fusion(&fusion, inst) {
+            let half = at_loc(if hi { &loc_hi } else { &loc_of }, to_idx(src));
+            set_at(&mut loc_of, inst, half);
         }
     }
 
@@ -1796,7 +2186,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     }
     let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
     let has_calls = !call_pos.is_empty();
-    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0;
+    // Stacked parameters are read through `rbp` (`[rbp + 16 + offset]`).
+    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0 || entry_places.stack > 0;
     // SysV ABI: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
     let frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
@@ -1945,6 +2336,10 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                 dst if fp => xm.push((dst, X64Loc::Xmm(reg))),
                 dst => gm.push((dst, X64Loc::Gpr(reg))),
             }
+            // An `i128` member's high half: in `rdx` (`x64_pair_member`).
+            if ty_at(view.tys, ji) == Ty::I128 && at_loc(&loc_hi, ji) != X64Loc::None {
+                gm.push((at_loc(&loc_hi, ji), X64Loc::Gpr(RDX)));
+            }
             j = at_u32(&pair_next, ji);
         }
         emit_parallel_x64_gpr(buf, gm, spill_base);
@@ -1961,42 +2356,203 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         }
     };
 
+    // An `i128`'s halves as sources: a constant's bits and a `zext`'s source and zero (views,
+    // never made), else the half's location. A narrow value read as a low half is itself (kept
+    // zero-extended), its high half zero.
+    let half_src = |v: u32, hi: bool| -> X64Half {
+        let vi = to_idx(v);
+        let narrow = |n: usize| match at_loc(&loc_of, n) {
+            X64Loc::None => X64Half::Imm(at_opt(&const_u64, n).unwrap_or(0)),
+            l => X64Half::Loc(l),
+        };
+        if ty_at(view.tys, vi) != Ty::I128 {
+            return if hi { X64Half::Imm(0) } else { narrow(vi) };
+        }
+        if let Some(c) = extract_const_u128(&view, vi) {
+            return X64Half::Imm(if hi { (c >> 64) as u64 } else { c as u64 });
+        }
+        if view.op(vi) == Op::Zext {
+            return if hi { X64Half::Imm(0) } else { narrow(to_idx(at_u32(view.data, vi))) };
+        }
+        X64Half::Loc(at_loc(if hi { &loc_hi } else { &loc_of }, vi))
+    };
+    // A half in a register: its own, or loaded into `scratch` (the flags kept: a carry or a
+    // comparison read after it stays the one before).
+    let half_reg = |buf: &mut Vec<u8, Alloc<'a>>, v: u32, hi: bool, scratch: XReg| -> Result<XReg, TierError> {
+        match half_src(v, hi) {
+            X64Half::Loc(X64Loc::Gpr(r)) => Ok(r),
+            X64Half::Loc(X64Loc::GprSpill(s)) => {
+                x64::load_disp(buf, 8, scratch, RSP, spill_off(spill_base, s));
+                Ok(scratch)
+            }
+            X64Half::Imm(c) => {
+                x64::mov_imm_keep_flags(buf, scratch, c);
+                Ok(scratch)
+            }
+            X64Half::Loc(_) => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "an x86-64 i128 half with no integer location" }),
+        }
+    };
+    let half_into = |buf: &mut Vec<u8, Alloc<'a>>, v: u32, hi: bool, dst: XReg| -> Result<(), TierError> {
+        let r = half_reg(buf, v, hi, dst)?;
+        if r != dst {
+            x64::mov_rr(buf, true, dst, r);
+        }
+        Ok(())
+    };
+    // `src` to `inst`'s low or high half, the flags kept.
+    let write_half = |buf: &mut Vec<u8, Alloc<'a>>, inst: usize, hi: bool, src: XReg| match at_loc(if hi { &loc_hi } else { &loc_of }, inst) {
+        X64Loc::Gpr(r) if r != src => x64::mov_rr(buf, true, r, src),
+        X64Loc::GprSpill(s) => x64::store_disp(buf, 8, src, RSP, spill_off(spill_base, s)),
+        _ => {}
+    };
+    // A staged operation's operands, each `(register, value, high half)`, moved at once into
+    // their fixed registers (never `r10`/`r11`, the parallel move's own), constants after.
+    let stage = |buf: &mut Vec<u8, Alloc<'a>>, gm: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>, parts: &[(XReg, u32, bool)]| -> Result<(), TierError> {
+        gm.clear();
+        let mut imms: [(XReg, u64); 8] = [(0, 0); 8];
+        let mut n_imm = 0usize;
+        for &(reg, v, hi) in parts {
+            match half_src(v, hi) {
+                X64Half::Loc(l @ (X64Loc::Gpr(_) | X64Loc::GprSpill(_))) => gm.push((X64Loc::Gpr(reg), l)),
+                X64Half::Imm(c) => {
+                    let slot = imms.get_mut(n_imm).ok_or(TierError::Refused { tier: TIER, inst: Some(v), what: "an x86-64 staged i128 operation of over eight constant halves" })?;
+                    *slot = (reg, c);
+                    n_imm += 1;
+                }
+                X64Half::Loc(_) => return Err(TierError::Refused { tier: TIER, inst: Some(v), what: "an x86-64 i128 half with no integer location" }),
+            }
+        }
+        emit_parallel_x64_gpr(buf, gm, spill_base);
+        for &(reg, c) in imms.iter().take(n_imm) {
+            x64::mov_imm64(buf, reg, c);
+        }
+        Ok(())
+    };
+    // A staged operation's `i128` result, in `lo:hi`, to `inst`'s halves at once.
+    let unstage = |buf: &mut Vec<u8, Alloc<'a>>, gm: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>, inst: usize, lo: XReg, hi: XReg| {
+        gm.clear();
+        for (dst, src) in [(at_loc(&loc_of, inst), lo), (at_loc(&loc_hi, inst), hi)] {
+            if dst != X64Loc::None {
+                gm.push((dst, X64Loc::Gpr(src)));
+            }
+        }
+        emit_parallel_x64_gpr(buf, gm, spill_base);
+    };
+
     // Marshal SysV entry arguments into allocated regs/spills.
     let mut gpr_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut xmm_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::with_capacity_in(8, alloc);
     {
-        let (mut gi, mut fi) = (0usize, 0usize);
+        let mut sysv = SysvArgs::default();
         for p in entry_params.start..entry_params.end {
             let ty = ty_at(view.tys, p);
             let dst = at_loc(&loc_of, p);
-            if is_fp_ty(ty).is_some() {
-                if let Some(&reg) = SYSV_ARG_FP.get(fi) {
-                    let src = X64Loc::Xmm(reg);
-                    fi += 1;
+            match sysv.next(ty) {
+                // Two consecutive integer registers, the low half first.
+                X64Arg::Gpr2(lo, hi) => {
+                    for (dst, src) in [(dst, lo), (at_loc(&loc_hi, p), hi)] {
+                        if dst != X64Loc::None {
+                            gpr_moves.push((dst, X64Loc::Gpr(src)));
+                        }
+                    }
+                }
+                X64Arg::Xmm(reg) => {
                     if dst != X64Loc::None {
-                        xmm_moves.push((dst, src));
+                        xmm_moves.push((dst, X64Loc::Xmm(reg)));
                     }
                 }
-            } else if let Some(&reg) = SYSV_ARG_GPR.get(gi) {
-                let src = X64Loc::Gpr(reg);
-                gi += 1;
-                if dst != X64Loc::None {
-                    // A narrow integer's bits past its width are the caller's to leave (or
-                    // its extension): cleared in the argument register itself, before the
-                    // moves, so a parameter that lands in a spill slot is cleared too.
-                    if ty.bits(64) < 64 {
-                        narrow_x64(&mut code, reg, ty.bits(64));
+                X64Arg::Gpr(reg) => {
+                    if dst != X64Loc::None {
+                        // A narrow integer's bits past its width are the caller's to leave (or
+                        // its extension): cleared in the argument register itself, before the
+                        // moves, so a parameter that lands in a spill slot is cleared too.
+                        if ty.bits(64) < 64 {
+                            narrow_x64(&mut code, reg, ty.bits(64));
+                        }
+                        gpr_moves.push((dst, X64Loc::Gpr(reg)));
                     }
-                    gpr_moves.push((dst, src));
                 }
+                X64Arg::Stack(_) | X64Arg::Stack2(_) => {}
             }
         }
         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
+        // Stacked parameters, after the registers' moves (a stacked one's register may be the
+        // source of one): from the caller's argument area, `[rbp + 16 + offset]` (past the saved
+        // `rbp` and the return address), each eightbyte read whole and a narrow one cleared past
+        // its width.
+        let mut sysv = SysvArgs::default();
+        for p in entry_params.start..entry_params.end {
+            let ty = ty_at(view.tys, p);
+            let words = match sysv.next(ty) {
+                X64Arg::Stack(off) => [Some((at_loc(&loc_of, p), off)), None],
+                X64Arg::Stack2(off) => [Some((at_loc(&loc_of, p), off)), Some((at_loc(&loc_hi, p), off + 8))],
+                _ => [None, None],
+            };
+            for (dst, off) in words.into_iter().flatten() {
+                let at = i32::try_from(16 + u64::from(off)).map_err(|_| TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" })?;
+                match (dst, is_fp_ty(ty)) {
+                    (X64Loc::None, _) => {}
+                    (X64Loc::Xmm(r), Some(double)) => x64::load_fp_disp(&mut code, double, r, RBP, at),
+                    (X64Loc::XmmSpill(s), Some(double)) => {
+                        x64::load_fp_disp(&mut code, double, XMM14, RBP, at);
+                        x64::store_fp_disp(&mut code, double, XMM14, RSP, spill_off(spill_base, s));
+                    }
+                    (X64Loc::Gpr(r), None) => {
+                        x64::load_disp(&mut code, 8, r, RBP, at);
+                        if ty.bits(64) < 64 {
+                            narrow_x64(&mut code, r, ty.bits(64));
+                        }
+                    }
+                    (X64Loc::GprSpill(s), None) => {
+                        x64::load_disp(&mut code, 8, R10, RBP, at);
+                        if ty.bits(64) < 64 {
+                            narrow_x64(&mut code, R10, ty.bits(64));
+                        }
+                        x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                    }
+                    _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(p)), what: "an x86-64 stacked parameter's location of another class" }),
+                }
+            }
+        }
     }
 
-    let emit_cmp_x64 = |buf: &mut Vec<u8, Alloc<'a>>, cond: IntCond, a: u32, bv: u32, op_ty: Ty| -> Result<(), TierError> {
+    // The flags of comparing `a` with `bv` and the condition code that reads `cond` from them
+    // (an `i128` greater-than is its swapped less-than).
+    let emit_cmp_x64 = |buf: &mut Vec<u8, Alloc<'a>>, cond: IntCond, a: u32, bv: u32, op_ty: Ty| -> Result<Cc, TierError> {
+        if op_ty == Ty::I128 {
+            if matches!(cond, IntCond::Eq | IntCond::Ne) {
+                // Equal when both halves are: the high halves compared only when the low ones
+                // are equal, so `ZF` is the answer either way.
+                half_into(buf, a, false, R10)?;
+                let rb = half_reg(buf, bv, false, R11)?;
+                x64::alu_rr(buf, true, 0x39, R10, rb);
+                let decided = x64::jcc_rel32(buf, Cc::Ne);
+                half_into(buf, a, true, R10)?;
+                let rb = half_reg(buf, bv, true, R11)?;
+                x64::alu_rr(buf, true, 0x39, R10, rb);
+                let here = buf.len();
+                patch_rel32(buf, decided, here);
+                return Ok(cc_of(cond));
+            }
+            // `cmp lo; sbb hi` sets the flags of the 128-bit `x - y` (pass_x64/wide.rs): a
+            // less-than is `x < y` as is, a greater-than `y < x`.
+            let swap = matches!(cond, IntCond::Ugt | IntCond::Ule | IntCond::Sgt | IntCond::Sle);
+            let (x, y) = if swap { (bv, a) } else { (a, bv) };
+            half_into(buf, x, false, R10)?;
+            let ry = half_reg(buf, y, false, R11)?;
+            x64::alu_rr(buf, true, 0x39, R10, ry);
+            half_into(buf, x, true, R10)?;
+            let ry = half_reg(buf, y, true, R11)?;
+            x64::alu_rr(buf, true, 0x19, R10, ry);
+            return Ok(match cond {
+                IntCond::Ult | IntCond::Ugt => Cc::B,
+                IntCond::Uge | IntCond::Ule => Cc::Ae,
+                IntCond::Slt | IntCond::Sgt => Cc::L,
+                IntCond::Sge | IntCond::Sle | IntCond::Eq | IntCond::Ne => Cc::Ge,
+            });
+        }
         let bits = op_ty.bits(64);
         let ra = load_gpr(buf, a, R10)?;
         let signed = matches!(cond, IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge);
@@ -2023,7 +2579,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             let rb = load_gpr(buf, bv, R11)?;
             x64::alu_rr(buf, bits != 32, 0x39, ra, rb);
         }
-        Ok(())
+        Ok(cc_of(cond))
     };
 
     let emit_edge_x64 = |buf: &mut Vec<u8, Alloc<'a>>,
@@ -2039,11 +2595,23 @@ pub(crate) fn emit_sota_x64_insts<'a>(
         xmm_m.clear();
         cw.clear();
         for k in 0..alen {
+            let sv = at_u32(view.extra, astart + k);
+            // An `i128` parameter takes each half (a constant's bits written after the moves).
+            if ty_at(view.tys, tp.start + k) == Ty::I128 {
+                for hi in [false, true] {
+                    let dst = at_loc(if hi { &loc_hi } else { &loc_of }, tp.start + k);
+                    match (dst, half_src(sv, hi)) {
+                        (X64Loc::None, _) => {}
+                        (dst, X64Half::Loc(src)) => gpr_m.push((dst, src)),
+                        (dst, X64Half::Imm(c)) => cw.push((dst, c)),
+                    }
+                }
+                continue;
+            }
             let dst = at_loc(&loc_of, tp.start + k);
             if dst == X64Loc::None {
                 continue;
             }
-            let sv = at_u32(view.extra, astart + k);
             let src = at_loc(&loc_of, to_idx(sv));
             match dst {
                 X64Loc::Gpr(_) | X64Loc::GprSpill(_) => {
@@ -2123,6 +2691,45 @@ pub(crate) fn emit_sota_x64_insts<'a>(
             let bits = if ty == Ty::NONE || fp_ty.is_some() || vec_ty.is_some() || mask_ty.is_some() { 0 } else { ty.bits(64) };
             let loc = at_loc(&loc_of, inst);
             let flags = Flags(at_u8(view.flags, inst));
+            // A 64-bit product's two halves by one `mul` (`MulWide`): `rdx:rax = a * b`, `a` in
+            // `rax` and `b` read where it is unless that is `rax`; each half to its value.
+            match at_fusion(&fusion, inst) {
+                X64Fusion::MadeBy { .. } => {
+                    inst += 1;
+                    continue;
+                }
+                X64Fusion::MulWide { lo, hi } => {
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (a, bv) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                    let in_reg = |v: u32| match half_src(v, false) {
+                        X64Half::Loc(X64Loc::Gpr(r)) if r != RAX => Some(r),
+                        _ => None,
+                    };
+                    let (a, bv) = if in_reg(bv).is_none() && in_reg(a).is_some() { (bv, a) } else { (a, bv) };
+                    let src = match in_reg(bv) {
+                        Some(r) => {
+                            stage(&mut code, &mut gpr_moves, &[(RAX, a, false)])?;
+                            r
+                        }
+                        None => {
+                            stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RCX, bv, false)])?;
+                            RCX
+                        }
+                    };
+                    x64::mul_r64(&mut code, src);
+                    gpr_moves.clear();
+                    for (v, r) in [(lo, RAX), (hi, RDX)] {
+                        let dst = at_loc(&loc_of, to_idx(v));
+                        if dst != X64Loc::None {
+                            gpr_moves.push((dst, X64Loc::Gpr(r)));
+                        }
+                    }
+                    emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
+                    inst += 1;
+                    continue;
+                }
+                _ => {}
+            }
             let has_side_effect = op.is_terminator()
                 || matches!(
                     op,
@@ -2151,7 +2758,545 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                         | Op::Urem
                         | Op::Srem
                 );
-            if !has_side_effect && loc == X64Loc::None {
+            if !has_side_effect && loc == X64Loc::None && at_loc(&loc_hi, inst) == X64Loc::None {
+                inst += 1;
+                continue;
+            }
+
+            // An `i128` made or read (`x64_wide_kind`): in place in `r10`/`r11`, each half read
+            // and written where it is (the flags kept between the halves: `half_reg` and
+            // `write_half` move without writing them); or staged into fixed registers, computed
+            // there (pass_x64/wide.rs's sequences) and moved out.
+            if let Some(wide) = x64_wide_kind(&view, inst) {
+                let at = to_idx(at_u32(view.data, inst));
+                let refuse = |what: &'static str| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+                let operands = || (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                let unary = at_u32(view.data, inst);
+                // A memory access's base register (`r11` when it is not in one) and offsets of
+                // the two halves.
+                let address = |buf: &mut Vec<u8, Alloc<'a>>, ptr: u32, off: i32| -> Result<(XReg, i32, i32), TierError> {
+                    let (base, off) = match at_fusion(&fusion, inst) {
+                        X64Fusion::MemRspOff { off } => (RSP, off),
+                        X64Fusion::MemBaseOff { base, off, .. } => (load_gpr(buf, base, R11)?, off),
+                        _ => (load_gpr(buf, ptr, R11)?, off),
+                    };
+                    Ok((base, off, off.checked_add(8).ok_or(refuse("an x86-64 i128 access whose high half's offset overflows"))?))
+                };
+                match op {
+                    // Views, made where they are read (`half_src`).
+                    Op::Iconst | Op::IconstWide | Op::Zext => {}
+                    Op::Uninit => {
+                        x64::mov_imm64(&mut code, R10, 0);
+                        write_half(&mut code, inst, false, R10);
+                        write_half(&mut code, inst, true, R10);
+                    }
+                    Op::Freeze => {
+                        for hi in [false, true] {
+                            let r = half_reg(&mut code, unary, hi, R10)?;
+                            write_half(&mut code, inst, hi, r);
+                        }
+                    }
+                    Op::Sext => {
+                        half_into(&mut code, unary, false, R10)?;
+                        sext_x64(&mut code, R10, ty_at(view.tys, to_idx(unary)).bits(64));
+                        write_half(&mut code, inst, false, R10);
+                        x64::shift_ri(&mut code, true, 7, R10, 63);
+                        write_half(&mut code, inst, true, R10);
+                    }
+                    Op::Not => {
+                        for hi in [false, true] {
+                            half_into(&mut code, unary, hi, R10)?;
+                            x64::not_r(&mut code, true, R10);
+                            write_half(&mut code, inst, hi, R10);
+                        }
+                    }
+                    Op::Neg => {
+                        half_into(&mut code, unary, false, R10)?;
+                        x64::neg_r(&mut code, true, R10);
+                        write_half(&mut code, inst, false, R10);
+                        half_into(&mut code, unary, true, R10)?;
+                        x64::alu_ri(&mut code, true, 2, R10, 0); // adc r10, 0
+                        x64::neg_r(&mut code, true, R10);
+                        write_half(&mut code, inst, true, R10);
+                    }
+                    Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => {
+                        let (a, bv) = operands();
+                        // The high half's `adc`/`sbb` takes the low half's carry.
+                        let (lo_op, hi_op) = match op {
+                            Op::Add => (0x01, 0x11),
+                            Op::Sub => (0x29, 0x19),
+                            Op::And => (0x21, 0x21),
+                            Op::Or => (0x09, 0x09),
+                            _ => (0x31, 0x31),
+                        };
+                        for hi in [false, true] {
+                            half_into(&mut code, a, hi, R10)?;
+                            let rb = half_reg(&mut code, bv, hi, R11)?;
+                            x64::alu_rr(&mut code, true, if hi { hi_op } else { lo_op }, R10, rb);
+                            write_half(&mut code, inst, hi, R10);
+                        }
+                    }
+                    Op::Shl | Op::Lshr | Op::Ashr if wide == X64Wide::InPlace => {
+                        // By a constant (modulo 128): within the pair by `shld`/`shrd`, or a
+                        // whole word moved.
+                        let (a, kv) = operands();
+                        let k = u8::try_from(extract_const_u128(&view, to_idx(kv)).ok_or(refuse("an x86-64 i128 shift by no constant"))? % 128)
+                            .map_err(|_| refuse("an x86-64 i128 shift count"))?;
+                        let lshr = op == Op::Lshr;
+                        match (op, k) {
+                            (_, 0) => {
+                                for hi in [false, true] {
+                                    let r = half_reg(&mut code, a, hi, R10)?;
+                                    write_half(&mut code, inst, hi, r);
+                                }
+                            }
+                            (Op::Shl, 1..=63) => {
+                                half_into(&mut code, a, true, R10)?;
+                                half_into(&mut code, a, false, R11)?;
+                                x64::double_shift_ri(&mut code, true, R10, R11, k);
+                                write_half(&mut code, inst, true, R10);
+                                x64::shift_ri(&mut code, true, 4, R11, k);
+                                write_half(&mut code, inst, false, R11);
+                            }
+                            (Op::Shl, _) => {
+                                half_into(&mut code, a, false, R10)?;
+                                if k > 64 {
+                                    x64::shift_ri(&mut code, true, 4, R10, k - 64);
+                                }
+                                write_half(&mut code, inst, true, R10);
+                                x64::mov_imm64(&mut code, R10, 0);
+                                write_half(&mut code, inst, false, R10);
+                            }
+                            (_, 1..=63) => {
+                                half_into(&mut code, a, false, R10)?;
+                                half_into(&mut code, a, true, R11)?;
+                                x64::double_shift_ri(&mut code, false, R10, R11, k);
+                                write_half(&mut code, inst, false, R10);
+                                x64::shift_ri(&mut code, true, if lshr { 5 } else { 7 }, R11, k);
+                                write_half(&mut code, inst, true, R11);
+                            }
+                            _ => {
+                                half_into(&mut code, a, true, R10)?;
+                                x64::mov_rr(&mut code, true, R11, R10);
+                                if lshr {
+                                    x64::mov_imm64(&mut code, R11, 0);
+                                } else {
+                                    x64::shift_ri(&mut code, true, 7, R11, 63);
+                                }
+                                if k > 64 {
+                                    x64::shift_ri(&mut code, true, if lshr { 5 } else { 7 }, R10, k - 64);
+                                }
+                                write_half(&mut code, inst, false, R10);
+                                write_half(&mut code, inst, true, R11);
+                            }
+                        }
+                    }
+                    Op::Select => {
+                        let (c, t, f) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                        let cc = match at_fusion(&fusion, inst) {
+                            X64Fusion::CmpSelect { cond, a, b: bv, op_ty } => emit_cmp_x64(&mut code, cond, a, bv, op_ty)?,
+                            _ => {
+                                let rc = load_gpr(&mut code, c, R10)?;
+                                x64::test_rr(&mut code, false, rc, rc);
+                                Cc::Ne
+                            }
+                        };
+                        for hi in [false, true] {
+                            half_into(&mut code, f, hi, R10)?;
+                            let rt = half_reg(&mut code, t, hi, R11)?;
+                            x64::cmovcc(&mut code, true, cc, R10, rt);
+                            write_half(&mut code, inst, hi, R10);
+                        }
+                    }
+                    Op::Load => {
+                        let (base, off, off_hi) = address(&mut code, at_u32(view.extra, at), at_u32(view.extra, at + 1).cast_signed())?;
+                        x64::load_disp(&mut code, 8, R10, base, off);
+                        write_half(&mut code, inst, false, R10);
+                        x64::load_disp(&mut code, 8, R10, base, off_hi);
+                        write_half(&mut code, inst, true, R10);
+                    }
+                    Op::Store => {
+                        let val = at_u32(view.extra, at);
+                        let (base, off, off_hi) = address(&mut code, at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed())?;
+                        let r = half_reg(&mut code, val, false, R10)?;
+                        x64::store_disp(&mut code, 8, r, base, off);
+                        let r = half_reg(&mut code, val, true, R10)?;
+                        x64::store_disp(&mut code, 8, r, base, off_hi);
+                    }
+                    Op::Trunc => {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let r = half_reg(&mut code, unary, false, R10)?;
+                        if rd != r {
+                            x64::mov_rr(&mut code, true, rd, r);
+                        }
+                        narrow_x64(&mut code, rd, bits);
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
+                    }
+                    Op::Icmp => {
+                        let cond = IntCond::from_word(at_u32(view.extra, at)).ok_or(refuse("invalid x86-64 icmp cond"))?;
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let cc = emit_cmp_x64(&mut code, cond, at_u32(view.extra, at + 1), at_u32(view.extra, at + 2), Ty::I128)?;
+                        x64::setcc_zext(&mut code, cc, rd);
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
+                    }
+                    Op::Mul => {
+                        // A half known zero (a `zext` or a constant below 2^64) drops its
+                        // products: both, one `mul`; one, a `mul` and an `imul`; none, three.
+                        let (a, bv) = operands();
+                        let narrow = |v: u32| half_src(v, true) == X64Half::Imm(0);
+                        let (a, bv) = if narrow(a) && !narrow(bv) { (bv, a) } else { (a, bv) };
+                        if narrow(a) {
+                            let in_reg = |v: u32| match half_src(v, false) {
+                                X64Half::Loc(X64Loc::Gpr(r)) if r != RAX => Some(r),
+                                _ => None,
+                            };
+                            let (a, bv) = if in_reg(bv).is_none() && in_reg(a).is_some() { (bv, a) } else { (a, bv) };
+                            let src = match in_reg(bv) {
+                                Some(r) => {
+                                    stage(&mut code, &mut gpr_moves, &[(RAX, a, false)])?;
+                                    r
+                                }
+                                None => {
+                                    stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RCX, bv, false)])?;
+                                    RCX
+                                }
+                            };
+                            x64::mul_r64(&mut code, src);
+                        } else if narrow(bv) {
+                            stage(&mut code, &mut gpr_moves, &[(R8, a, false), (R9, a, true), (RCX, bv, false)])?;
+                            x64::mov_rr(&mut code, true, RAX, RCX);
+                            x64::mul_r64(&mut code, R8);
+                            x64::imul_rr(&mut code, true, R9, RCX);
+                            x64::alu_rr(&mut code, true, 0x01, RDX, R9);
+                        } else {
+                            // a0·b0 whole, plus the low halves of a0·b1 and a1·b0 into the high.
+                            stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (R9, a, true), (R8, bv, false), (RCX, bv, true)])?;
+                            x64::mov_rr(&mut code, true, RSI, RAX);
+                            x64::mul_r64(&mut code, R8);
+                            x64::imul_rr(&mut code, true, RSI, RCX);
+                            x64::alu_rr(&mut code, true, 0x01, RDX, RSI);
+                            x64::imul_rr(&mut code, true, R9, R8);
+                            x64::alu_rr(&mut code, true, 0x01, RDX, R9);
+                        }
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::Shl | Op::Lshr | Op::Ashr => {
+                        // By `cl` modulo 128: its low 6 bits within the pair, bit 6 a whole word.
+                        let (a, kv) = operands();
+                        stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RDX, a, true), (RCX, kv, false)])?;
+                        match op {
+                            Op::Shl => {
+                                x64::double_shift_cl(&mut code, true, RDX, RAX);
+                                x64::shift_cl(&mut code, true, 4, RAX);
+                            }
+                            Op::Lshr => {
+                                x64::double_shift_cl(&mut code, false, RAX, RDX);
+                                x64::shift_cl(&mut code, true, 5, RDX);
+                            }
+                            _ => {
+                                x64::double_shift_cl(&mut code, false, RAX, RDX);
+                                x64::shift_cl(&mut code, true, 7, RDX);
+                            }
+                        }
+                        x64::test_cl_imm8(&mut code, 64);
+                        let done = x64::jcc_rel32(&mut code, Cc::E);
+                        match op {
+                            Op::Shl => {
+                                x64::mov_rr(&mut code, true, RDX, RAX);
+                                x64::mov_imm64(&mut code, RAX, 0);
+                            }
+                            Op::Lshr => {
+                                x64::mov_rr(&mut code, true, RAX, RDX);
+                                x64::mov_imm64(&mut code, RDX, 0);
+                            }
+                            _ => {
+                                x64::mov_rr(&mut code, true, RAX, RDX);
+                                x64::shift_ri(&mut code, true, 7, RDX, 63);
+                            }
+                        }
+                        let here = code.len();
+                        patch_rel32(&mut code, done, here);
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::Rotl | Op::Rotr => {
+                        // Bit 6 of the count swaps the words; its low 6 bits turn the pair by
+                        // two `shld`s (`shrd`s), each filled from the other word as it was.
+                        let (a, kv) = operands();
+                        stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RDX, a, true), (RCX, kv, false)])?;
+                        x64::test_cl_imm8(&mut code, 64);
+                        let no_swap = x64::jcc_rel32(&mut code, Cc::E);
+                        x64::mov_rr(&mut code, true, R8, RAX);
+                        x64::mov_rr(&mut code, true, RAX, RDX);
+                        x64::mov_rr(&mut code, true, RDX, R8);
+                        let here = code.len();
+                        patch_rel32(&mut code, no_swap, here);
+                        let left = op == Op::Rotl;
+                        x64::mov_rr(&mut code, true, R8, RAX);
+                        x64::double_shift_cl(&mut code, left, RAX, RDX);
+                        x64::double_shift_cl(&mut code, left, RDX, R8);
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+                        // The flags of `a - b`, then `b` taken where it is the answer.
+                        let (a, bv) = operands();
+                        stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RDX, a, true), (R8, bv, false), (R9, bv, true)])?;
+                        x64::alu_rr(&mut code, true, 0x39, RAX, R8);
+                        x64::mov_rr(&mut code, true, RCX, RDX);
+                        x64::alu_rr(&mut code, true, 0x19, RCX, R9);
+                        let take_b = match op {
+                            Op::Umin => Cc::Ae,
+                            Op::Umax => Cc::B,
+                            Op::Smin => Cc::Ge,
+                            _ => Cc::L,
+                        };
+                        x64::cmovcc(&mut code, true, take_b, RAX, R8);
+                        x64::cmovcc(&mut code, true, take_b, RDX, R9);
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+                        let (a, bv) = operands();
+                        stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RDX, a, true), (R8, bv, false), (R9, bv, true)])?;
+                        let add = matches!(op, Op::UaddSat | Op::SaddSat);
+                        x64::alu_rr(&mut code, true, if add { 0x01 } else { 0x29 }, RAX, R8);
+                        x64::alu_rr(&mut code, true, if add { 0x11 } else { 0x19 }, RDX, R9);
+                        if matches!(op, Op::UaddSat | Op::UsubSat) {
+                            let ok = x64::jcc_rel32(&mut code, Cc::Ae);
+                            let bound = if add { u64::MAX } else { 0 };
+                            x64::mov_imm64(&mut code, RAX, bound);
+                            x64::mov_imm64(&mut code, RDX, bound);
+                            let here = code.len();
+                            patch_rel32(&mut code, ok, here);
+                        } else {
+                            // MAX when the wrapped result reads negative, MIN when positive.
+                            let ok = x64::jcc_rel32(&mut code, Cc::No);
+                            x64::shift_ri(&mut code, true, 7, RDX, 63);
+                            x64::mov_rr(&mut code, true, RAX, RDX);
+                            x64::mov_imm64(&mut code, RCX, 1 << 63);
+                            x64::alu_rr(&mut code, true, 0x31, RDX, RCX);
+                            let here = code.len();
+                            patch_rel32(&mut code, ok, here);
+                        }
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
+                        stage(&mut code, &mut gpr_moves, &[(RSI, unary, false), (RDI, unary, true)])?;
+                        match op {
+                            Op::Clz | Op::Ctz => {
+                                // The count of the word that decides, plus 64 when it is the
+                                // second.
+                                let (first, second) = if op == Op::Clz { (RDI, RSI) } else { (RSI, RDI) };
+                                x64::mov_rr(&mut code, true, RAX, first);
+                                x64::test_rr(&mut code, true, RAX, RAX);
+                                let in_second = x64::jcc_rel32(&mut code, Cc::E);
+                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                let done = x64::jmp_rel32(&mut code);
+                                let here = code.len();
+                                patch_rel32(&mut code, in_second, here);
+                                x64::mov_rr(&mut code, true, RAX, second);
+                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64::alu_ri(&mut code, true, 0, RAX, 64);
+                                let here = code.len();
+                                patch_rel32(&mut code, done, here);
+                                x64::mov_imm64(&mut code, RDX, 0);
+                            }
+                            Op::Popcnt => {
+                                x64::mov_rr(&mut code, true, RAX, RSI);
+                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64::mov_rr(&mut code, true, RCX, RAX);
+                                x64::mov_rr(&mut code, true, RAX, RDI);
+                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64::alu_rr(&mut code, true, 0x01, RAX, RCX);
+                                x64::mov_imm64(&mut code, RDX, 0);
+                            }
+                            _ => {
+                                // The words swapped, each reversed.
+                                x64::mov_rr(&mut code, true, RAX, RDI);
+                                x64::mov_rr(&mut code, true, RDX, RSI);
+                                for r in [RAX, RDX] {
+                                    x64::bswap(&mut code, true, r);
+                                    if op == Op::Bitrev {
+                                        x64_bitrev_in_bytes(&mut code, r);
+                                    }
+                                }
+                            }
+                        }
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    _ if is_x64_overflow_op(op) => {
+                        // The pair: the wrapped value in `rax:rdx`, the flag in `rcx`
+                        // (`x64_pair_member`), then to its `project`s.
+                        let (a, bv) = operands();
+                        match op {
+                            Op::UmulOverflow | Op::SmulOverflow => {
+                                stage(&mut code, &mut gpr_moves, &[(R8, a, false), (R9, a, true), (RSI, bv, false), (RDI, bv, true)])?;
+                                x64::mov_rr(&mut code, true, R10, RSI);
+                                x64::mov_rr(&mut code, true, R11, RDI);
+                                let signed = op == Op::SmulOverflow;
+                                if signed {
+                                    // The magnitudes' product, its sign (that of `a ^ b`) kept in
+                                    // `rdi` and put back at the end.
+                                    x64::mov_rr(&mut code, true, RDI, R9);
+                                    x64::alu_rr(&mut code, true, 0x31, RDI, R11);
+                                    x64_magnitude(&mut code, R8, R9);
+                                    x64_magnitude(&mut code, R10, R11);
+                                }
+                                x64_umul_wide(&mut code);
+                                if signed {
+                                    // Past the signed range unless the magnitude is below
+                                    // 2^127, or exactly 2^127 with a negative sign.
+                                    x64::test_rr(&mut code, true, RDX, RDX);
+                                    let below = x64::jcc_rel32(&mut code, Cc::Ge);
+                                    x64::test_rr(&mut code, true, RDI, RDI);
+                                    let flagged = x64::jcc_rel32(&mut code, Cc::Ge);
+                                    x64::test_rr(&mut code, true, RAX, RAX);
+                                    let flagged_lo = x64::jcc_rel32(&mut code, Cc::Ne);
+                                    x64::mov_imm64(&mut code, R8, 1 << 63);
+                                    x64::alu_rr(&mut code, true, 0x39, RDX, R8);
+                                    let exact_min = x64::jcc_rel32(&mut code, Cc::E);
+                                    let here = code.len();
+                                    patch_rel32(&mut code, flagged, here);
+                                    patch_rel32(&mut code, flagged_lo, here);
+                                    x64::mov_imm64(&mut code, RCX, 1);
+                                    let here = code.len();
+                                    patch_rel32(&mut code, exact_min, here);
+                                    patch_rel32(&mut code, below, here);
+                                    x64::test_rr(&mut code, true, RDI, RDI);
+                                    let positive = x64::jcc_rel32(&mut code, Cc::Ge);
+                                    x64_neg128(&mut code, RAX, RDX);
+                                    let here = code.len();
+                                    patch_rel32(&mut code, positive, here);
+                                }
+                            }
+                            _ => {
+                                stage(&mut code, &mut gpr_moves, &[(RAX, a, false), (RDX, a, true), (R8, bv, false), (R9, bv, true)])?;
+                                let add = matches!(op, Op::UaddOverflow | Op::SaddOverflow);
+                                x64::alu_rr(&mut code, true, if add { 0x01 } else { 0x29 }, RAX, R8);
+                                x64::alu_rr(&mut code, true, if add { 0x11 } else { 0x19 }, RDX, R9);
+                                let unsigned = matches!(op, Op::UaddOverflow | Op::UsubOverflow);
+                                x64::setcc_zext(&mut code, if unsigned { Cc::B } else { Cc::O }, RCX);
+                            }
+                        }
+                        write_pair(&mut code, &mut gpr_moves, &mut xmm_moves, inst)?;
+                    }
+                    Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+                        // compiler_builtins' routine (System V: the dividend in `rdi:rsi`, the
+                        // divisor in `rdx:rcx`, the result in `rax:rdx`), after the traps LIR
+                        // asks: a zero divisor, and `MIN / -1` (`srem` of it is 0, which the
+                        // routine gives).
+                        let (a, bv) = operands();
+                        stage(&mut code, &mut gpr_moves, &[(RDI, a, false), (RSI, a, true), (RDX, bv, false), (RCX, bv, true)])?;
+                        x64::mov_rr(&mut code, true, RAX, RDX);
+                        x64::alu_rr(&mut code, true, 0x09, RAX, RCX);
+                        let nonzero = x64::jcc_rel32(&mut code, Cc::Ne);
+                        code.extend_from_slice(&blaze_code::x64::trap(blaze_code::trap::DIV_ZERO));
+                        let here = code.len();
+                        patch_rel32(&mut code, nonzero, here);
+                        if op == Op::Sdiv {
+                            // `-1` is both words all ones; `MIN` a low word of 0 and a high of
+                            // 1 << 63.
+                            x64::mov_rr(&mut code, true, RAX, RDX);
+                            x64::alu_rr(&mut code, true, 0x21, RAX, RCX);
+                            x64::alu_ri(&mut code, true, 7, RAX, -1);
+                            let not_minus_one = x64::jcc_rel32(&mut code, Cc::Ne);
+                            x64::mov_imm64(&mut code, RAX, 1 << 63);
+                            x64::alu_rr(&mut code, true, 0x31, RAX, RSI);
+                            x64::alu_rr(&mut code, true, 0x09, RAX, RDI);
+                            let not_min = x64::jcc_rel32(&mut code, Cc::Ne);
+                            code.extend_from_slice(&blaze_code::x64::trap(blaze_code::trap::DIV_OVERFLOW));
+                            let here = code.len();
+                            patch_rel32(&mut code, not_min, here);
+                            patch_rel32(&mut code, not_minus_one, here);
+                        }
+                        let routine = match op {
+                            Op::Udiv => crate::Routine::Udivti3,
+                            Op::Urem => crate::Routine::Umodti3,
+                            Op::Sdiv => crate::Routine::Divti3,
+                            _ => crate::Routine::Modti3,
+                        };
+                        // The routine never unwinds: no row (pass_x64.rs `call_routine`).
+                        let _ = call_x64_c_routine(&mut code, &mut out, call_mode, routine.symbol());
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::FptoSi | Op::FptoUi => {
+                        // compiler_builtins' `__fix*ti` (the float in `xmm0`, the result in
+                        // `rax:rdx`).
+                        // `NaN` and every value out of range decided here, as LIR's saturating
+                        // conversion says (the system's routines leave them undefined:
+                        // pass_x64/float.rs `float_to_wide`).
+                        let double = is_fp_ty(ty_at(view.tys, to_idx(unary))).ok_or(refuse(x64_wide_refusal(op)))?;
+                        let vs = load_xmm(&mut code, unary, double, XMM14)?;
+                        if vs != 0 {
+                            x64::movfp_rr(&mut code, double, 0, vs);
+                        }
+                        let bits = |d: u64, s: u64| if double { d } else { s };
+                        let (two_127, two_128) = (bits((1023 + 127) << 52, (127 + 127) << 23), bits((1023 + 128) << 52, 0xff << 23));
+                        let (neg_two_127, neg_one) = (bits(1 << 63 | two_127, 1 << 31 | two_127), bits(1 << 63 | 1023 << 52, 1 << 31 | 127 << 23));
+                        // When `cc` holds after `ucomis xmm0, bound`: `rax:rdx = lo:hi`, to the end.
+                        let mut done = [0usize; 3];
+                        let mut n = 0;
+                        let mut when = |code: &mut Vec<u8, Alloc<'a>>, bound: Option<u64>, cc: Cc, lo: u64, hi: u64| {
+                            match bound {
+                                Some(b) => {
+                                    x64::mov_imm64(code, RAX, b);
+                                    x64::mov_gpr_to_xmm(code, double, 1, RAX);
+                                    x64::ucomis(code, double, 0, 1);
+                                }
+                                None => x64::ucomis(code, double, 0, 0),
+                            }
+                            let over = x64::jcc_rel32(code, cc.invert());
+                            x64::mov_imm64(code, RAX, lo);
+                            x64::mov_imm64(code, RDX, hi);
+                            done[n] = x64::jmp_rel32(code);
+                            n += 1;
+                            let here = code.len();
+                            patch_rel32(code, over, here);
+                        };
+                        if op == Op::FptoSi {
+                            when(&mut code, None, Cc::P, 0, 0);
+                            when(&mut code, Some(two_127), Cc::Ae, u64::MAX, u64::MAX >> 1);
+                            when(&mut code, Some(neg_two_127), Cc::B, 0, 1 << 63);
+                        } else {
+                            // `be` holds when unordered: `NaN` and `x <= -1` are 0.
+                            when(&mut code, Some(neg_one), Cc::Be, 0, 0);
+                            when(&mut code, Some(two_128), Cc::Ae, u64::MAX, u64::MAX);
+                        }
+                        let routine = match (op == Op::FptoSi, double) {
+                            (true, true) => crate::Routine::Fixdfti,
+                            (false, true) => crate::Routine::Fixunsdfti,
+                            (true, false) => crate::Routine::Fixsfti,
+                            (false, false) => crate::Routine::Fixunssfti,
+                        };
+                        let _ = call_x64_c_routine(&mut code, &mut out, call_mode, routine.symbol());
+                        let here = code.len();
+                        for &at in done.iter().take(n) {
+                            patch_rel32(&mut code, at, here);
+                        }
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    }
+                    Op::SitoFp | Op::UitoFp => {
+                        // compiler_builtins' `__float*ti*` (the integer in `rdi:rsi`, the float
+                        // in `xmm0`).
+                        let double = fp_ty.ok_or(refuse(x64_wide_refusal(op)))?;
+                        stage(&mut code, &mut gpr_moves, &[(RDI, unary, false), (RSI, unary, true)])?;
+                        let routine = match (op == Op::SitoFp, double) {
+                            (true, true) => crate::Routine::Floattidf,
+                            (false, true) => crate::Routine::Floatuntidf,
+                            (true, false) => crate::Routine::Floattisf,
+                            (false, false) => crate::Routine::Floatuntisf,
+                        };
+                        let _ = call_x64_c_routine(&mut code, &mut out, call_mode, routine.symbol());
+                        match loc {
+                            X64Loc::Xmm(d) if d != 0 => x64::movfp_rr(&mut code, double, d, 0),
+                            X64Loc::XmmSpill(s) => x64::store_fp_disp(&mut code, double, 0, RSP, spill_off(spill_base, s)),
+                            _ => {}
+                        }
+                    }
+                    _ => return Err(refuse(x64_wide_refusal(op))),
+                }
                 inst += 1;
                 continue;
             }
@@ -4234,34 +5379,10 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                             x64::cmovcc(&mut code, true, Cc::E, rd, R11);
                         }
                         Op::Popcnt if !has_bmi2 => {
-                            // SWAR in `rd` with `r11` alone (Hacker's Delight 5-1), each mask
-                            // taken as `x & m` from the masked complement so no third register
-                            // holds a constant: pairs, nibbles, bytes, then the byte sum by
-                            // multiplication into the top byte.
                             if rd != rs {
                                 x64::mov_rr(&mut code, true, rd, rs);
                             }
-                            // x -= (x & 0xaa..) >> 1
-                            x64::mov_imm64(&mut code, R11, 0xaaaa_aaaa_aaaa_aaaa);
-                            x64::alu_rr(&mut code, true, 0x21, R11, rd);
-                            x64::shift_ri(&mut code, true, 5, R11, 1);
-                            x64::alu_rr(&mut code, true, 0x29, rd, R11);
-                            // x = (x & 0x33..) + ((x & 0xcc..) >> 2)
-                            x64::mov_imm64(&mut code, R11, 0xcccc_cccc_cccc_cccc);
-                            x64::alu_rr(&mut code, true, 0x21, R11, rd);
-                            x64::alu_rr(&mut code, true, 0x29, rd, R11);
-                            x64::shift_ri(&mut code, true, 5, R11, 2);
-                            x64::alu_rr(&mut code, true, 0x01, rd, R11);
-                            // x = (x + (x >> 4)) & 0x0f..
-                            x64::mov_rr(&mut code, true, R11, rd);
-                            x64::shift_ri(&mut code, true, 5, R11, 4);
-                            x64::alu_rr(&mut code, true, 0x01, rd, R11);
-                            x64::mov_imm64(&mut code, R11, 0x0f0f_0f0f_0f0f_0f0f);
-                            x64::alu_rr(&mut code, true, 0x21, rd, R11);
-                            // (x * 0x01..) >> 56
-                            x64::mov_imm64(&mut code, R11, 0x0101_0101_0101_0101);
-                            x64::imul_rr(&mut code, true, rd, R11);
-                            x64::shift_ri(&mut code, true, 5, rd, 56);
+                            x64_popcnt_swar(&mut code, rd);
                         }
                         Op::Clz => {
                             x64::lzcnt(&mut code, w64, rd, rs);
@@ -4285,12 +5406,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                         }
                         Op::Bitrev => {
                             // The bytes reversed as `bswap` does, then the bits inside each byte
-                            // by three swaps (nibbles, pairs, bits; Hacker's Delight 7-1) in `rd`
-                            // with `r11` alone: for a mask `m` with `m | m << k` all ones,
-                            // `x' = ((x & !m) >> k) | ((x & m) << k)`, and `x & !m` is `x ^ (x &
-                            // m)`. The value is zero-extended, and a swap keeps each byte's bits
-                            // in that byte, so the 64-bit steps serve every width; an `i1` is
-                            // itself.
+                            // (`x64_bitrev_in_bytes`). The value is zero-extended, and a swap
+                            // keeps each byte's bits in that byte, so the 64-bit steps serve
+                            // every width; an `i1` is itself.
                             if rd != rs {
                                 x64::mov_rr(&mut code, true, rd, rs);
                             }
@@ -4301,14 +5419,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                                     x64::bswap(&mut code, false, rd);
                                     x64::shift_ri(&mut code, false, 5, rd, 16);
                                 }
-                                for (k, m) in [(4u8, 0x0f0f_0f0f_0f0f_0f0f_u64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
-                                    x64::mov_imm64(&mut code, R11, m);
-                                    x64::alu_rr(&mut code, true, 0x21, R11, rd); // r11 = x & m
-                                    x64::alu_rr(&mut code, true, 0x31, rd, R11); // rd = x & !m
-                                    x64::shift_ri(&mut code, true, 5, rd, k);
-                                    x64::shift_ri(&mut code, true, 4, R11, k);
-                                    x64::alu_rr(&mut code, true, 0x09, rd, R11);
-                                }
+                                x64_bitrev_in_bytes(&mut code, rd);
                             }
                         }
                         _ => {
@@ -4332,8 +5443,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     })?;
                     let (a, bv) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
                     let (rd, sp) = dst_gpr(inst)?;
-                    emit_cmp_x64(&mut code, cond, a, bv, ty_at(view.tys, to_idx(a)))?;
-                    x64::setcc_zext(&mut code, cc_of(cond), rd);
+                    let cc = emit_cmp_x64(&mut code, cond, a, bv, ty_at(view.tys, to_idx(a)))?;
+                    x64::setcc_zext(&mut code, cc, rd);
                     if let Some(s) = sp {
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
@@ -4436,10 +5547,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     let (t, f) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
                     let (rd, sp) = dst_gpr(inst)?;
                     let cc = match at_fusion(&fusion, inst) {
-                        X64Fusion::CmpSelect { cond, a, b: bv, op_ty } => {
-                            emit_cmp_x64(&mut code, cond, a, bv, op_ty)?;
-                            cc_of(cond)
-                        }
+                        X64Fusion::CmpSelect { cond, a, b: bv, op_ty } => emit_cmp_x64(&mut code, cond, a, bv, op_ty)?,
                         _ => {
                             let rc = load_gpr(&mut code, at_u32(view.extra, at), R10)?;
                             x64::test_rr(&mut code, false, rc, rc);
@@ -5065,31 +6173,55 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                         let cv = at_u32(view.extra, at);
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(&loc_of, to_idx(cv))));
                     }
-                    let (mut gk, mut fk) = (0usize, 0usize);
+                    // Where each argument goes (`SysvArgs`, as `check_x64_sig` classed them): an
+                    // `i128` in two registers, each half from where it is.
+                    let mut sysv = SysvArgs::default();
+                    let params = view.sig(sig_id).params;
                     for k in 0..argc {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        if is_fp_ty(ty_at(view.tys, avi)).is_some() {
-                            let &reg = SYSV_ARG_FP.get(fk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 FP call arg overflow",
-                            })?;
-                            xmm_moves.push((X64Loc::Xmm(reg), at_loc(&loc_of, avi)));
-                            fk += 1;
-                        } else {
-                            let &reg = SYSV_ARG_GPR.get(gk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 GPR call arg overflow",
-                            })?;
-                            let dst = X64Loc::Gpr(reg);
-                            gk += 1;
-                            let src = at_loc(&loc_of, avi);
-                            if src == X64Loc::None {
-                                const_writes.push((dst, at_opt(&const_u64, avi).unwrap_or(0)));
-                            } else {
-                                gpr_moves.push((dst, src));
+                        let aty = ty_at(view.tys, avi);
+                        let parts = match sysv.next(aty) {
+                            X64Arg::Xmm(reg) => {
+                                xmm_moves.push((X64Loc::Xmm(reg), at_loc(&loc_of, avi)));
+                                continue;
+                            }
+                            X64Arg::Gpr(reg) => [Some((reg, false)), None],
+                            X64Arg::Gpr2(lo, hi) => [Some((lo, false)), Some((hi, true))],
+                            // Into the argument area at `[rsp + offset]` now, before the moves
+                            // into the argument registers (one of which may hold it): each
+                            // eightbyte whole, a narrow `sext` integer extended (what the
+                            // callee reads, as in a register).
+                            X64Arg::Stack(off) | X64Arg::Stack2(off) => {
+                                let sext = params.get(k).is_some_and(|p| p.ext == blaze_lir::func::Ext::Sext as u8) && aty.bits(64) < 64;
+                                let words = if aty == Ty::I128 { 2 } else { 1 };
+                                for w in 0..words {
+                                    let at = i32::try_from(off + 8 * w)
+                                        .map_err(|_| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 frame overflow" })?;
+                                    if let Some(double) = is_fp_ty(aty) {
+                                        let r = load_xmm(&mut code, av, double, XMM14)?;
+                                        x64::store_fp_disp(&mut code, double, r, RSP, at);
+                                        continue;
+                                    }
+                                    let r = half_reg(&mut code, av, w == 1, R10)?;
+                                    let r = if sext {
+                                        if r != R10 {
+                                            x64::mov_rr(&mut code, true, R10, r);
+                                        }
+                                        sext_x64(&mut code, R10, aty.bits(64));
+                                        R10
+                                    } else {
+                                        r
+                                    };
+                                    x64::store_disp(&mut code, 8, r, RSP, at);
+                                }
+                                continue;
+                            }
+                        };
+                        for (reg, hi) in parts.into_iter().flatten() {
+                            match half_src(av, hi) {
+                                X64Half::Imm(c) => const_writes.push((X64Loc::Gpr(reg), c)),
+                                X64Half::Loc(src) => gpr_moves.push((X64Loc::Gpr(reg), src)),
                             }
                         }
                     }
@@ -5102,18 +6234,21 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     }
                     // A narrow integer argument marked `sext` goes sign-extended (clang's callees
                     // read `signed char` and `short` as extended to 32 bits).
-                    let mut g = 0;
-                    for (k, p) in view.sig(sig_id).params.iter().enumerate().take(argc) {
+                    let mut places = SysvArgs::default();
+                    for k in 0..argc {
                         let pty = ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)));
-                        if is_fp_ty(pty).is_some() {
-                            continue;
-                        }
-                        if p.ext == blaze_lir::func::Ext::Sext as u8
-                            && let Some(&reg) = SYSV_ARG_GPR.get(g)
+                        if let X64Arg::Gpr(reg) = places.next(pty)
+                            && pty.bits(64) < 64
+                            && params.get(k).is_some_and(|p| p.ext == blaze_lir::func::Ext::Sext as u8)
                         {
                             sext_x64(&mut code, reg, pty.bits(64));
                         }
-                        g += 1;
+                    }
+                    // A variadic callee reads in `al` how many vector registers hold arguments
+                    // (psABI 3.5.7: an upper bound, here exact).
+                    if view.sigs.get(sig_id.index()).is_some_and(|s| s.bits & blaze_lir::func::SigRec::VARIADIC != 0) {
+                        let vectors = u8::try_from(sysv.fp).map_err(|_| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 vector argument count" })?;
+                        x64::mov_al_imm8(&mut code, vectors);
                     }
                     if is_tail {
                         emit_epilogue(&mut code);
@@ -5157,7 +6292,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                         None if !at_bool(&is_cleanup_block, b) => call_rows.push((u32_of(call_start), call_len, None)),
                         None => {}
                     }
-                    if loc != X64Loc::None && ty != Ty::NONE {
+                    if ty == Ty::I128 {
+                        unstage(&mut code, &mut gpr_moves, inst, RAX, RDX);
+                    } else if loc != X64Loc::None && ty != Ty::NONE {
                         if let Some(double) = fp_ty {
                             match loc {
                                 X64Loc::Xmm(d) if d != 0 => x64::movfp_rr(&mut code, double, d, 0),
@@ -5283,10 +6420,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     let else_b = at_u32(view.extra, else_at);
                     let else_argc = to_idx(at_u32(view.extra, else_at + 1));
                     let cc = match at_fusion(&fusion, inst) {
-                        X64Fusion::CmpBr { cond, a, b: bv, op_ty } => {
-                            emit_cmp_x64(&mut code, cond, a, bv, op_ty)?;
-                            cc_of(cond)
-                        }
+                        X64Fusion::CmpBr { cond, a, b: bv, op_ty } => emit_cmp_x64(&mut code, cond, a, bv, op_ty)?,
                         X64Fusion::TestImmBr { val, mask_imm, w64, on_nonzero, .. } => {
                             let rv = load_gpr(&mut code, val, R10)?;
                             let imm = trunc_u32(at_opt(&const_u64, to_idx(mask_imm)).ok_or(TierError::Refused {
@@ -5363,6 +6497,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                                 x64::mov_imm64(&mut code, r, val);
                             }
                         }
+                    } else if retc == 1 && ty_at(view.tys, to_idx(at_u32(view.extra, at + 1))) == Ty::I128 {
+                        // An `i128` in `rax:rdx` (`check_x64_sig` refuses it beside another).
+                        stage(&mut code, &mut gpr_moves, &[(RAX, at_u32(view.extra, at + 1), false), (RDX, at_u32(view.extra, at + 1), true)])?;
                     } else if retc == 1 {
                         let rv = at_u32(view.extra, at + 1);
                         let rvi = to_idx(rv);
@@ -5386,7 +6523,8 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                     let mut g = 0;
                     for ret in view.sig(SigId(view.head.sig)).rets.iter().take(retc) {
                         let rty = Ty(ret.ty);
-                        if is_fp_ty(rty).is_some() {
+                        if is_fp_ty(rty).is_some() || rty.bits(64) >= 64 {
+                            g += usize::from(rty.bits(64) >= 64);
                             continue;
                         }
                         if ret.ext == blaze_lir::func::Ext::Sext as u8 {
@@ -5412,7 +6550,9 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                 Op::TargetIntrinsic => {
                     let at = to_idx(at_u32(view.data, inst));
                     let name = view.intrinsic_name(IntrinsicId(at_u32(view.extra, at)));
-                    if name == b"blaze.prefetch.r1" {
+                    if name == b"llvm.x86.sse2.pause" {
+                        x64::pause(&mut code);
+                    } else if name == b"blaze.prefetch.r1" {
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = load_gpr(&mut code, ptr_v, R10)?;
                         x64::prefetcht0(&mut code, rptr, 0);
@@ -5561,6 +6701,126 @@ fn sext_x64(code: &mut Vec<u8, Alloc<'_>>, r: XReg, bits: u32) {
     }
 }
 
+/// `rd = popcount(rd)` over 64 bits on the base set (no POPCNT): SWAR in `rd` with `r11` alone
+/// (Hacker's Delight 5-1), each mask taken as `x & m` from the masked complement so no third
+/// register holds a constant: pairs, nibbles, bytes, then the byte sum by multiplication into
+/// the top byte.
+fn x64_popcnt_swar(code: &mut Vec<u8, Alloc<'_>>, rd: XReg) {
+    // x -= (x & 0xaa..) >> 1
+    x64::mov_imm64(code, R11, 0xaaaa_aaaa_aaaa_aaaa);
+    x64::alu_rr(code, true, 0x21, R11, rd);
+    x64::shift_ri(code, true, 5, R11, 1);
+    x64::alu_rr(code, true, 0x29, rd, R11);
+    // x = (x & 0x33..) + ((x & 0xcc..) >> 2)
+    x64::mov_imm64(code, R11, 0xcccc_cccc_cccc_cccc);
+    x64::alu_rr(code, true, 0x21, R11, rd);
+    x64::alu_rr(code, true, 0x29, rd, R11);
+    x64::shift_ri(code, true, 5, R11, 2);
+    x64::alu_rr(code, true, 0x01, rd, R11);
+    // x = (x + (x >> 4)) & 0x0f..
+    x64::mov_rr(code, true, R11, rd);
+    x64::shift_ri(code, true, 5, R11, 4);
+    x64::alu_rr(code, true, 0x01, rd, R11);
+    x64::mov_imm64(code, R11, 0x0f0f_0f0f_0f0f_0f0f);
+    x64::alu_rr(code, true, 0x21, rd, R11);
+    // (x * 0x01..) >> 56
+    x64::mov_imm64(code, R11, 0x0101_0101_0101_0101);
+    x64::imul_rr(code, true, rd, R11);
+    x64::shift_ri(code, true, 5, rd, 56);
+}
+
+/// The bits inside each byte of `rd` reversed, by three swaps (nibbles, pairs, bits; Hacker's
+/// Delight 7-1) in `rd` with `r11` alone: for a mask `m` with `m | m << k` all ones,
+/// `x' = ((x & !m) >> k) | ((x & m) << k)`, and `x & !m` is `x ^ (x & m)`. With the bytes
+/// reversed first (`bswap`), the whole word's bits reversed.
+fn x64_bitrev_in_bytes(code: &mut Vec<u8, Alloc<'_>>, rd: XReg) {
+    for (k, m) in [(4u8, 0x0f0f_0f0f_0f0f_0f0f_u64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+        x64::mov_imm64(code, R11, m);
+        x64::alu_rr(code, true, 0x21, R11, rd); // r11 = x & m
+        x64::alu_rr(code, true, 0x31, rd, R11); // rd = x & !m
+        x64::shift_ri(code, true, 5, rd, k);
+        x64::shift_ri(code, true, 4, R11, k);
+        x64::alu_rr(code, true, 0x09, rd, R11);
+    }
+}
+
+/// `r`'s 64-bit count in place (`Clz`, `Ctz` or `Popcnt`), `r11` its one scratch: LZCNT, BMI1
+/// and POPCNT when `has_bmi2` (every BMI2 core has all three), else `bsr`/`bsf` (a zero source
+/// sets `ZF` and leaves the destination unspecified, so the zero answer comes by `cmovz`) and
+/// SWAR.
+fn x64_count64(code: &mut Vec<u8, Alloc<'_>>, op: Op, r: XReg, has_bmi2: bool) {
+    match op {
+        Op::Clz if has_bmi2 => x64::lzcnt(code, true, r, r),
+        Op::Clz => {
+            // clz = 63 - bsr(x); a zero source scans as -1, giving 64.
+            x64::mov_imm64(code, R11, u64::MAX);
+            x64::bit_scan(code, true, r, r);
+            x64::cmovcc(code, true, Cc::E, r, R11);
+            x64::neg_r(code, true, r);
+            x64::alu_ri(code, true, 0, r, 63);
+        }
+        Op::Ctz if has_bmi2 => x64::tzcnt(code, true, r, r),
+        Op::Ctz => {
+            x64::mov_imm64(code, R11, 64);
+            x64::bit_scan(code, false, r, r);
+            x64::cmovcc(code, true, Cc::E, r, R11);
+        }
+        _ if has_bmi2 => x64::popcnt(code, true, r, r),
+        _ => x64_popcnt_swar(code, r),
+    }
+}
+
+/// `lo:hi = |lo:hi|` as unsigned (the two's complement negated when the sign is set).
+fn x64_magnitude(code: &mut Vec<u8, Alloc<'_>>, lo: XReg, hi: XReg) {
+    x64::test_rr(code, true, hi, hi);
+    let positive = x64::jcc_rel32(code, Cc::Ge);
+    x64_neg128(code, lo, hi);
+    let here = code.len();
+    patch_rel32(code, positive, here);
+}
+
+/// The unsigned 128-bit product of `r8:r9` and `r10:r11` in `rax:rdx`, and in `rcx` whether it
+/// overflowed (pass_x64/wide.rs `umul_wide`, the same registers): the bits from 128 up are not
+/// all zero, the cross-product test over the halves (`a1·b1`, the high halves of `a0·b1` and
+/// `a1·b0`, the middle sum's carries). Keeps `rdi`; `rsi` gathers the overflow.
+fn x64_umul_wide(code: &mut Vec<u8, Alloc<'_>>) {
+    // a1 != 0 && b1 != 0: a1·b1 is at least 2^128.
+    x64::test_rr(code, true, R9, R9);
+    x64::setcc_zext(code, Cc::Ne, RAX);
+    x64::test_rr(code, true, R11, R11);
+    x64::setcc_zext(code, Cc::Ne, RCX);
+    x64::alu_rr(code, true, 0x21, RAX, RCX);
+    x64::mov_rr(code, true, RSI, RAX);
+    // a0·b1: its high half overflows; its low half starts the middle word (`r11`, as b1 is not
+    // read again).
+    x64::mov_rr(code, true, RAX, R8);
+    x64::mul_r64(code, R11);
+    x64::alu_rr(code, true, 0x09, RSI, RDX);
+    x64::mov_rr(code, true, R11, RAX);
+    // a1·b0: the same, its low half's carry out of the middle word an overflow.
+    x64::mov_rr(code, true, RAX, R9);
+    x64::mul_r64(code, R10);
+    x64::alu_rr(code, true, 0x09, RSI, RDX);
+    x64::alu_rr(code, true, 0x01, R11, RAX);
+    x64::setcc_zext(code, Cc::B, RAX);
+    x64::alu_rr(code, true, 0x09, RSI, RAX);
+    // a0·b0: the low word, and its high half plus the middle word's carry an overflow.
+    x64::mov_rr(code, true, RAX, R8);
+    x64::mul_r64(code, R10);
+    x64::alu_rr(code, true, 0x01, RDX, R11);
+    x64::setcc_zext(code, Cc::B, R9);
+    x64::alu_rr(code, true, 0x09, RSI, R9);
+    x64::test_rr(code, true, RSI, RSI);
+    x64::setcc_zext(code, Cc::Ne, RCX);
+}
+
+/// `lo:hi = -(lo:hi)`: `neg lo` sets the borrow (`lo != 0`), `hi = -(hi + borrow)`.
+fn x64_neg128(code: &mut Vec<u8, Alloc<'_>>, lo: XReg, hi: XReg) {
+    x64::neg_r(code, true, lo);
+    x64::alu_ri(code, true, 2, hi, 0); // adc hi, 0
+    x64::neg_r(code, true, hi);
+}
+
 /// Whether an atomic operation on `ty` is one `lock`ed instruction: an integer of 8, 16, 32 or
 /// 64 bits, or a pointer.
 fn x64_atomic_ty(ty: Ty) -> bool {
@@ -5581,7 +6841,7 @@ fn is_x64_pair(view: &View<'_>, inst: usize) -> bool {
     if is_x64_overflow_op(op) {
         let at = to_idx(at_u32(view.data, inst));
         let a_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at)));
-        return a_ty.is_scalar() && a_ty.is_int() && matches!(a_ty.bits(64), 8 | 16 | 32 | 64);
+        return a_ty.is_scalar() && a_ty.is_int() && matches!(a_ty.bits(64), 8 | 16 | 32 | 64 | 128);
     }
     if op == Op::Cmpxchg {
         let at = to_idx(at_u32(view.data, inst));
@@ -5607,6 +6867,15 @@ fn x64_pair_project_src(view: &View<'_>, inst: usize) -> Option<usize> {
 fn x64_pair_member(view: &View<'_>, producer: usize, field: usize) -> Option<(XReg, bool)> {
     if !is_x64_pair(view, producer) {
         return None;
+    }
+    // An `i128` overflow op's value in `rax:rdx` (`write_pair` takes the high half from `rdx`)
+    // and its flag in `rcx`: the staged arm's registers.
+    if is_x64_overflow_op(view.op(producer)) && ty_at(view.tys, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, producer))))) == Ty::I128 {
+        return match field {
+            0 => Some((RAX, false)),
+            1 => Some((RCX, false)),
+            _ => None,
+        };
     }
     if is_x64_overflow_op(view.op(producer)) || view.op(producer) == Op::Cmpxchg {
         return match field {
