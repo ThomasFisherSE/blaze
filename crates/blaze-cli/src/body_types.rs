@@ -136,6 +136,15 @@ impl Kept {
         trees
     }
 
+    /// The command's texts as made so far ([`Kept::lazy_trees`]), whatever graph they were made
+    /// under; `None` before the first ask, or when they could not be made.
+    pub(crate) fn trees_made(&self) -> Option<&'static SyncLazyTrees<'static>> {
+        match self.lazy_trees {
+            Some((_, Ok((trees, _)))) => Some(trees),
+            Some((_, Err(_))) | None => None,
+        }
+    }
+
     /// Seeds `Kept` with an existing command-scoped [`SyncLazyTrees`] (such as the one
     /// `NamesWorld` created during the `Names` stage) so `Heads` and `Bodies` reuse its
     /// already-mapped/decompressed packs and cached checkout files instead of duplicating work.
@@ -257,6 +266,20 @@ impl CachedCheckout {
     }
 }
 
+/// The request's outline of the file the sweep took at checkout path `path` ([`SyncLazyTrees::moved_from`]):
+/// by its name, else, for a module's `x/mod.rs`, by its slot's (`x.rs`, sweep.rs `real_path`),
+/// and only when that outline is of this very path (a read of `x.rs` is not one of `x/mod.rs`).
+fn swept_outline<'o, 'h>(outlined: &'o [crate::engine_tasks::Outlined<'h>], path: &str, alloc: blaze_own::SharedAlloc<'static>) -> Option<&'o crate::engine_tasks::Outlined<'h>> {
+    let at = |name: blaze_drive::Name| outlined.binary_search_by(|one| one.name.cmp(&name)).ok().map(|at| &outlined[at]);
+    let one = at(blaze_drive::Name::file(path.as_bytes())).or_else(|| {
+        let dir = path.strip_suffix("/mod.rs")?;
+        let mut slot = blaze_own::String::from_str_in(dir, alloc);
+        slot.push_str(".rs");
+        at(blaze_drive::Name::file(slot.as_bytes()))
+    })?;
+    (one.path.as_slice() == path.as_bytes()).then_some(one)
+}
+
 type CheckoutBucketSlot = Once<blaze_own::Box<CheckoutNode, blaze_own::SharedAlloc<'static>>>;
 
 struct CheckoutNode {
@@ -302,6 +325,24 @@ impl CheckoutCache {
 
     fn cached_path(&self, inner: &str) -> Option<&str> {
         self.get_node(inner).map(|node| node.path.as_str())
+    }
+
+    /// The path of the first file read so far for which `pick` holds, in bucket order. A
+    /// node still loading (its value not yet published) is not asked: the caller asks after
+    /// the readers joined.
+    fn find(&self, mut pick: impl FnMut(&str, &CachedCheckout) -> bool) -> Option<&str> {
+        for bucket in self.buckets.get()?.iter() {
+            let mut slot = bucket;
+            while let Some(node) = slot.get() {
+                if let Some(value) = node.value.get()
+                    && pick(node.path.as_str(), value)
+                {
+                    return Some(node.path.as_str());
+                }
+                slot = &node.next;
+            }
+        }
+        None
     }
 
     fn get_or_load(
@@ -599,6 +640,8 @@ impl<'f> SyncLazyTrees<'f> {
         root: &Dir<ReadWrite>,
         inner: &str,
     ) -> Result<(&str, &CachedCheckout), bstd::sync::OnceError<core::convert::Infallible>> {
+        #[cfg(test)]
+        edit_under_fault::apply(cx, root, inner);
         self.checkout.get_or_load(cx, root, inner, self.heap.shared())
     }
 
@@ -620,6 +663,35 @@ impl<'f> SyncLazyTrees<'f> {
             return Some(pack_home_fault::WORDS);
         }
         self.refused.get().copied()
+    }
+
+    /// The first checkout file the command's tasks read through this cache as bytes other than
+    /// the ones the request's sweep took (its outline's `source`, engine_tasks.rs
+    /// `edition_source`: the id the outline and lint tasks verify their own reads against,
+    /// work.rs `verified_text`, engine_lints.rs `lint_file_in`), or found absent though the
+    /// sweep took it: the file moved while the command ran (an editor's save, another
+    /// command's edit of the same checkout). The names, heads and bodies read the checkout here
+    /// and file the outline's cells (the sweep's) as what they read, so what they made of it
+    /// would stand when the file is back at the sweep's bytes: the driver owes it
+    /// (engine_check.rs `owe_moved`). A file no outline holds, and one that could not be read,
+    /// is not asked. One walk of the files read, each digest made at its read (rule 74).
+    pub(crate) fn moved_from<'s>(&'s self, outlined: &[crate::engine_tasks::Outlined<'_>]) -> Option<&'s str> {
+        self.checkout.find(|path, now| {
+            let Some(one) = swept_outline(outlined, path, self.heap.shared()) else { return false };
+            let swept = |id: ContentId| crate::engine_tasks::edition_source(id, one.edition) == one.source;
+            // A module slot at both its places: the sweep read neither, so there is nothing to
+            // compare (its finding is the outline's).
+            if core::str::from_utf8(one.path.as_slice()).is_ok_and(|slot| swept(crate::sweep::both_id(slot))) {
+                return false;
+            }
+            match now {
+                CachedCheckout::Utf8 { digest, .. } => !swept(*digest),
+                CachedCheckout::NonUtf8 { bytes, .. } => !swept(ContentId::of(crate::sweep::FILE_DOMAIN, bytes.as_slice())),
+                // Absent now: moved when the sweep found it there.
+                CachedCheckout::Absent => !swept(crate::sweep::ABSENT_ID),
+                CachedCheckout::FsError(_) => false,
+            }
+        })
     }
 
     #[cfg(test)]
@@ -799,6 +871,41 @@ pub(crate) mod pack_home_fault {
                 false
             }
         }
+    }
+}
+
+/// The tests' edit under the command (engine_moved_file_tests.rs): while set, the command's first
+/// read of checkout file `path` through its texts ([`SyncLazyTrees::read_checkout`], where the
+/// names, heads and bodies read the checkout) finds `text` there, written just before, as an
+/// editor's save (or another command's edit of the same checkout) lands between the request's
+/// sweep and its jobs' reads. Applied once; the file keeps the text, as a save does.
+#[cfg(test)]
+pub(crate) mod edit_under_fault {
+    std::thread_local! {
+        static EDIT: core::cell::RefCell<Option<(std::string::String, std::string::String)>> = const { core::cell::RefCell::new(None) };
+        static APPLIED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Write `text` into checkout file `path` at the command's first read of it.
+    pub(crate) fn set(path: &str, text: &str) {
+        EDIT.with_borrow_mut(|edit| *edit = Some((path.to_owned(), text.to_owned())));
+    }
+
+    /// Plant nothing (an edit not yet applied is dropped).
+    pub(crate) fn clear() {
+        EDIT.with_borrow_mut(|edit| *edit = None);
+    }
+
+    /// How many edits were applied on this thread so far.
+    pub(crate) fn applied() -> u32 {
+        APPLIED.get()
+    }
+
+    pub(super) fn apply(cx: &bstd::Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, inner: &str) {
+        let Some((_, text)) = EDIT.with_borrow_mut(|edit| edit.take_if(|(path, _)| path == inner)) else { return };
+        let at = bstd::path::Path::new(inner).expect("the planted edit's path is a path");
+        root.publish(cx, &at, bstd::fs::Content::bytes(text.as_bytes()), bstd::fs::Durable::No).expect("the planted edit is written");
+        APPLIED.set(APPLIED.get().saturating_add(1));
     }
 }
 

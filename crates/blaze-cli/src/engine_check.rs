@@ -4824,6 +4824,7 @@ fn checking<'f, 's: 'f>(
         pipelined: false,
         serve: &serving,
         found_served: false,
+        moved_said: false,
     });
     let drove = match driving.parts() {
         Ok((mut engine, why)) => {
@@ -5892,6 +5893,8 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
     serve: &'d ServeFound<'d, 'r>,
     /// Whether [`serve_found`] ran: once a request, before the first phase after the names.
     found_served: bool,
+    /// Whether [`owe_moved`] said its line: once a request.
+    moved_said: bool,
 }
 
 /// What [`serve_found`] reads beside the drive's tables, made by [`checking`] before the drive,
@@ -6088,7 +6091,13 @@ where
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
     // The Bodies phase's run facts, in this phase's arena: made by `run_phase`, copied into the
     // put below, dropped with the phase's other buffers.
-    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snap, heads_lazy, heads_once)?;
+    // A stage stopped by what its reads met (a module file its names found that the plan did
+    // not hand it, a member's records refusing a file the members record stood): when the
+    // command read a file as bytes other than the sweep's, that is the cause, named (rule 3).
+    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snap, heads_lazy, heads_once).map_err(|error| match moved_path(rq) {
+        Some(path) => CliError::Changed { paths: path.to_owned() },
+        None => error,
+    })?;
     *ran_stage = Some(phase.stage);
     *rq.active = Some(phase);
     // Pipelined: the coordinator filed finished Scripts and Names tasks in order; else it ran
@@ -6106,6 +6115,7 @@ where
         let _ = crate::engine_status::write_status(board, crate::engine_status::Heading::Asked { by }, board.now(clock), &mut text);
         crate::engine_status::put(cx, rq.root, rq.err, text.as_bytes())?;
     }
+    owe_moved(rq, phase.stage)?;
     let merging = clock.now();
     if mixed.is_some() { engine.merge_tasks(phase, &mut *rq.buffers)?; } else { engine.merge(&mut *rq.buffers)?; }
     let merge = clock.now().since(merging).map_or(0, ns);
@@ -6894,6 +6904,67 @@ fn build_heads_overlay(
         overlay.push((name, entry));
     }
     Ok(overlay)
+}
+
+/// A phase that read the checkout through the command's texts (the names, heads and bodies:
+/// body_types.rs `SyncLazyTrees::read_checkout`; scripts pipelined with the names) whose
+/// command read a file as bytes other than the sweep's (`SyncLazyTrees::moved_from`): every
+/// result of the phase is owed (blaze-engine invariant 13), so the next request enters each
+/// again and no certificate stands on it. Those results file the outline's cells (the sweep's
+/// bytes) as what they read, so filed standing they would stand when the file is back at the
+/// sweep's bytes: the check that read a file between two saves then stood as that file's
+/// answer ("its file's text could not be read through its crate's records", a head record
+/// that holds no unit's cell). An outline and a lint verify their own reads (work.rs
+/// `verified_text`, engine_lints.rs `lint_file_in`). Said once on stderr, naming the file.
+fn owe_moved(rq: &mut Drive<'_, '_, '_, '_, '_>, stage: Stage) -> Result<(), CliError> {
+    if !matches!(stage, Stage::Scripts | Stage::Names | Stage::Heads | Stage::Bodies) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if moved_plant::filed_standing() {
+        return Ok(());
+    }
+    let Some(path) = moved_path(rq) else {
+        return Ok(());
+    };
+    for buffer in rq.buffers.iter_mut() {
+        let Buffer { done, owed, .. } = buffer;
+        owed.extend(done.iter().map(|one| one.name));
+    }
+    if !rq.moved_said {
+        rq.moved_said = true;
+        let line = bstd::mem::format_in!(rq.frame, "blaze: `{path}` changed while the command ran: what read it is owed to the next command; run again\n");
+        rq.err.write_all(rq.cx, line.as_bytes())?;
+        rq.err.flush(rq.cx)?;
+    }
+    Ok(())
+}
+
+/// The first checkout file this command read through its texts (the names' and the heads' and
+/// bodies', when not one) as bytes other than the request's sweep took
+/// (body_types.rs `SyncLazyTrees::moved_from`), against the request's outlines as served.
+fn moved_path(rq: &Drive<'_, '_, '_, '_, '_>) -> Option<&'static str> {
+    let outlined = rq.serve.served.get().map_or(rq.outlined, |served| &served.outlined[..]);
+    let names = rq.names.as_ref().and_then(|stage| stage.names.as_ref()).and_then(|names| names.made()).and_then(crate::names::NamesWorld::lazy_trees);
+    [names, rq.bodies.kept.trees_made()].into_iter().flatten().find_map(|trees| trees.moved_from(outlined))
+}
+
+/// The tests' control of [`owe_moved`] (rule 23): while set on this thread, a phase that read a
+/// moved file is filed standing, the bug that kept a check made between two saves as the
+/// checkout's answer.
+#[cfg(test)]
+pub(crate) mod moved_plant {
+    std::thread_local! {
+        static FILED_STANDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn set(on: bool) {
+        FILED_STANDING.set(on);
+    }
+
+    pub(super) fn filed_standing() -> bool {
+        FILED_STANDING.get()
+    }
 }
 
 /// Shares `NamesWorld`'s already-populated command-scoped [`crate::body_types::SyncLazyTrees`]
