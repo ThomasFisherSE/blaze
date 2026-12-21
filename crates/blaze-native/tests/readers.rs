@@ -244,3 +244,24 @@ fn refuses_thin() {
     let refused = ar::read(b"!<thin>\n", alloc).err().expect("a thin archive is refused");
     assert_eq!(refused, ArError::Thin);
 }
+
+/// blaze-native's x86-64 image holds libraries alone: the layout applies AArch64's relocations,
+/// so an x86-64 relocatable object is refused by name before anything of it is read, and a Linux
+/// layout keeps the platform it was made for (the two Linux layouts share their page and header
+/// room). Expected: `Unsupported` naming the x86-64 object; `Layout::of` returning each platform.
+#[test]
+fn refuses_x86_64_objects_by_name() {
+    let alloc = Alloc::global();
+    let file = elf(&[ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &[0xC3], link: 0, info: 0, entsize: 0 }]);
+    let refused = object::read(Platform::LinuxX86_64, &file, alloc).err().expect("an x86-64 object is refused");
+    assert!(
+        matches!(refused, ReadError::Unsupported { what, value: 62, at: 18 } if what.contains("x86-64 relocatable object")),
+        "{refused:?}"
+    );
+    use blaze_native::layout::Layout;
+    for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
+        assert_eq!(Layout::of(platform).platform(), platform);
+    }
+    assert_eq!(Layout::LINUX_X86_64.page, Layout::LINUX_ARM64.page);
+    assert_ne!(Layout::LINUX_X86_64, Layout::LINUX_ARM64);
+}

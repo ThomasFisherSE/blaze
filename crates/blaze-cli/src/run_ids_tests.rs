@@ -1478,3 +1478,28 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
         Ok(_) => panic!("planted control: colliding Target/Macro views unexpectedly passed"),
     }
 }
+/// The grades' digest, which a start list's certificate folds in (start_list.rs
+/// `Certificate::of_answer`), is absent when nothing is graded (so an ungraded run's certificate
+/// is the answer's, unchanged) and differs whenever any crate's grade does. CONTROL: without it,
+/// a run after one at another grade placed the first run's start-list rows as today's and ran
+/// the other grade's code with no record looked up.
+#[test]
+fn the_grades_digest_moves_with_every_grade() {
+    use blaze_ladder::code_records::Grade;
+    assert_eq!(Grades::FAST.digest(), None, "nothing graded: the answer's certificate");
+    assert_eq!(Grades::new(Grade::Fast, Grade::Fast, Grade::Fast, &[([1; 8], Grade::Fast)]).digest(), None);
+    let digests = [
+        Grades::all(Grade::Small).digest(),
+        Grades::all(Grade::Full).digest(),
+        Grades::new(Grade::Full, Grade::Fast, Grade::Fast, &[]).digest(),
+        Grades::new(Grade::Full, Grade::Full, Grade::Small, &[]).digest(),
+        Grades::new(Grade::Full, Grade::Full, Grade::Small, &[([1; 8], Grade::Fast)]).digest(),
+        Grades::new(Grade::Full, Grade::Full, Grade::Small, &[([2; 8], Grade::Fast)]).digest(),
+    ];
+    for (i, a) in digests.iter().enumerate() {
+        assert!(a.is_some(), "graded {i}: a digest");
+        for b in &digests[i + 1..] {
+            assert_ne!(a, b, "two grades, one digest");
+        }
+    }
+}

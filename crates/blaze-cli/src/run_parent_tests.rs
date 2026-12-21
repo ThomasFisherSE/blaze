@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use blaze_emit::Os;
 use blaze_ladder::body_ids::{BodyId, Read};
 use blaze_ladder::code_records::MemoryStore;
 use blaze_ladder::run::special::EntryForm as LineForm;
@@ -101,6 +102,19 @@ impl Resolve for Fixed {
             false => Resolved::Unknown,
         })
     }
+}
+
+/// The records a run asks for are made for this machine's instruction set: `isa` names the
+/// host's, and with it the code key's triple. Before, it refused every host but AArch64 ("code
+/// records are AArch64 and this machine is not"), so no run or test started on x86-64.
+#[test]
+fn the_records_are_made_for_this_machines_instruction_set() {
+    let isa = isa().unwrap_or_else(|why| panic!("a host blaze makes records for: {why}"));
+    let host = if cfg!(target_arch = "x86_64") { blaze_emit::Arch::X86_64 } else { blaze_emit::Arch::Arm64 };
+    assert_eq!(isa.arch, host, "the records' instruction set");
+    assert_eq!(isa.lse, host == blaze_emit::Arch::Arm64, "LSE is an AArch64 feature");
+    let triple = blaze_ladder::code_records::triple(isa);
+    assert!(triple.starts_with(std::env::consts::ARCH), "the code key's triple {triple} names this machine's core");
 }
 
 /// Prints "run_parent: declared once, slot 0 published twice, unknown symbol Unresolved".
@@ -601,7 +615,7 @@ impl Folder for &mut ToyFolder {
 
 pub(super) fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::On, blaze_ladder::run::Panic::Unwind),
         toolchain: blaze_toolchain::PINNED,
@@ -1646,7 +1660,7 @@ fn toy_job_start(item: u128, entry: u128, start: blaze_ladder::run::special::Mak
     name.extend_from_slice(&name_of(item));
     crate::test_drive::Job {
         suite: crate::test_loop::SuiteId(0),
-        order: blaze_ladder::body_ids::Order { tabled: ItemKey(item), kind: blaze_ladder::body_ids::RowKind::Instance },
+        order: blaze_ladder::body_ids::Order { tabled: ItemKey(item), kind: blaze_ladder::body_ids::RowKind::Instance, grade: blaze_ladder::code_records::Grade::Fast },
         name,
         proof: Checked::Clean.runs(ItemKey(item)).expect("a clean body runs"),
         entry: Some(ItemKey(entry)),
@@ -2265,7 +2279,7 @@ fn code_relay_reports_producer_suite_and_supports_suite_private_retry() {
 
     let make_job = |suite: SuiteId| Job {
         suite,
-        order: Order { tabled: ItemKey(1), kind: RowKind::Instance },
+        order: Order { tabled: ItemKey(1), kind: RowKind::Instance, grade: blaze_ladder::code_records::Grade::Fast },
         name: SVec::new_in(heap.shared()),
         proof,
         entry: None,

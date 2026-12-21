@@ -238,7 +238,7 @@ fn native_layout_parts<'a>(
     }
 
     let plan = resolve::plan(platform, &objects, Wanted { roots, rust, libraries }, seed, alloc).map_err(NativeError::Resolve)?;
-    let image = layout::lay(&plan, &objects, layout_of(platform), alloc).map_err(NativeError::Layout)?;
+    let image = layout::lay(&plan, &objects, Layout::of(platform), alloc).map_err(NativeError::Layout)?;
     Ok((image, key, objects.len(), plan.objects.len()))
 }
 
@@ -257,7 +257,7 @@ pub(crate) fn native_library<'a>(
     let identifier = hex_of(&key, &mut hex)?;
     match inputs.platform {
         Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
-        Platform::LinuxArm64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
     }
     Ok(NativeSummary {
         inputs: narrow("inputs", inputs_len)?,
@@ -310,19 +310,6 @@ fn narrow<'a>(what: &'static str, len: usize) -> Result<u32, NativeError<'a>> {
     u32::try_from(len).map_err(|_| NativeError::Write(DylibError::TooLarge { what, len: u64::try_from(len).unwrap_or(u64::MAX) }))
 }
 
-fn layout_of(platform: Platform) -> Layout {
-    match platform {
-        Platform::MacosArm64 => Layout::MACOS_ARM64,
-        Platform::LinuxArm64 => Layout::LINUX_ARM64,
-    }
-}
-
-fn platform_code(platform: Platform) -> u8 {
-    match platform {
-        Platform::MacosArm64 => 0,
-        Platform::LinuxArm64 => 1,
-    }
-}
 
 /// The link line of the program (NATIVE.md 3.2).
 fn link_line<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<LinkLine<'a>, NativeError<'a>> {
@@ -585,7 +572,7 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
     h.update(&NATIVE_FORMAT.to_le_bytes())
         .update(&LAYOUT_VERSION.to_le_bytes())
         .id(inputs.producer.id())
-        .update(&[platform_code(inputs.platform)]);
+        .update(&[inputs.platform.key_byte()]);
     count(&mut h, line.inputs.len());
     for input in line.inputs.iter() {
         let kind = match input.kind() {

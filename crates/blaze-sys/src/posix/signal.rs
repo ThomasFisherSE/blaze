@@ -860,6 +860,62 @@ pub const REG_RAX: c_int = 13;
 /// replaces libc::REG_RIP
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const REG_RIP: c_int = 16;
+/// The other general registers' indexes in `gregs` (sys/ucontext.h), the kernel's order:
+/// `r8` to `r15` at 0 to 7, then `rdi`, `rsi`, (`rbp`), `rbx`, `rdx`, (`rax`), `rcx`, `rsp`.
+/// replaces libc::REG_R8
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R8: c_int = 0;
+/// replaces libc::REG_R9
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R9: c_int = 1;
+/// replaces libc::REG_R10
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R10: c_int = 2;
+/// replaces libc::REG_R11
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R11: c_int = 3;
+/// replaces libc::REG_R12
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R12: c_int = 4;
+/// replaces libc::REG_R13
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R13: c_int = 5;
+/// replaces libc::REG_R14
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R14: c_int = 6;
+/// replaces libc::REG_R15
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_R15: c_int = 7;
+/// replaces libc::REG_RDI
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RDI: c_int = 8;
+/// replaces libc::REG_RSI
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RSI: c_int = 9;
+/// replaces libc::REG_RBX
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RBX: c_int = 11;
+/// replaces libc::REG_RDX
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RDX: c_int = 12;
+/// replaces libc::REG_RCX
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RCX: c_int = 14;
+/// replaces libc::REG_RSP
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RSP: c_int = 15;
+/// `REG_EFL`: `rflags`' index in `gregs`, 17.
+/// replaces libc::REG_EFL
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_EFL: c_int = 17;
+/// `REG_ERR`: the exception's error code, 19 (a page fault's: bit 1 set for a write).
+/// replaces libc::REG_ERR
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_ERR: c_int = 19;
+/// `REG_TRAPNO`: the exception's vector, 20 (14 a page fault).
+/// replaces libc::REG_TRAPNO
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_TRAPNO: c_int = 20;
 
 /// Linux x86-64's machine context: the kernel's `struct sigcontext`
 /// (arch/x86/include/uapi/asm/sigcontext.h) as glibc's sys/ucontext.h declares it: 23 general
@@ -1667,6 +1723,40 @@ mod tests {
             ("REG_RAX", REG_RAX, libc::REG_RAX),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             ("REG_RIP", REG_RIP, libc::REG_RIP),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R8", REG_R8, libc::REG_R8),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R9", REG_R9, libc::REG_R9),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R10", REG_R10, libc::REG_R10),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R11", REG_R11, libc::REG_R11),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R12", REG_R12, libc::REG_R12),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R13", REG_R13, libc::REG_R13),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R14", REG_R14, libc::REG_R14),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_R15", REG_R15, libc::REG_R15),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RDI", REG_RDI, libc::REG_RDI),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RSI", REG_RSI, libc::REG_RSI),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RBX", REG_RBX, libc::REG_RBX),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RDX", REG_RDX, libc::REG_RDX),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RCX", REG_RCX, libc::REG_RCX),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_RSP", REG_RSP, libc::REG_RSP),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_EFL", REG_EFL, libc::REG_EFL),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_ERR", REG_ERR, libc::REG_ERR),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            ("REG_TRAPNO", REG_TRAPNO, libc::REG_TRAPNO),
         ];
         for (name, ours, theirs) in ours {
             assert_eq!(ours, theirs, "{name}");

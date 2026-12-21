@@ -142,7 +142,7 @@ pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<AV
         Some((&VERBATIM, rest)) => (b"", rest),
         _ => match platform {
             Platform::MacosArm64 => (b"_", name.as_bytes()),
-            Platform::LinuxArm64 => (b"", name.as_bytes()),
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => (b"", name.as_bytes()),
         },
     };
     let mut out = AVec::try_with_capacity_in(prefix.len() + rest.len(), alloc).map_err(|_| ResolveError::Alloc)?;

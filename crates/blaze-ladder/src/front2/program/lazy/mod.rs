@@ -181,6 +181,9 @@ struct Rows<'n> {
     /// trait's declaration's (program/seam_rules.rs `track_caller`).
     track_caller: AVec<'n, bool>,
     fn_attrs: AVec<'n, blaze_lir::func::FnAttrs>,
+    /// The fn's `#[target_feature]` set in LIR's form (program.rs `target_features_of`), in
+    /// `text`.
+    target_features: AVec<'n, Span>,
     at: AVec<'n, At>,
     path: AVec<'n, Span>,
     symbol: AVec<'n, Span>,
@@ -204,6 +207,7 @@ impl<'n> Rows<'n> {
             nounwind: AVec::new_in(alloc),
             track_caller: AVec::new_in(alloc),
             fn_attrs: AVec::new_in(alloc),
+            target_features: AVec::new_in(alloc),
             at: AVec::new_in(alloc),
             path: AVec::new_in(alloc),
             symbol: AVec::new_in(alloc),

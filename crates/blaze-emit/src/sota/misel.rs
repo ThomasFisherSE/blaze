@@ -11519,7 +11519,7 @@ fn insert_prologue_epilogue<'a>(
         let canon_clobbers = CallClobbers {
             clobbered: RegSet(mra_out.clobbers.clobbered.0 & !canon_saved_full),
         };
-        let unwind_frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
+        let unwind_frame = blaze_code::unwind::Frame::Arm64 { x_pairs, d_pairs };
 
         let mut framed = MFunc::new(MFuncOpts {
             os: func.os,

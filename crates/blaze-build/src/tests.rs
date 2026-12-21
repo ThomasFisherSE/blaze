@@ -366,6 +366,8 @@ struct TestWorld {
     def_site: Option<crate::CallerSite<'static>>,
     /// The fns declared `#[unsafe(naked)]` (`Adts::fn_attrs`; tests/asm.rs).
     naked: blaze_own::AVec<'static, ItemKey>,
+    /// Each fn's `#[target_feature]` set in LIR's form (`Adts::target_features`).
+    target_features: blaze_own::AVec<'static, (ItemKey, &'static str)>,
 }
 
 /// Where every expression is, to `Adts::caller_site` (tests/track_caller.rs).
@@ -430,6 +432,7 @@ impl TestWorld {
             fn_trait_method: None,
             def_site: None,
             naked: blaze_own::AVec::new_in(alloc),
+            target_features: blaze_own::AVec::new_in(alloc),
         }
     }
 
@@ -1008,6 +1011,10 @@ impl Adts for TestAdts<'_> {
             blaze_lir::func::FnAttrs::default()
         }
     }
+
+    fn target_features(&self, owner: ItemKey) -> &str {
+        self.world.target_features.iter().find(|r| r.0 == owner).map_or("", |r| r.1)
+    }
 }
 
 const MAIN: ItemKey = ItemKey(1);
@@ -1068,7 +1075,7 @@ fn emits(built: &Built<Global>, refused: &[blaze_lir::Op]) {
     let mut vias = Vec::new_in(Global);
     vias.resize(built.refs.len(), blaze_emit::Via::Address);
     let mut code = blaze_emit::Code::new_in(Global);
-    let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs };
+    let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
     match blaze_emit::emit(built.func.verified(), &vias, isa, &mut code) {
         Ok(()) => {}
         Err(blaze_emit::EmitError::Unsupported { op, .. }) if refused.contains(&op) => {}
@@ -1266,6 +1273,28 @@ fn a_call_names_its_callee() {
     let text = blaze_lir::print(built.func.view());
     assert!(text.contains("ref ref0 = func 0"), "{text}");
     assert!(text.lines().any(|l| l.contains("call") && l.contains("ref0")), "{text}");
+}
+
+/// `#[target_feature(enable = "avx2")] fn main() -> i32 { f(41) }`: the body's LIR is built
+/// for the fn's features (`Adts::target_features`, LIR `features`), which the inliner's subset
+/// rule reads (blaze-lir inline.rs `features_within`). Before, no builder set them: every body
+/// was built for the target's base.
+///
+/// Prints: `test tests::a_body_is_built_for_its_target_features ... ok`
+#[test]
+fn a_body_is_built_for_its_target_features() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], I32);
+    w.func(7, "f", &[I32], I32);
+    w.target_features.push((ItemKey(1), "+avx,+avx2"));
+    let mut b = BodyBuf::new();
+    let path = b.path("f");
+    let callee = b.e(Expr::Path(path));
+    let arg = b.int(41, None);
+    let args = b.exprs_list(&[arg]);
+    let root = b.e(Expr::Call { callee, args });
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(built.func.view().features, b"+avx,+avx2", "main's features are its own");
 }
 
 /// `#[rustc_legacy_const_generics(1)] fn vget<const N: i32>(v: i32) -> i32;`
@@ -2871,7 +2900,7 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
         vias.resize(built.refs.len(), blaze_emit::Via::Address);
         let mut code = blaze_emit::Code::new_in(alloc);
         let os = if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux };
-        let isa = blaze_emit::Isa { lse: true, os };
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os };
         blaze_emit::emit(built.func.verified(), &vias, isa, &mut code).unwrap_or_else(|e| panic!("{e}"));
         let mut table_at: Vec<(u32, u64), A> = Vec::new_in(alloc);
         for r in code.relocs.iter() {

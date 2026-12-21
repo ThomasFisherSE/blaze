@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, Target, TrapRow, TrapSource, Word};
+use blaze_code::record::{Arch, CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, Target, TrapRow, TrapSource, Word};
 use blaze_lir::Verified;
 use blaze_lir::legalize::LegalizeError;
 use blaze_own::Alloc;
@@ -30,6 +30,7 @@ use crate::{
 /// piece 0's, moved whole to crates/blaze-tier/src/names.rs (rule 30), so every tier names
 /// outside references one way.
 pub use blaze_tier::{Named, Names, Outside};
+use blaze_tier::TierError;
 
 /// Why a function was not emitted as a code record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +50,12 @@ pub enum RecordEmitError {
     /// The build's trap source `ordinal` names an `unreachable` past the function's
     /// `unreachables` (blaze-code record.rs `TrapSource`): the build and the function disagree.
     TrapOrdinal { ordinal: u32, unreachables: u32 },
+    /// No tier emits this function for `arch` as asked: `why` names what was asked that the
+    /// tier there does not make (on x86-64, a convention of AArch64's Sota tier alone).
+    NoTier { arch: Arch, why: &'static str },
+    /// The tier asked for by name (`emit_sota_x64_record`: the x86-64 Sota tier alone) refused
+    /// the function for `arch`, as its `refusal` says.
+    Refused { arch: Arch, refusal: TierError },
 }
 
 impl fmt::Display for RecordEmitError {
@@ -60,6 +67,8 @@ impl fmt::Display for RecordEmitError {
             RecordEmitError::CAddend { of, addend } => write!(f, "data holds the address of {of}, a C name, plus {addend}: a C name is bound by `dlsym` alone, with no addend"),
             RecordEmitError::Legalize(why) => why.fmt(f),
             RecordEmitError::TrapOrdinal { ordinal, unreachables } => write!(f, "the build's trap source names `unreachable` {ordinal}, and the function has {unreachables}: the build's trap table and its function are out of step"),
+            RecordEmitError::NoTier { arch, why } => write!(f, "no tier emits this function for {}: {why}", arch.name()),
+            RecordEmitError::Refused { arch, refusal } => write!(f, "for {}, {refusal}", arch.name()),
         }
     }
 }
@@ -124,6 +133,9 @@ pub(crate) fn emit_record_sourced<'a>(
         None => func,
         Some(owned) => owned.view(),
     };
+    if isa.arch == Arch::X86_64 {
+        return emit_x64(func, names, isa, traps, alloc).map(|(record, insts)| (record, insts, called));
+    }
     let mut out = Code::new_in(alloc);
     let mut form = Form::new_in(alloc);
     pass::run(
@@ -146,6 +158,39 @@ pub(crate) fn emit_record_sourced<'a>(
     }
     let mut record = CodeRecord::new_in(alloc);
     record.code.extend_from_slice(&out.bytes);
+    if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
+        pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
+    }
+    let insts = form_into(form, &mut record, names, traps)?;
+    Ok((record, insts, called))
+}
+
+/// The x86-64 record of `func` (legalized): pass_x64.rs's code, its rows, and its frame word
+/// (blaze-code unwind.rs form 2) with one unwind row a call.
+fn emit_x64<'a>(
+    func: blaze_lir::View<'_>,
+    names: &dyn Names,
+    isa: Isa,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(CodeRecord<'a>, u32), RecordEmitError> {
+    let mut code = blaze_own::Vec::new_in(alloc);
+    let mut form = Form::new_in(alloc);
+    let mut rows = blaze_own::Vec::new_in(alloc);
+    crate::pass_x64::run(func, isa, &mut code, &mut form, &mut rows, alloc).map_err(RecordEmitError::Emit)?;
+    let mut record = CodeRecord::for_arch(Arch::X86_64, alloc);
+    record.code.extend_from_slice(&code);
+    blaze_code::unwind::fill(&mut record, blaze_code::unwind::Frame::X64_PLAIN, &rows)
+        .map_err(|_| RecordEmitError::Emit(EmitError::Record { why: "the unwind rows of an x86-64 frame" }))?;
+    let insts = form_into(form, &mut record, names, traps)?;
+    Ok((record, insts))
+}
+
+/// A pass's record-form rows into `record` (its architecture already set): the relro part, the
+/// source positions, the parts' alignments, each site of the architecture's kind, the words and
+/// the trap rows. Answers the bytes of instructions.
+fn form_into<'a>(form: Form<Alloc<'a>>, record: &mut CodeRecord<'a>, names: &dyn Names, traps: &[TrapSource]) -> Result<u32, RecordEmitError> {
+    let x64 = record.arch == Arch::X86_64;
     record.relro.extend_from_slice(&form.relro);
     record.positions = form.positions;
     // What each part asks of its placement: the most its data rows' alignments (pass/sites.rs).
@@ -154,13 +199,16 @@ pub(crate) fn emit_record_sourced<'a>(
     for row in form.sites.iter() {
         let site = match row.to {
             SiteTo::Relro(index) => {
-                Site { at: row.at, kind: SiteKind::Relro, target: NO_TARGET, addend: form.data_at[index as usize] }
+                let kind = if x64 { SiteKind::RipRelro } else { SiteKind::Relro };
+                Site { at: row.at, kind, target: NO_TARGET, addend: form.data_at[index as usize] }
             }
             SiteTo::Import(to) => {
-                let target = target_of(&mut record, names, to, 0)?;
-                let kind = match row.call {
-                    true => SiteKind::Call,
-                    false => SiteKind::Load,
+                let target = target_of(record, names, to, 0)?;
+                let kind = match (x64, row.call) {
+                    (false, true) => SiteKind::Call,
+                    (false, false) => SiteKind::Load,
+                    (true, true) => SiteKind::RipCall,
+                    (true, false) => SiteKind::RipLoad,
                 };
                 Site { at: row.at, kind, target, addend: 0 }
             }
@@ -171,12 +219,9 @@ pub(crate) fn emit_record_sourced<'a>(
         let target = match row.to {
             WordTo::OwnCode => OWN_CODE,
             WordTo::OwnRelro => OWN_RELRO,
-            WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
+            WordTo::Import(to) => target_of(record, names, to, row.addend)?,
         };
         record.words.push(Word { at: row.at, target, addend: row.addend });
-    }
-    if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
-        pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
     }
     for source in traps {
         let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
@@ -184,7 +229,7 @@ pub(crate) fn emit_record_sourced<'a>(
         };
         record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
     }
-    Ok((record, form.insts, called))
+    Ok(form.insts)
 }
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal

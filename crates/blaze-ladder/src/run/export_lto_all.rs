@@ -195,9 +195,9 @@ pub fn extract_direct_calls(
     for i in 0..view.sites() {
         let site = view.site(i);
         let is_direct_call = match site.kind {
-            SiteKind::Call => true,
+            SiteKind::Call | SiteKind::RipCall | SiteKind::RipJump => true,
             SiteKind::Load => arch != Arch::Arm64 || is_arm64_br_x16(code, site.at.saturating_add(8)),
-            SiteKind::Relro => false,
+            SiteKind::Relro | SiteKind::RipLoad | SiteKind::RipRelro => false,
         };
         if !is_direct_call {
             continue;
@@ -3165,7 +3165,7 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         base_opts.machine = arm64_machine();
         let prod = Some([0x77; 32]);
 
@@ -3388,7 +3388,7 @@ mod tests {
             store: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None })),
             shared,
         };
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
 
         // 1. Cold run: all 4 rows optimize; non-workspace `lib_outer` inlines `lib_leaf`!

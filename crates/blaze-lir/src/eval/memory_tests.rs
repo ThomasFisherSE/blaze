@@ -307,3 +307,47 @@ fn pointers_into_one_slot_compare_by_offset() {
     let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
     assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(1), Val::Int(0)]));
 }
+
+/// The atomics on the evaluator's one thread, at `i8` where a signed and an unsigned order
+/// differ: `atomic_rmw max` of 0xf0 (-16) and 5 leaves 5 and gives 0xf0; `umax` of 5 and 0x80
+/// leaves 0x80; `nand` of 0x80 and 0xc0 leaves `!(0x80 & 0xc0)`, 0x7f; a `cmpxchg` expecting
+/// 0x7f writes 7 and gives `{0x7f, true}`; one expecting 0x7f again writes nothing and gives
+/// `{7, false}`; after a fence an `atomic_load` reads the 7 and, after an `atomic_store` of 3, a
+/// load reads 3. lir.md's read-modify-write: the value there before, the operation's written.
+/// Expected: `test eval::memory_tests::atomics_read_modify_and_write_on_one_thread ... ok`.
+#[test]
+fn atomics_read_modify_and_write_on_one_thread() {
+    use crate::flags::{AtomicRmw, Ordering};
+    let seq = Flags::NONE.with_ordering(Ordering::SeqCst);
+    let (i8, i1) = (Ty::I8, Ty::I1);
+    let mut b = start(&[], &[i8, i8, i8, i8, i1, i8, i1, i8, i8]);
+    let s = b.slot(1, 0, SlotKind::Temp);
+    let p = b.slot_addr(s);
+    let at = MemAttrs::aligned(0);
+    let k = |b: &mut Builder<Global, Full>, v: u128| b.iconst(Ty::I8, v);
+    let first = k(&mut b, 0xf0);
+    b.store(Flags::NONE, first, p, 0, at);
+    let five = k(&mut b, 5);
+    let max = b.atomic_rmw(AtomicRmw::Max, seq, p, five, at);
+    let high = k(&mut b, 0x80);
+    let umax = b.atomic_rmw(AtomicRmw::Umax, seq, p, high, at);
+    let mask = k(&mut b, 0xc0);
+    let nand = b.atomic_rmw(AtomicRmw::Nand, seq, p, mask, at);
+    let (expect, seven) = (k(&mut b, 0x7f), k(&mut b, 7));
+    let failure = seq.with_failure(Ordering::SeqCst);
+    let swapped = b.cmpxchg(failure, p, expect, seven, at);
+    let (there, ok) = (b.project(swapped, 0), b.project(swapped, 1));
+    let nine = k(&mut b, 9);
+    let kept = b.cmpxchg(failure, p, expect, nine, at);
+    let (there_again, ok_again) = (b.project(kept, 0), b.project(kept, 1));
+    b.fence(seq);
+    let read = b.atomic_load(Ty::I8, seq, p, at);
+    let three = k(&mut b, 3);
+    b.atomic_store(seq, three, p, at);
+    let last = b.load(Ty::I8, Flags::NONE, p, 0, at);
+    b.ret(&[max, umax, nand, there, ok, there_again, ok_again, read, last]);
+    let f = b.finish_checked().expect("f builds");
+    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
+    let want = [0xf0, 5, 0x80, 0x7f, 1, 7, 0, 7, 3].map(Val::Int).to_vec();
+    assert_eq!(outcome, Outcome::<Global>::Returned(want));
+}

@@ -325,7 +325,7 @@ fn optimized_equals_export_with_rust_tls() {
                 let facts = check::elf(&b).unwrap();
                 assert_eq!(facts.tls, Some((0, 8, 16)));
             }
-            Platform::Wasm64 => {}
+            Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("the loop covers the arm64 platforms"),
         }
     }
 }

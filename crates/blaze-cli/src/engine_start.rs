@@ -836,6 +836,18 @@ fn build_page_reuse_oracle<'a, 'm>(
     Ok((Some(PageReuseOracle { bits: curr.bits, changed_pages, skipped_changed }), Some(curr)))
 }
 
+/// The grades a `run` or `test` makes its program's instances at (blaze-ladder code_records.rs
+/// `Grade`): every crate at the grade the test switch [`crate::run_ids::GRADE_SWITCH`] names when
+/// `env` sets it, else none graded. A switch naming no grade is refused by name.
+pub(crate) fn run_grades(env: Option<&bstd::env::Env>) -> Result<crate::run_ids::Grades<'static>, CliError> {
+    let value = env.and_then(|env| env.get(&bstd::env::VarName::new(crate::run_ids::GRADE_SWITCH).ok()?).ok().flatten());
+    match crate::run_ids::Grades::of_switch(value) {
+        Ok(Some(grade)) => Ok(crate::run_ids::Grades::all(grade)),
+        Ok(None) => Ok(crate::run_ids::Grades::FAST),
+        Err(refused) => Err(CliError::Start(StartError::BodyIds { shown: std::format!("{refused}").into_boxed_str() })),
+    }
+}
+
 /// The body ids of the answer at its root (run_ids.rs): one get when a start under this root
 /// wrote them, else incrementally updated from the prior `RunIds` record via page diff when
 /// unchanged crates/files/checks stand (producing 100% byte-identical bytes), or walked fresh
@@ -940,11 +952,7 @@ fn native_empty_memo_key(
     crates: &[(blaze_id::CrateItemKey, &str, Key, Option<(blaze_drive::Name, Key, ContentId)>)],
 ) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(NATIVE_EMPTY_MEMO_DOMAIN);
-    let platform_byte: u8 = match platform {
-        blaze_ladder::native_links::Platform::MacosArm64 => 0,
-        blaze_ladder::native_links::Platform::LinuxArm64 => 1,
-    };
-    h.update(&[platform_byte]).id(producer.id());
+    h.update(&[platform.key_byte()]).id(producer.id());
     match sdk {
         None => {
             h.update(&[0]);
@@ -1041,7 +1049,7 @@ pub(crate) fn native_image_for_cached<'r>(
         let platform = crate::native_image::platform()?;
         let sdk = match platform {
             blaze_ladder::native_links::Platform::MacosArm64 => Some(standing.resolve_sdk(cx).ok()?.identity()),
-            blaze_ladder::native_links::Platform::LinuxArm64 => None,
+            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => None,
         };
         let first = closure.first()?;
         let root = (0..list.len()).find(|&r| list.key(r) == first.key)?;
@@ -1186,6 +1194,7 @@ fn run_program_with(
     let asked = crate::run_ids::Asked::default();
     let began = phases.now();
     let ids = body_ids(cx, &mut standing, list, &asked, bump)?;
+    let ids = ids.graded(run_grades(launch.env)?);
     let ids_ns = phases.since(began);
     phases.mark_cx(cx, "body_ids", frame);
     // The line's table half now: the table itself is handed to the parent below.
@@ -1193,13 +1202,14 @@ fn run_program_with(
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
     let builder = program::run_builder(cx, root, picked.edition, producer, heap, frame)?;
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, alloc);
+    let certificate = crate::start_list::Certificate::of_answer(&standing, ids.grades());
     let mut made = Some(ids);
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
     let cert = body_ids_cert(standing.root, standing.scope);
     let shape = ContentId::of(RUN_SHAPE, picked.root.as_bytes());
     let today = crate::start_list::Today {
-        certificate: crate::start_list::Certificate::of_answer(&standing),
+        certificate,
         name: crate::start_list::ListName::of(&shape),
         tables: [blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0), blaze_cas::Key(native.key.0)],
     };
@@ -1532,6 +1542,7 @@ pub(crate) fn run_tests_status(
         phases.mark_cx(cx, "test_inventory", frame);
         let began = phases.now();
         let (ids, decoded_curr_root) = body_ids_with_root(cx, &mut standing, list, &asked, bump)?;
+        let ids = ids.graded(run_grades(launch.env)?);
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
@@ -1539,7 +1550,7 @@ pub(crate) fn run_tests_status(
         let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
         let isa = crate::run_parent::isa().map_err(parent)?;
         let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-        let certificate = crate::start_list::Certificate::of_answer(&standing);
+        let certificate = crate::start_list::Certificate::of_answer(&standing, ids.grades());
         let tools_digest = crate::test_cache::tools_digest(&standing.tools);
         let curr_root = match decoded_curr_root {
             Some(root) => Some(root),

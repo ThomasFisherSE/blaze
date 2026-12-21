@@ -132,6 +132,15 @@ pub trait KeptBodies {
     /// implementations may persist deterministic checked records for dependency and toolchain
     /// bodies into the content-addressed store (rule 51).
     fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) {}
+
+    /// Whether a graded make may inline the body of the fn `tabled` (body_ids.rs
+    /// `BodyIds::inline_cover`: the toolchain's and the locked crates' bodies, whose text a
+    /// crate-grain fact in the record's key covers). A source that knows no crate answers
+    /// `false`, and a graded make then inlines nothing.
+    fn may_inline(&self, tabled: ItemKey) -> bool {
+        let _ = tabled;
+        false
+    }
 }
 
 /// Whether checker key `key` is a fn declared in a body: the inner bit of its library key

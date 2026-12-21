@@ -1457,7 +1457,7 @@ impl<'v, 'r, 'a> Composer<'v, 'r, 'a> {
             }
         }
         self.out.frame = frame + 16 * self.pairs.len() as u32;
-        self.out.unwind_frame = Some(Frame { x_pairs, d_pairs });
+        self.out.unwind_frame = Some(Frame::Arm64 { x_pairs, d_pairs });
         Ok(())
     }
 

@@ -55,7 +55,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_emit::{Isa, Os};
+use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ladder::body_ids::{self, BodyIds, DeclaredList, Form, How, Make, RowKind, Scratch, Unkeyed, Walk, WalkError};
@@ -205,8 +205,9 @@ pub enum ParentError {
     NotStored { symbol: [u8; 32] },
     /// The entry of `symbol` does not read.
     Entry { symbol: [u8; 32], why: EntryError },
-    /// Code records are AArch64 (blaze-emit): the run mode does not start on another machine.
-    NotAarch64,
+    /// blaze-emit makes no code for this machine (`Isa::HOST` is `None`: it makes AArch64 code
+    /// for macOS and Linux, x86-64 code for Linux): the run mode does not start on it.
+    NoCodeArch,
     /// A record's file name or the records folder.
     Path(PathError),
     /// Writing or looking at a record's file.
@@ -366,7 +367,7 @@ impl ParentError {
             | ParentError::Store { .. }
             | ParentError::NotStored { .. }
             | ParentError::Entry { .. }
-            | ParentError::NotAarch64
+            | ParentError::NoCodeArch
             | ParentError::Path(_)
             | ParentError::Fs(_)
             | ParentError::Home(_)
@@ -440,7 +441,7 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::NotAarch64 => write!(f, "{rule}: code records are AArch64 and this machine is not"),
+            ParentError::NoCodeArch => write!(f, "{rule}: blaze-emit makes no code for this machine (AArch64 macOS or Linux, x86-64 Linux)"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
@@ -468,18 +469,10 @@ impl From<WireError> for ParentError {
     }
 }
 
-/// The machine the records are made for: this one (the program runs on it).
+/// The machine the records are made for: this one (the program runs on it), as blaze-emit
+/// names it (`Isa::HOST`, the one home of which machines it makes code for).
 pub(crate) fn isa() -> Result<Isa, ParentError> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err(ParentError::NotAarch64);
-    }
-    Ok(Isa {
-        lse: true,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    })
+    Isa::HOST.ok_or(ParentError::NoCodeArch)
 }
 
 /// What the program's records are made for, the code key's builder half. THE COMMAND'S PANIC
@@ -906,6 +899,11 @@ impl Make for VerifiedRunMaker<'_> {
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         self.flush_pending_local();
         self.inner.make(grant, tabled, name, entry)
+    }
+
+    fn make_graded(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], grade: blaze_ladder::code_records::Grade, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        self.flush_pending_local();
+        self.inner.make_graded(grant, tabled, name, grade, entry)
     }
 
     fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {

@@ -43,7 +43,7 @@ pub enum Synthetic<'n> {
 /// `name` as a linker-defined name of `platform`'s images, or `None` for an ordinary name.
 pub fn of(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
     match platform {
-        Platform::LinuxArm64 => (name == b"__dso_handle").then_some(Synthetic::DsoHandle),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => (name == b"__dso_handle").then_some(Synthetic::DsoHandle),
         Platform::MacosArm64 => macho(name),
     }
 }

@@ -226,7 +226,7 @@ fn the_profile_orders_and_is_in_the_identity() {
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(blaze_code::record::Arch::Arm64), 0, Alloc::global()).unwrap();
     assert_eq!(laid.placed[0].symbol, sym("second"));
     let mut out = Vec::new_in(Alloc::global());
     let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
@@ -1455,7 +1455,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
             Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
         ],
     ] {
-        let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+        let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
             panic!("lay_out must succeed");
         };
         assert_eq!(laid.imports.len(), 3);
@@ -1485,7 +1485,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         Data { target: Target { space: Space::Static, symbol: sym("S_WEAK") }, bytes: &zero_word, align: 8, words: &words_weak, outside: &outside_weak, place: DataPlace::ReadOnly },
     ];
     let members_c = [Member { symbol: sym("main"), record: view_c, tier: Some(Tier::Fast) }];
-    let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(), 0, alloc) else {
+    let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
         panic!("lay_out with data must succeed");
     };
     let find_weak = |name: &str| laid_data.imports.iter().find(|i| i.name == name).map(|i| i.weak);
@@ -1517,7 +1517,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
             crate::optimized::Member02 { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
             crate::optimized::Member02 { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
         ];
-        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(blaze_code::record::Arch::Arm64), 0, alloc) else {
             panic!("lay_out_records must succeed");
         };
         let is_weak02 = |name: &str| laid02.imports.iter().find(|i| i.name == name).map(|i| i.weak);
@@ -1715,7 +1715,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         &[],
         sym("main"),
         None,
-        elf::plan(),
+        elf::plan(blaze_code::record::Arch::Arm64),
         0,
         alloc,
     )
@@ -1734,7 +1734,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         &[],
         sym("main"),
         None,
-        elf::plan(),
+        elf::plan(blaze_code::record::Arch::Arm64),
         0,
         alloc,
     )
@@ -1982,7 +1982,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::LinuxArm64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
-            Platform::Wasm64 => unreachable!(),
+            Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("the loop covers the arm64 platforms"),
         }
         for workers in [2usize, 4, 8] {
             let runner = ThreadExportRunner::new(workers);
@@ -2079,4 +2079,81 @@ fn export_par_scaling_benchmark() {
             times.sign_ns as f64 / 1e6,
         );
     }
+}
+
+/// A standalone Linux AArch64 ELF exported with NO native image still declares both
+/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
+/// bind at load time without requiring an explicit `-lm` native library.
+#[test]
+fn elf_without_native_image_needs_libc_and_libm() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "elf-libm",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        symbol_names: &[],
+    };
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+    let facts = check::elf(&out).expect("check::elf");
+    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+
+    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let mut strtab_va = None;
+    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
+        })
+        .expect("DT_STRTAB in PT_LOAD");
+    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
+    for &name_off in needed_offs.iter() {
+        let start = strtab_off + name_off;
+        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
+        needed_names.push(&out[start..start + len]);
+    }
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
 }

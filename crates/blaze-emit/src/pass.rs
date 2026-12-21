@@ -179,6 +179,10 @@ pub(crate) fn run<A: Allocator>(
     reach: Reach,
     scratch: blaze_own::Alloc<'_>,
 ) -> Result<(), EmitError> {
+    // The pass writes AArch64 instructions alone: any other core is refused, never emitted.
+    if isa.arch != crate::Arch::Arm64 {
+        return Err(EmitError::Signature { why: "the Reference pass emits AArch64 alone" });
+    }
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
@@ -717,15 +721,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Data row `row`'s index among the rows placed after the code, placed once.
     fn place_data(&mut self, row: u32) -> u32 {
-        match self.data_index[row as usize] {
-            NONE => {
-                self.placed.push(row);
-                let index = self.placed.len() as u32 - 1;
-                self.data_index[row as usize] = index;
-                index
-            }
-            index => index,
-        }
+        sites::place_row(&mut self.placed, &mut self.data_index, row)
     }
 
     /// The literal word of function reference `r`, made once per place, and how it is called.

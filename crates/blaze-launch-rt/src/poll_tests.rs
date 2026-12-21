@@ -80,7 +80,7 @@ fn record(rows: u32) -> std::vec::Vec<u8> {
     let mut e = Emitted::new_in(alloc);
     e.code.extend_from_slice(&[0u8; 24]);
     e.frame = 16;
-    e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+    e.unwind_frame = Some(Frame::Arm64 { x_pairs: 1, d_pairs: 0 });
     for i in 0..rows {
         e.live.push(Live { value: 3 * i, place: place_of(i) });
     }

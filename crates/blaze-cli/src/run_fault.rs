@@ -29,7 +29,7 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeView, Held, Subject};
+use blaze_code::record::{Arch, CodeView, Held, Subject};
 use blaze_code::trap::{self, Reason, TrapAt};
 use blaze_launch::wire::fault::{Callers, Fault, NAMED_CALLERS, Placed, Regs, Spot};
 use blaze_typeck::ItemKey;
@@ -77,8 +77,11 @@ pub(crate) struct Report {
     fault: Fault,
     at: Option<Named>,
     touched: Option<Named>,
-    /// The trap at the pc, when the pc is in a function's code and the word there is a `brk`.
+    /// The trap at the pc, when the pc is in a function's code and the instruction there is its
+    /// architecture's trap (`brk`, `ud1`).
     trap: Option<TrapAt>,
+    /// The instruction set of the record the pc is in, when it was read.
+    arch: Option<Arch>,
     /// The function whose call the trap follows.
     callee: Option<Named>,
     /// Where the trap row's construct is written, when the row has a site `sites` placed.
@@ -115,9 +118,13 @@ pub(crate) fn report(fault: Fault, places: &mut dyn Places, record: Option<Resul
     };
     let mut trap = None;
     let mut unread = None;
+    let mut arch = None;
     match (record, fault.at) {
         (Some(Ok(bytes)), Some(spot)) => match CodeView::read(bytes) {
-            Ok(view) => trap = trap::at(&view, spot.offset),
+            Ok(view) => {
+                arch = Some(view.arch());
+                trap = trap::at(&view, spot.offset);
+            }
             Err(why) => unread = Some(Unread::Decode(why)),
         },
         (Some(Err(why)), _) => unread = Some(Unread::File(why)),
@@ -132,7 +139,37 @@ pub(crate) fn report(fault: Fault, places: &mut dyn Places, record: Option<Resul
             *named = spot.map(|spot| places.named(spot.symbol.0));
         }
     }
-    Report { fault, at, touched, trap, callee, site, unread, subject, callers }
+    Report { fault, at, touched, trap, arch, callee, site, unread, subject, callers }
+}
+
+/// General register `n` of `arch` by its assembler name (`Held::Reg` numbers them as the
+/// architecture encodes them: AArch64's `xN`; x86-64's `rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi,
+/// r8..r15`).
+struct RegName(Arch, u8);
+
+impl fmt::Display for RegName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const X86_64: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+        match (self.0, X86_64.get(usize::from(self.1))) {
+            (Arch::Arm64, _) => write!(f, "x{}", self.1),
+            (Arch::X86_64, Some(name)) => f.write_str(name),
+            // The record's seal refuses a held register past r15 (blaze-code record.rs).
+            (Arch::X86_64, None) => write!(f, "x86-64 register {}", self.1),
+        }
+    }
+}
+
+/// The trap instruction the code stopped on, with its code: AArch64's `brk #imm16`, x86-64's
+/// `ud1` carrying the code in its displacement (blaze-code x64.rs).
+struct TrapSaid(Arch, u32);
+
+impl fmt::Display for TrapSaid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Arch::Arm64 => write!(f, "`brk #{:#x}`", self.1),
+            Arch::X86_64 => write!(f, "`ud1` with code {:#x}", self.1),
+        }
+    }
 }
 
 /// `; called from <each named caller> +<offset>, .., and N more (the walk ended: <why>)`: the
@@ -159,14 +196,15 @@ fn callers_said(f: &mut fmt::Formatter<'_>, walked: &Callers, named: &[Option<Na
 }
 
 /// What a trap row says the switched value is, read from the fault's registers (the child's,
-/// at the `brk`): ` it read 0x3 (x9)`; ` it read a value the code holds in x9, and this host
-/// sent no registers`; nothing when the row says the value is not known.
-fn held_value(f: &mut fmt::Formatter<'_>, held: Held, regs: Option<&Regs>) -> fmt::Result {
+/// at the trap): ` it read 0x3 (x9)`; ` it read a value the code holds in x9, and this host
+/// sent no registers`; nothing when the row says the value is not known. The register is named
+/// as the record's `arch` names it.
+fn held_value(f: &mut fmt::Formatter<'_>, held: Held, regs: Option<&Regs>, arch: Arch) -> fmt::Result {
     match held {
         Held::Unknown => Ok(()),
         Held::Reg(n) => match regs.and_then(|regs| regs.general(n)) {
-            Some(value) => write!(f, ": it read {value:#x} (x{n})"),
-            None => write!(f, ": it read the value in x{n}, and the program sent no registers on this host"),
+            Some(value) => write!(f, ": it read {value:#x} ({})", RegName(arch, n)),
+            None => write!(f, ": it read the value in {}, and the program sent no registers on this host", RegName(arch, n)),
         },
         // A slot's value is in the child's stack; it sends the registers alone.
         Held::Stack(offset) => match regs {
@@ -267,8 +305,9 @@ impl fmt::Display for Report {
                 None => f.write_str("its pc is not read on this host")?,
             },
         }
-        if let Some(trap) = self.trap {
-            write!(f, ": `brk #{:#x}`: {}", trap.reason.code(), trap.reason.says())?;
+        // A trap is read only from a record that read, so its architecture is known.
+        if let (Some(trap), Some(arch)) = (self.trap, self.arch) {
+            write!(f, ": {}: {}", TrapSaid(arch, trap.reason.code()), trap.reason.says())?;
             // WHICH construct, from the record's trap table: only what the row says.
             if let Some(row) = trap.construct {
                 write!(f, ": {}", row.kind.construct())?;
@@ -281,7 +320,7 @@ impl fmt::Display for Report {
                     (None, None) => f.write_str(" (the build kept no site: it was made outside any of the body's expressions, or that expression has no range in its item's text)")?,
                 }
                 write!(f, " {}", row.kind.happened())?;
-                held_value(f, row.held, self.fault.regs.as_ref())?;
+                held_value(f, row.held, self.fault.regs.as_ref(), arch)?;
                 if let (Some(subject), Some(named)) = (row.subject, &self.subject) {
                     subject_said(f, &subject, named)?;
                 }

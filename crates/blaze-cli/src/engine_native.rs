@@ -267,8 +267,9 @@ pub(crate) struct ExportNative<'a> {
 
 /// The install name every image links and the launcher has already loaded.
 const LIB_SYSTEM: &[u8] = b"/usr/lib/libSystem.B.dylib";
-/// The base C library soname every Linux image links and the launcher has already loaded.
+/// The base C and math library sonames every Linux image links and the launcher has already loaded.
 const LIBC_LINUX: &[u8] = b"libc.so.6";
+const LIBM_LINUX: &[u8] = b"libm.so.6";
 
 /// Why an ELF shared object's headers could not be inspected by [`elf_holds_native`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,7 +292,8 @@ impl fmt::Display for ElfNativeRead {
 }
 
 /// Whether the arm64 ELF shared object `file` holds native code of the program's crates: a byte
-/// of `.text`, or a `DT_NEEDED` library besides `libc.so.6` (which the launcher already has).
+/// of `.text`, or a `DT_NEEDED` library besides `libc.so.6` / `libm.so.6` (which the launcher
+/// already has).
 fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     let u16_at = |at: usize| file.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes).ok_or(ElfNativeRead::Bounds("an ELF header field"));
     let u32_at = |at: usize| file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or(ElfNativeRead::Bounds("an ELF field"));
@@ -379,7 +381,7 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
             let name_off = usize::try_from(val).map_err(|_| ElfNativeRead::Bounds("DT_NEEDED offset"))?;
             let rest = strtab.get(name_off..).ok_or(ElfNativeRead::Bounds("DT_NEEDED"))?;
             let name = rest.split(|b| *b == 0).next().unwrap_or(rest);
-            if name != LIBC_LINUX {
+            if name != LIBC_LINUX && name != LIBM_LINUX {
                 return Ok(true);
             }
         }
@@ -573,14 +575,14 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
     let described = descriptor.words > 0 || descriptor.inits > 0 || descriptor.pointers > 0;
     let holds = match platform {
         Platform::MacosArm64 => described || macho_holds_native(payload).map_err(refused)?,
-        Platform::LinuxArm64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
     };
     if !holds {
         return Ok(None);
     }
     let shadows_pure = match platform {
         Platform::MacosArm64 => macho_exports_pure_symbol(payload),
-        Platform::LinuxArm64 => elf_exports_pure_symbol(payload),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => elf_exports_pure_symbol(payload),
     };
     let load_mode = if descriptor.inits > 0 || shadows_pure {
         NativeLoadMode::Eager
@@ -702,13 +704,6 @@ pub(crate) struct ScriptIn<'a> {
     pub(crate) payload: &'a [u8],
 }
 
-/// The image's platform as one byte of the key.
-fn platform_code(platform: Platform) -> u8 {
-    match platform {
-        Platform::MacosArm64 => 0,
-        Platform::LinuxArm64 => 1,
-    }
-}
 
 /// The store key of the native image linking `crates` (content-addressed by native link inputs
 /// alone, before the work): excludes the program's identity and pure-Rust crates with empty link
@@ -717,7 +712,7 @@ fn platform_code(platform: Platform) -> u8 {
 /// whose stubs state the libraries' install names.
 pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
-    h.update(&[platform_code(platform)]).update(&producer.id().0);
+    h.update(&[platform.key_byte()]).update(&producer.id().0);
     let contributing = crates.iter().filter(|c| contributes_native(c)).count();
     h.update(&u64::try_from(contributing).unwrap_or(u64::MAX).to_le_bytes());
     for (idx, c) in crates.iter().enumerate() {
@@ -806,7 +801,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
             }
         },
-        Platform::LinuxArm64 => (None, crate::native_runner_c::TargetSdk::LinuxHost),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => (None, crate::native_runner_c::TargetSdk::LinuxHost),
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
@@ -1039,7 +1034,10 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
     let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
-    let has_extra_lib = image.libraries.iter().any(|l| l.install().as_bytes() != LIB_SYSTEM && l.install().as_bytes() != LIBC_LINUX);
+    let has_extra_lib = image.libraries.iter().any(|l| {
+        let install = l.install().as_bytes();
+        install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
+    });
     if !has_text && image.words.is_empty() && image.inits == 0 && image.tls.is_empty() && !has_extra_lib {
         return Ok(None);
     }
@@ -1111,7 +1109,7 @@ pub(crate) fn image_in<'w>(
     let sdk = match (platform, sdk) {
         (Platform::MacosArm64, Some(sdk)) => Some(sdk),
         (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
-        (Platform::LinuxArm64, _) => None,
+        (Platform::LinuxArm64 | Platform::LinuxX86_64, _) => None,
     };
     let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
     let record_name = Name::new(Kind::Native, key.0);
@@ -1408,7 +1406,7 @@ mod tests {
     fn sdk_key(f: &Fixture) -> Option<blaze_apple_sdk::SdkId> {
         match f.platform {
             Platform::MacosArm64 => Some(f.sdk.identity()),
-            Platform::LinuxArm64 => None,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
         }
     }
 
@@ -1615,8 +1613,9 @@ mod tests {
         std::println!("engine_native: a stub's install name moves the image's own key; the SDK's version and build move its key, its folder does not");
     }
 
-    /// Linux ELF shared objects: `elf_holds_native` reports `false` for a bare `libc.so.6`-only
-    /// image with empty `.text`, and `true` when the image links an extra library (`libm.so.6`).
+    /// Linux ELF shared objects: `elf_holds_native` reports `false` for a bare
+    /// `libc.so.6`+`libm.so.6`-only image with empty `.text`, and `true` when the image links an
+    /// extra library (`libgcc_s.so.1`).
     #[test]
     fn elf_holds_native_detects_extra_libraries_and_empty_text() {
         let f = fixture(b"engine_native elf holds");
@@ -1624,6 +1623,7 @@ mod tests {
         let ask = NativeAsk { producer: f.producer, home: None, words: &f.words, fs: f.io.need_fs().expect("files") };
         let empty = leak(table(&[]));
         let with_m = leak(table(&["m"]));
+        let with_gcc_s = leak(table(&["gcc_s"]));
         let mut store = Model::default();
         let bare = image_in(
             &cx,
@@ -1635,7 +1635,7 @@ mod tests {
             &f.scratch,
         )
         .expect("bare linux image");
-        assert_eq!(elf_holds_native(store.image(bare.key)), Ok(false), "empty .text + libc.so.6 alone holds no native code");
+        assert_eq!(elf_holds_native(store.image(bare.key)), Ok(false), "empty .text + libc.so.6/libm.so.6 alone holds no native code");
         let linked_m = image_in(
             &cx,
             &mut store,
@@ -1646,7 +1646,18 @@ mod tests {
             &f.scratch,
         )
         .expect("linux image linking libm");
-        assert_eq!(elf_holds_native(store.image(linked_m.key)), Ok(true), "DT_NEEDED libm.so.6 holds native dependency");
+        assert_eq!(elf_holds_native(store.image(linked_m.key)), Ok(false), "DT_NEEDED libm.so.6 is already provided by the launcher");
+        let linked_gcc_s = image_in(
+            &cx,
+            &mut store,
+            &[CrateIn { package: "app", links: links(1), table: with_gcc_s, script: None }],
+            Platform::LinuxArm64,
+            None,
+            &ask,
+            &f.scratch,
+        )
+        .expect("linux image linking libgcc_s");
+        assert_eq!(elf_holds_native(store.image(linked_gcc_s.key)), Ok(true), "DT_NEEDED libgcc_s.so.1 holds native dependency");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! records what a reader of the slot word would see after every step, and two threads firing
 //! one stub. Each test prints the line its doc comment names.
 
-use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{Arch, CodeRecord, Site, SiteKind, Space, Symbol, Target};
 use blaze_code::unwind::Frame;
 use blaze_launch::wire::run::{Declared, Down, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
@@ -210,7 +210,7 @@ fn scenario(plant: Plant) -> Seen {
     let bytes = record(alloc);
     let source = One { id: RecordId(blaze_blake3::hash(&bytes)), bytes };
     let mut memory = Sim::new(alloc);
-    let mut mode = RunMode::new(alloc);
+    let mut mode = RunMode::new(Arch::Arm64, alloc);
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
     let mut woken = Vec::new_in(alloc);
 
@@ -265,4 +265,47 @@ fn one_need_one_placement_and_the_order_holds() {
     let planted = scenario(Plant::StoreBeforeRegister);
     assert_eq!(planted.unwalkable, 1, "the plant is caught");
     println!("run_mode: one need, one placement; plant StoreBeforeRegister caught");
+}
+
+/// An AArch64 record published to a run whose code is x86-64 is refused by name before a byte
+/// of it is copied: the placer completes each site by its own kind, so the record would be
+/// placed whole and its words run as other instructions. Prints "run_mode: a record of another
+/// instruction set is refused".
+#[test]
+fn a_record_of_another_instruction_set_is_refused() {
+    let alloc = Alloc::global();
+    let bytes = record(alloc);
+    let source = One { id: RecordId(blaze_blake3::hash(&bytes)), bytes };
+    let mut memory = Sim::new(alloc);
+    let mut mode = RunMode::new(Arch::X86_64, alloc);
+    let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
+    let mut woken = Vec::new_in(alloc);
+
+    let entry = mode.start(F, &mut acts).expect("the entry is numbered");
+    carry(&mut mode, &mut acts, &source, &mut memory, Plant::None, &mut woken);
+    mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
+    mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("a stub fires");
+    carry(&mut mode, &mut acts, &source, &mut memory, Plant::None, &mut woken);
+    mode.sent();
+
+    let mut down = std::vec::Vec::new();
+    let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
+    Down::Publish { slot: Slot(7), tier: Tier::Zero, record: source.id }.encode(2, &mut down).expect("Publish encodes");
+    mode.on(Event::Frame(&down), &mut acts).expect("the parent's answer");
+    let (slot, record) = acts
+        .iter()
+        .find_map(|act| match *act {
+            Act::Place { slot, record } => Some((slot, record)),
+            _ => None,
+        })
+        .expect("the answer asks for a placement");
+    let refused = mode.place(slot, record, &source, &mut memory, Plant::None, &mut acts);
+    assert!(
+        matches!(refused, Err(RunModeError::Arch { arch: Arch::Arm64, runs: Arch::X86_64, .. })),
+        "an AArch64 record in an x86-64 run: {refused:?}"
+    );
+    let copies = memory.log.iter().filter(|&&(_, step)| step == Step::Copy).count();
+    assert_eq!(copies, 0, "nothing of the refused record was copied");
+    println!("run_mode: a record of another instruction set is refused");
 }

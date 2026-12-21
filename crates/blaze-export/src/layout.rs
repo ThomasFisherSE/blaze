@@ -28,7 +28,8 @@
 //! nothing but its input: no map order, no machine.
 
 use blaze_code::a64::{ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
-use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
+use blaze_code::x64;
+use blaze_code::record::{Arch, CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
@@ -59,6 +60,9 @@ pub struct Plan {
     pub page: u64,
     pub text_at: u64,
     pub const_head: u64,
+    /// The code's architecture: every record's (refused otherwise, `ExportError::Arch`), and
+    /// how its sites are completed.
+    pub arch: Arch,
 }
 
 /// A function placed: its home, the length of its code, its tier (`None`: made by the export),
@@ -110,6 +114,8 @@ pub(crate) fn dedup_imports(imports: &mut AVec<'_, Import<'_>>) {
 /// The program laid out: each region's bytes at its image offset, and what the loader fixes.
 pub struct Laid<'a, 'r> {
     pub page: u64,
+    /// The code's architecture ([`Plan::arch`]).
+    pub arch: Arch,
     /// The code: image offsets `[text_at, text_at + text.len())`.
     pub text_at: u64,
     pub text: AVec<'a, u8>,
@@ -178,6 +184,8 @@ pub(crate) trait LayoutMember {
     fn word(&self, i: usize) -> Word;
     fn target(&self, i: usize) -> Target;
     fn traps(&self) -> usize;
+    /// The architecture of [`Self::code`].
+    fn arch(&self) -> Arch;
     fn is_made_start(&self) -> bool;
     /// Invokes `f` once per direct call/tail-call site targeting an in-program `Space::Func`,
     /// in code offset order (preserving callsite multiplicity).
@@ -212,13 +220,16 @@ impl LayoutMember for Member<'_> {
     fn traps(&self) -> usize {
         self.record.traps()
     }
+    fn arch(&self) -> Arch {
+        self.record.arch()
+    }
     fn is_made_start(&self) -> bool {
         self.tier.is_none()
     }
     fn for_each_direct_call(&self, mut f: impl FnMut(Symbol)) {
         for s in 0..self.record.sites() {
             let site = self.record.site(s);
-            if site.kind == SiteKind::Call
+            if site.kind.is_call()
                 && site.target != NO_TARGET
                 && let Ok(idx) = usize::try_from(site.target)
             {
@@ -232,7 +243,7 @@ impl LayoutMember for Member<'_> {
     fn for_each_code_func_load(&self, mut f: impl FnMut(Symbol)) {
         for s in 0..self.record.sites() {
             let site = self.record.site(s);
-            if site.kind == SiteKind::Load
+            if matches!(site.kind, SiteKind::Load | SiteKind::RipLoad)
                 && site.target != NO_TARGET
                 && let Ok(idx) = usize::try_from(site.target)
             {
@@ -976,6 +987,7 @@ impl<'a> ConstAndData<'a> {
         drop(tls_targets);
         Ok(Laid {
             page: plan.page,
+            arch: plan.arch,
             text_at: plan.text_at,
             text,
             const_at,
@@ -1101,6 +1113,11 @@ fn align_up_u64(offset: u64, align: u64) -> u64 {
 /// tail-call instruction: >99% of normal functions end with `ret` in their last 1-2 words, cutting
 /// instruction scanning traffic by >100x on large binaries.
 fn is_trap_stub<M: LayoutMember>(m: &M) -> bool {
+    // The scan reads AArch64 words; x86-64 code is never taken for a stub, so it keeps its
+    // place in the order (where a function goes, never what it does).
+    if m.arch() != Arch::Arm64 {
+        return false;
+    }
     let code = m.code();
     if code.len() < 4 || code.len() % 4 != 0 {
         return false;
@@ -1852,6 +1869,9 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         if member.record.positions() != 0 {
             return Err(blaze_code::image::ImageError::UnresolvedPosition { symbol: member.symbol, row: member.record.position(0) }.into());
         }
+        if member.record.arch() != plan.arch {
+            return Err(ExportError::Arch { symbol: member.symbol, record: member.record.arch(), file: plan.arch });
+        }
         by_symbol.push(i as u32);
     }
     by_symbol.sort_unstable_by(|&a, &b| members[a as usize].symbol.cmp(&members[b as usize].symbol));
@@ -1929,7 +1949,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         let m = &members[i as usize];
         let site_targets = (0..m.record.sites())
             .map(|s| m.record.site(s))
-            .filter(|s| s.kind != SiteKind::Relro)
+            .filter(|s| !s.kind.is_relro())
             .map(|s| s.target);
         let word_targets = (0..m.record.words())
             .map(|w| m.record.word(w).target)
@@ -2044,6 +2064,47 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                 let site = m.record.site(s);
                 let pc = at_home + u64::from(site.at);
                 let x = (local_start as u64) + u64::from(site.at);
+                if site.kind.arch() == Arch::X86_64 {
+                    // An x86-64 site (blaze-code x64.rs): a target whose address the layout
+                    // knows is reached directly (a load becomes `lea`, a call `call rel32`); a C
+                    // name or a thread-local's index through its word. The field counts from its
+                    // own end, so `pc` is the field's address.
+                    if site.kind.is_relro() {
+                        let to = relro_slice[i as usize] + u64::from(site.addend);
+                        x64::direct(slice, x, pc, site.kind, to, symbol)?;
+                        continue;
+                    }
+                    let t = m.record.target(site.target as usize);
+                    match t.space {
+                        Space::Tls => {
+                            if site.kind.is_call() {
+                                return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                            }
+                            let Some(index) =
+                                tls_targets_slice.binary_search_by_key(&t.symbol, |&(s, _)| s).ok().and_then(|idx| u32::try_from(idx).ok())
+                            else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            x64::through_word(slice, x, pc, site.kind, tls_indices_at + 8 * u64::from(index), symbol)?;
+                        }
+                        Space::Outside | Space::WeakOutside => {
+                            let Some(index) = indices_view.import_of(t.symbol) else {
+                                unreachable!("every outside target of a placed record was gathered above");
+                            };
+                            x64::through_word(slice, x, pc, site.kind, got_at + 8 * index as u64, symbol)?;
+                        }
+                        Space::Func | Space::Static | Space::Vtable => {
+                            if site.kind.is_call() && t.space != Space::Func {
+                                return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                            }
+                            let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            x64::direct(slice, x, pc, site.kind, to, symbol)?;
+                        }
+                    }
+                    continue;
+                }
                 if site.kind == SiteKind::Relro {
                     let to = relro_slice[i as usize] + u64::from(site.addend);
                     let first = expect(slice, x, ADRP, symbol, "adrp")?;
@@ -2510,7 +2571,7 @@ mod bolt_tests {
         let hot = [sym("hot_loop"), sym("hot_a"), sym("hot_b"), sym("hot_c"), sym("hot_d"), sym("hot_e")];
         let profile = Profile { digest: [0xAB; 32], hot: &hot };
 
-        for plan in [macho::plan(), elf::plan()] {
+        for plan in [macho::plan(), elf::plan(blaze_code::record::Arch::Arm64)] {
             for prof in [None, Some(profile)] {
                 let laid_v1 = lay_out(&v1_members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
                 let laid_v2 = lay_out_records(&v2_members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();

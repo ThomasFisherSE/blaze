@@ -188,12 +188,13 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
     }
 }
 
-/// Linux's root: this launcher's own thread-local, at one offset from `tpidr_el0` on every
-/// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
-/// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// Linux's root: this launcher's own thread-local, at one offset from the thread pointer
+/// (`tpidr_el0`, `%fs`) on every thread (the launcher is the executable, so its thread-locals
+/// are in the static TLS block). The getter stores a thread's table pointer here (the
+/// descriptor's `root` has `ROOT_OWN`).
+#[cfg(target_os = "linux")]
 #[thread_local]
-static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
+pub(super) static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
 
 /// The descriptor's `root` word on macOS: `key * 8`, the key's TSD slot from `tpidrro_el0 & !7`
 /// (rule 45: the private layout pthread_getspecific itself reads, pinned by blaze-emit's
@@ -221,8 +222,25 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
     Ok(offset | blaze_code::tls::ROOT_OWN)
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux only.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
-fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS and Linux" })
+/// The descriptor's `root` word on x86-64 Linux: `&ROOT - %fs`, with `ROOT_OWN` set. The offset
+/// is negative (TLS variant 2: the executable's block ends at the thread pointer), which the
+/// form's 63 signed bits say (blaze-code tls.rs `own_root`); the access sequence sign-extends
+/// them and adds the thread pointer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn root_word(_key: u64) -> Result<u64, RunModeError> {
+    let offset = (ROOT.as_ptr() as u64).wrapping_sub(thread_pointer()) as i64;
+    blaze_code::tls::own_root(offset).ok_or(RunModeError::TlsRoot { offset: offset as u64 })
+}
+
+/// The calling thread's thread pointer on x86-64 Linux: the `%fs` base, read as the word at
+/// `%fs:0`, which holds the thread control block's own address (the psABI's TLS layout, which
+/// glibc's `tcbhead_t.tcb` and musl's `pthread.self` both keep), so no `rdfsbase` (an
+/// instruction the kernel may not enable) and no system call.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn thread_pointer() -> u64 {
+    let tp: u64;
+    // SAFETY: reads one word of this thread's own TCB, which the C library mapped before this
+    // thread ran and keeps for its life; writes nothing.
+    unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags)) };
+    tp
 }

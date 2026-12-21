@@ -24,7 +24,7 @@ use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, Stati
 /// name blaze-build.
 pub use blaze_build::OverflowChecks;
 pub use blaze_build::Panic;
-use blaze_emit::{Code, EmitError, Isa, Os, Via};
+use blaze_emit::{Code, EmitError, Isa, Via};
 use blaze_own::Alloc;
 use blaze_typeck::{
     Adt, CheckError, DiagCode, ExprId, InferCtx, ItemKey, LangItem, List, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys,
@@ -115,6 +115,10 @@ pub enum RunError {
     /// The build of `function` asked the seam to normalize a projection and got no type: `why`
     /// names the trait, `Self`'s form and the solver's error (the seam's `last_projection`).
     Projection { function: Named, why: Box<str> },
+    /// A graded make of `function` (code_records.rs `Grade`; run/make_one.rs
+    /// `Maker::graded_over`) had its module refused by the inliner or its reference tables:
+    /// `why` is export_lto.rs `ExportLtoError`'s words.
+    Graded { function: Named, why: Box<str> },
     /// A call of a trait's fn found no impl to run. `path` is the callee's name where the front
     /// end gives it (the seam's `item_named`). `at` is the FORM of the call's `Self`
     /// (callee_shown.rs `self_shown`): "a tuple", "a closure", "an ADT `path`", .., so a gap of
@@ -249,6 +253,7 @@ impl core::fmt::Display for RunError {
                 None => write!(f, "`{function}` at {at} reaches item {:#x} at {args} (no path in the front end), {gap}", callee.0),
             },
             RunError::Projection { function, why } => write!(f, "`{function}`: a projection the seam did not normalize: {why}"),
+            RunError::Graded { function, why } => write!(f, "`{function}`: its graded code record was not made: {why}"),
             RunError::LeftOut { function, item, path, why } => match path {
                 Some(path) => write!(f, "`{function}` needs `{path}` ({:#x}), which the program left out: {why}", item.0),
                 None => write!(f, "`{function}` needs item {:#x}, which the program left out: {why}", item.0),
@@ -389,6 +394,7 @@ impl RunError {
             | RunError::Callee { ref function, .. }
             | RunError::LeftOut { ref function, .. }
             | RunError::Projection { ref function, .. }
+            | RunError::Graded { ref function, .. }
             | RunError::Resolve { ref function, .. }
             | RunError::NoBuiltinCall { ref function, .. }
             | RunError::Vtable { ref function, .. }
@@ -1180,6 +1186,10 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         self.0.fn_attrs(owner)
     }
 
+    fn target_features(&self, owner: ItemKey) -> &str {
+        self.0.target_features(owner)
+    }
+
     /// The front end resolves the function's own or inherited caller-tracking attribute.
     /// Trait methods are resolved to their concrete impl item first so an impl-only
     /// `#[track_caller]` (such as `Result::from_residual`) matches between caller and callee.
@@ -1433,16 +1443,9 @@ impl Built {
     }
 }
 
-/// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
-/// (Armv8.1); the code runs in this process, so its system is this one's.
+/// The machine the code is emitted for: the code runs in this process, so this one.
 fn isa() -> Isa {
-    Isa {
-        lse: true,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    }
+    Isa::HOST.expect("blaze runs only on a machine blaze-emit makes code for (blaze-emit `Isa::HOST`)")
 }
 
 /// The thread-locals' descriptor static: not an item of the program, so a key of its own,
@@ -1883,12 +1886,53 @@ pub fn build_records<P: FrontEnd>(program: &mut P, records: &mut crate::code_rec
 /// [`build_records`] over the new front end, the program read as [`build_new`] reads it: the
 /// run path of `blaze run` on front2 (run.md piece 3).
 pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, records: &mut crate::code_records::RecordRun<'_>, alloc: Alloc<'static>) -> Result<(), RunError> {
+    with_records_program(files, root, new, records, None, alloc, |program, records| build_records(program, records, alloc))
+}
+
+/// [`build_records_new`] as a census of the walk (`records` a
+/// [`RecordRun::census`](crate::code_records::RecordRun::census)): the program read by the
+/// survey front ([`Front2Program::survey`]), so a reached fn that does not check is LEFT OUT
+/// (named in `left_out` with its cause) and each refusal of an instance (a left-out callee, the
+/// builder's, the emitter's) is filed in `refused` by its fn and typed name, the walk going on.
+/// Never run: what it counts is what a run's walk meets and what each tier makes of the bodies
+/// built.
+pub fn census_records_new(
+    files: &[SourceFile<'_>],
+    root: &str,
+    new: NewFront<'_>,
+    records: &mut crate::code_records::RecordRun<'_>,
+    left_out: &mut Vec<(Box<str>, crate::front2::program::LeftOut), Global>,
+    refused: &mut Vec<(Box<str>, Box<str>), Global>,
+    alloc: Alloc<'static>,
+) -> Result<SurveyCounts, RunError> {
+    with_records_program(files, root, new, records, Some(left_out), alloc, |program, records| {
+        let mut counts = SurveyCounts { built: 0, tried: 0, no_instance: Vec::new_in(Global) };
+        let overflow = records.builder.settings.overflow_checks;
+        let panic = crate::panic_strategy::of_strategy(records.builder.settings.panic);
+        let ub = blaze_build::UbChecks::of_debug_assertions(records.builder.settings.debug_assertions);
+        let plan = BuildPlan { entry: BuildEntry::Program, stub_refusals: false, overflow, ub, panic };
+        build_from(program, Some((refused, &mut counts)), Some(records), plan, alloc)?;
+        Ok(counts)
+    })
+}
+
+/// The record path's program over the new front end, handed to `then` with `records`: its
+/// inputs made from the key's strategy (`records.builder`), so the code and the key it is filed
+/// under cannot disagree (rule 21) and nothing compares two copies. With `left_out`, read by
+/// the survey front ([`Front2Program::survey`]); without, by the strict one.
+fn with_records_program<R>(
+    files: &[SourceFile<'_>],
+    root: &str,
+    new: NewFront<'_>,
+    records: &mut crate::code_records::RecordRun<'_>,
+    left_out: Option<&mut Vec<(Box<str>, crate::front2::program::LeftOut), Global>>,
+    alloc: Alloc<'static>,
+    then: impl FnOnce(&mut Front2Program<'_>, &mut crate::code_records::RecordRun<'_>) -> Result<R, RunError>,
+) -> Result<R, RunError> {
     let key = records.builder.settings.overflow_checks;
     if new.overflow != key {
         return Err(RunError::OverflowDisagrees { walk: new.overflow, key });
     }
-    // The record path: the program's inputs are made from the key's strategy, so the code and
-    // the key it is filed under cannot disagree (rule 21) and nothing compares two copies.
     let panic = crate::panic_strategy::of_strategy(records.builder.settings.panic);
     let tc = crate::library_set::toolchain_for(files, root, new, panic, alloc)?;
     let texts = ProgramTexts::new(files, root, new, &tc, panic)?;
@@ -1898,8 +1942,12 @@ pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>
     let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, erased.bump()).map_err(|e| RunError::Names { shown: std::format!("{e}").into_boxed_str() })?;
-    let mut program = Front2Program::new(&names, &frame, files, alloc).map_err(RunError::Front2)?;
-    build_records(&mut program, records, alloc)
+    let mut program = match left_out {
+        Some(left_out) => Front2Program::survey(&names, &frame, files, left_out, alloc),
+        None => Front2Program::new(&names, &frame, files, alloc),
+    }
+    .map_err(RunError::Front2)?;
+    then(&mut program, records)
 }
 
 /// What [`build_survey`] tried: instances built clean, instances tried, and the generic fns no
@@ -1964,6 +2012,7 @@ fn filed(sink: &mut Sink<'_>, e: RunError) -> Result<(), RunError> {
             (function, format!("callee {shown}: {gap}").into_boxed_str())
         }
         RunError::Projection { function, why } => (function, format!("Projection: {why}").into_boxed_str()),
+        RunError::Graded { function, why } => (function, format!("graded: {why}").into_boxed_str()),
         // Grouped by the item and its cause, so each left-out item is one class.
         RunError::LeftOut { function, item, path, why } => {
             let shown = path.as_deref().map_or_else(|| format!("{:#x}", item.0), |p| format!("`{p}`"));
@@ -2276,6 +2325,7 @@ fn stubbed(e: &RunError) -> bool {
             | RunError::CodeRecord { .. }
             | RunError::Callee { .. }
             | RunError::Projection { .. }
+            | RunError::Graded { .. }
             | RunError::LeftOut { .. }
             | RunError::ConstAt { .. }
             | RunError::Resolve { .. }

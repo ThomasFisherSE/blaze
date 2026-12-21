@@ -42,7 +42,7 @@ fn back(lent: Lent<Sim, StoreAlloc>) -> Sim {
 /// What the lazy parent builds for (run_parent.rs `builder_for`), with a fixed toolchain id.
 fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
         tier: TierName::Reference,
         settings: Settings { overflow_checks: OverflowChecks::On, debug_assertions: false, panic: PanicStrategy::Unwind },
         toolchain: ToolchainId([7; 32]),
@@ -186,7 +186,7 @@ fn every_covered_input_moved_alone_is_a_miss() {
     let body_key = ContentId::of("code store test body check", b"1");
     let record = |key: ContentId, read: Read, fact: Read, producer: &blaze_ids::producer::ProducerId<CodeBuilder>| {
         let reads = [read];
-        record_key(symbol, &BodyId { key, reads: &reads }, &[fact], &base, producer)
+        record_key(symbol, &BodyId { key, reads: &reads }, &[fact], &base, producer, blaze_ladder::code_records::Grade::Fast)
     };
     let record_base = record(body_key, read, fact, &producer);
     let other_producers = Producers::for_tests(b"code store stale: another code builder");

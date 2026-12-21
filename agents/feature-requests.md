@@ -121,3 +121,24 @@ Format for new entries:
 - **Kind**: `strictness/lint`
 - **Friction / Bug**: blaze-sql's test did `include_str!("../../../blaze-profile/sql/views.sql")`, so a crate's tests depended on another crate's files with no dependency edge to say so; the graph showed blaze-profile with no users while one existed. The smoke harness diagnosed a failed step with `blaze debug sql`, a command the CLI no longer has, so its diagnosis always failed; blaze-script's list of expected commands still names `debug sql` and `daemon`.
 - **Request**: A lint refuses `include_str!`/`include_bytes!` of a path outside the crate's own directory; a script's `blaze` subcommands are checked against blaze-cli's one command table at build time.
+
+### 2026-12-02 — A narrow integer kept zero-extended is used where its sign is needed
+
+- **Area**: `crates/blaze-emit/src/sota/x86_64.rs` (and any emitter keeping narrow values widened)
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: The x86-64 Sota tier keeps every value below 64 bits zero-extended in its register, and these operations read it as if it were sign-extended or 64 bits wide: `ashr`, narrow rotates, `smin`/`smax`, `smulhi`, signed `icmp` and `smul_overflow` at `i1`, `sext` from `i1`, and shift counts not taken modulo the width. Each was a silent miscompile that only a differential test found, and the x86 tests' width list left out `i1`, where the sign is the only bit.
+- **Request**: The emitter's register value carries its extension as a type (`Zext { bits }`), and an operation that needs the sign takes a `Sext { bits }` proof made only by the one sign-extending helper, so reading a narrow value as signed cannot compile; every emitter's run tests take their widths from one list that includes `i1`.
+
+### 2026-12-02 — LIR's evaluator lacked atomics, so no tier's atomics were checked against it
+
+- **Area**: `crates/blaze-lir/src/eval/memory.rs`, every tier's run tests
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: `atomic_rmw`, `cmpxchg`, `atomic_load`, `atomic_store` and `fence` fell to the evaluator's "this operation" refusal, so a test comparing a tier's atomics with the evaluator panicked instead of comparing; nothing listed which operations the evaluator cannot run. Separately, the mid-end's `add x, x -> shl x, 1` was wrong at `i1` (a shift's amount is taken modulo the width), found only by a random program at the hot profile.
+- **Request**: A test enumerates `Op::ALL` and fails for any operation the evaluator neither runs nor refuses by a named, listed reason; every strength-reduction rewrite that makes a shift amount is checked against the evaluator at every width, `i1` included.
+
+### 2026-12-02 — One x86-64 feature bit stands for several CPU features
+
+- **Area**: `crates/blaze-tier/src/regs.rs` (`Machine::BMI2`), `crates/blaze-emit/src/sota/x86_64.rs`
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: The x86-64 Sota tier emits `lzcnt`, `tzcnt` and `popcnt` when `Machine::BMI2` is set, but those are the LZCNT, BMI1 and POPCNT features, not BMI2; no machine sets the bit today, so the mismatch is latent until one does.
+- **Request**: A feature bit per CPUID feature the emitters test (or one `X86Level` type, v1 to v4, that names what each level implies), and each instruction's encoder takes the proof of its own feature.

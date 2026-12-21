@@ -36,9 +36,26 @@ pub mod tbd;
 pub mod unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted
-/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 on both).
+/// (Mach-O on macOS, ELF on Linux) and the architecture.
+///
+/// [`Platform::LinuxX86_64`] names an image of LIBRARIES ALONE: the layout's relocations are
+/// AArch64's, so [`object::read`] refuses every x86-64 relocatable object by name, and an image
+/// for it holds `DT_NEEDED` sonames and nothing laid out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     MacosArm64,
     LinuxArm64,
+    LinuxX86_64,
+}
+
+impl Platform {
+    /// The platform's byte in every key over native inputs (a compile unit's, an image's, the
+    /// empty image's memo): fixed per platform, never reused.
+    pub const fn key_byte(self) -> u8 {
+        match self {
+            Platform::MacosArm64 => 0,
+            Platform::LinuxArm64 => 1,
+            Platform::LinuxX86_64 => 2,
+        }
+    }
 }

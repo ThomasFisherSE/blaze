@@ -126,7 +126,7 @@ fn run(old: bool) -> [u64; 4] {
     let outer = function([0xA19, 0xA20, 0xA21, 0xA22], 1, false);
     let inner = function([0xB19, 0xB20, 0xB21, 0xB22], 0, old);
     // Both frames say the same: a frame record and the pairs x19:x20 and x21:x22.
-    let frame = Frame { x_pairs: 0b11, d_pairs: 0 };
+    let frame = Frame::Arm64 { x_pairs: 0b11, d_pairs: 0 };
 
     let mut outer_rec = Emitted::new_in(alloc);
     outer_rec.code.extend_from_slice(&outer);

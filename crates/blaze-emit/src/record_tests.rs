@@ -25,11 +25,10 @@ use blaze_own::{AVec, Alloc};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
-    bulk_tests::bulk,
     pass::sites::UNALIGNED_ADDRESS,
     record::emit_record_up_to,
     reloc_tests::reader,
-    tests::{ISA, callee, caller_of, one, sum_func},
+    tests::{ISA, bulk, callee, caller_of, one, sum_func},
 };
 
 /// The symbol the tests give `of`: the hash of its `Debug` text.
@@ -81,6 +80,40 @@ fn sealed_of(func: View<'_>, names: &dyn Names, isa: Isa) -> Result<(Sealed<'sta
     let (record, insts, _) = emit_record_up_to(blaze_lir::verify(func).expect("the test's function is LIR"), names, &crate::RoutinePlaces::NONE, isa, BULK_INLINE_MOST, Alloc::global())?;
     let sealed = record.seal().unwrap_or_else(|why| panic!("the emitted record does not seal: {why}\n{}", blaze_lir::print(func)));
     Ok((sealed, insts))
+}
+
+/// An x86-64 record keeps the promise by its sites (record_check.rs `x64_sites`): the x86-64
+/// Reference tier's record of a call through an import word passes `no_address_word`; the
+/// same bytes with the call's head changed to a jump, or a value baked into its field, do not.
+#[test]
+fn an_x86_64_record_is_checked_by_its_sites() {
+    let isa = Isa { arch: blaze_code::record::Arch::X86_64, lse: false, os: crate::Os::Linux };
+    let (caller, ()) = caller_of(Ty::I32);
+    let (sealed, insts) = sealed_of(caller.view(), &ByPlace, isa).expect("the x86-64 Reference tier emits a call");
+    let bytes = encode(&sealed);
+    let view = CodeView::read(&bytes).expect("the record reads");
+    let calls = (0..view.sites()).filter(|&i| view.site(i).kind == SiteKind::RipCall).count();
+    assert!(calls >= 1, "the caller calls through a `call qword [rip + word]` site");
+    assert_eq!(crate::no_address_word(&view, insts), Ok(view.sites()));
+
+    let call = (0..view.sites()).map(|i| view.site(i)).find(|s| s.kind == SiteKind::RipCall).expect("a call site");
+    let at = call.at as usize;
+    let code_at = code_offset(&bytes, view.code());
+    for (what, at_byte, value) in [("a jump's head", at - 1, 0x25u8), ("a baked-in field", at, 0x10u8)] {
+        let mut broken = bytes.clone();
+        broken[code_at + at_byte] = value;
+        let view = CodeView::read(&broken).expect("the changed record reads");
+        assert_eq!(
+            crate::no_address_word(&view, insts),
+            Err(crate::AddressWord::SiteForm { at: call.at, what: "call qword [rip + 0]" }),
+            "{what} is refused"
+        );
+    }
+}
+
+/// Where `code` (a slice of `bytes`) begins in `bytes`.
+fn code_offset(bytes: &[u8], code: &[u8]) -> usize {
+    code.as_ptr() as usize - bytes.as_ptr() as usize
 }
 
 fn encode(sealed: &Sealed<'static>) -> AVec<'static, u8> {
@@ -151,6 +184,9 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
             SiteKind::Load | SiteKind::Call => {
                 assert_eq!(second, 0xf940_0000 | (rd << 5) | rd, "`ldr x{rd}, [x{rd}]` after the `adrp` at {at}");
                 assert!((row.target as usize) < view.targets(), "the site at {at} names a target row");
+            }
+            SiteKind::RipLoad | SiteKind::RipCall | SiteKind::RipJump | SiteKind::RipRelro => {
+                panic!("an x86-64 site in the AArch64 record at {at}\n{}", text())
             }
         }
         if row.kind == SiteKind::Call {
@@ -381,9 +417,8 @@ mod runs {
     use super::{ByPlace, encode, inst, sealed_of, symbol};
     use crate::{
         Outside, RelocTo, Routine, Via,
-        bulk_tests::bulk,
         reloc_tests::reader,
-        tests::{ISA, callee, caller_of, emitted, one, run, sum_func},
+        tests::{ISA, bulk, callee, caller_of, emitted, one, run, sum_func},
     };
 
     unsafe extern "C" {
@@ -431,6 +466,9 @@ mod runs {
                 let to = match site.kind {
                     SiteKind::Relro => data_at + relro_at as u64 + u64::from(site.addend),
                     SiteKind::Load | SiteKind::Call => data_at + 8 * u64::from(site.target),
+                    SiteKind::RipLoad | SiteKind::RipCall | SiteKind::RipJump | SiteKind::RipRelro => {
+                        panic!("an x86-64 site in the AArch64 record at {at}")
+                    }
                 };
                 let pages = (to >> 12) as i64 - (pc >> 12) as i64;
                 assert!((-(1i64 << 20)..1i64 << 20).contains(&pages), "the site at {at} is past `adrp`'s 4 GiB");
@@ -443,6 +481,7 @@ mod runs {
                         assert_eq!(low % 8, 0, "an import word is 8-aligned");
                         inst(code, at + 4) | ((low >> 3) << 10)
                     }
+                    SiteKind::RipLoad | SiteKind::RipCall | SiteKind::RipJump | SiteKind::RipRelro => unreachable!("refused above"),
                 };
                 code[at..at + 4].copy_from_slice(&first.to_le_bytes());
                 code[at + 4..at + 8].copy_from_slice(&second.to_le_bytes());
@@ -559,7 +598,7 @@ mod runs {
         });
         let alloc = Alloc::global();
         let Ok(verified) = blaze_lir::verify(func.view()) else { panic!("func verifies") };
-        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { lse: true, os: crate::Os::Linux }, alloc) else {
+        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
             panic!("emit_record must accept Named::WeakC and Named::C");
         };
         let Ok(sealed) = rec.seal() else { panic!("record must seal") };

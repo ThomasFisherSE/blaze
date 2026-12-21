@@ -366,12 +366,17 @@ struct Load {
 
 const MAX_LOADS: usize = 8;
 
-/// Checks an AArch64 ELF executable (including executables with merged native C images).
+/// Checks an AArch64 or x86-64 ELF executable (including AArch64 executables with merged native
+/// C images), each relocation against its machine's kinds (elf.rs `ElfMachine`).
 pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     within(file, 0, 64, "Elf64_Ehdr")?;
     field(file[..4] == [0x7F, b'E', b'L', b'F'] && file[4] == 2 && file[5] == 1, "e_ident", 0)?;
     field(get16(file, 16) == 3, "e_type", u64::from(get16(file, 16)))?;
-    field(get16(file, 18) == 183, "e_machine", u64::from(get16(file, 18)))?;
+    let machine = match get16(file, 18) {
+        em if em == crate::elf::AARCH64.em => crate::elf::AARCH64,
+        em if em == crate::elf::X86_64.em => crate::elf::X86_64,
+        em => return Err(CheckError::Field { what: "e_machine", value: u64::from(em) }),
+    };
     let entry = get64(file, 24);
     let phoff = get64(file, 32);
     field(get16(file, 54) == 56, "e_phentsize", u64::from(get16(file, 54)))?;
@@ -536,35 +541,35 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
         let info = get64(file, at + 8);
         let addend = get64(file, at + 16);
         match info & 0xFFFF_FFFF {
-            1027 => {
+            kind if kind == machine.relative => {
                 file_of(offset, 8, true, "a relocation's word")?;
-                field(!saw_non_relative, "an R_AARCH64_RELATIVE after a non-relative relocation", r)?;
+                field(!saw_non_relative, "a RELATIVE relocation after a non-relative one", r)?;
                 let target = addend & ((1u64 << 56) - 1);
-                field(info >> 32 == 0 && target < image_end, "an R_AARCH64_RELATIVE", addend)?;
+                field(info >> 32 == 0 && target < image_end, "a RELATIVE relocation", addend)?;
                 relative += 1;
             }
-            1025 | 257 => {
+            kind if kind == machine.glob_dat || kind == machine.abs64 => {
                 saw_non_relative = true;
                 file_of(offset, 8, true, "a relocation's word")?;
                 field(info >> 32 != 0 && info >> 32 < nsyms, "a bind's symbol", info >> 32)?;
                 binds += 1;
             }
-            1030 => {
+            kind if kind == machine.tp_off64 => {
                 saw_non_relative = true;
                 file_of(offset, 8, true, "a TLS_TPREL64 relocation's word")?;
                 let Some((_, tls_memsz, _)) = tls_facts else {
-                    return Err(CheckError::Missing { what: "PT_TLS for R_AARCH64_TLS_TPREL64" });
+                    return Err(CheckError::Missing { what: "PT_TLS for a TPREL64/TPOFF64 relocation" });
                 };
-                field(info >> 32 == 0 && addend < tls_memsz, "an R_AARCH64_TLS_TPREL64", addend)?;
+                field(info >> 32 == 0 && addend < tls_memsz, "a TPREL64/TPOFF64 relocation", addend)?;
                 tls_relocs += 1;
             }
-            1031 => {
+            kind if kind == machine.tls_desc => {
                 saw_non_relative = true;
                 file_of(offset, 16, true, "a TLSDESC relocation's pair")?;
                 let Some((_, tls_memsz, _)) = tls_facts else {
-                    return Err(CheckError::Missing { what: "PT_TLS for R_AARCH64_TLSDESC" });
+                    return Err(CheckError::Missing { what: "PT_TLS for a TLSDESC relocation" });
                 };
-                field(info >> 32 == 0 && addend < tls_memsz, "an R_AARCH64_TLSDESC", addend)?;
+                field(info >> 32 == 0 && addend < tls_memsz, "a TLSDESC relocation", addend)?;
                 tls_relocs += 1;
             }
             other => return Err(CheckError::Field { what: "a relocation's type", value: other }),

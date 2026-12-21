@@ -196,11 +196,90 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
+/// How hard the code builder works on ONE instance's record: a part of that record's key
+/// (body_ids.rs `record_key`), so records of two grades never share a key, and a grade asked
+/// again finds what it made before.
+///
+/// - [`Grade::Fast`]: the instance's body alone, emitted at the Sota emitter's Fast profile (no
+///   mid-end), every call through its callee's slot. What a first call needs soonest.
+/// - [`Grade::Small`] and [`Grade::Full`]: the body, with the bodies of the callees it may
+///   inline ([`Grade::policy`]; which callees may be inlined at all is the walk's to say, by
+///   whose text its key covers: body_ids.rs `BodyIds::inline_cover`) run through the LIR
+///   mid-end's bottom-up inliner (`blaze_lir::lto::lto_optimize_module`), then emitted at the
+///   Sota profile, every call left through its callee's slot (run/make_one.rs
+///   `Maker::make_graded`). `Small` inlines with the mid-end's own small budget, `Full` with
+///   `build --release`'s.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum Grade {
+    #[default]
+    Fast = 0,
+    Small = 1,
+    Full = 2,
+}
+
+impl Grade {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Grade::Fast => "fast",
+            Grade::Small => "small",
+            Grade::Full => "full",
+        }
+    }
+
+    /// The grade a name says ([`Grade::as_str`]), for a test switch that forces one.
+    pub fn of_name(name: &str) -> Option<Grade> {
+        match name {
+            "fast" => Some(Grade::Fast),
+            "small" => Some(Grade::Small),
+            "full" => Some(Grade::Full),
+            _ => None,
+        }
+    }
+
+    /// Whether a record of this grade inlines callees (and so reads their text).
+    pub const fn inlines(self) -> bool {
+        !matches!(self, Grade::Fast)
+    }
+
+    /// The inliner's budget: `None` for [`Grade::Fast`], which inlines nothing. `Small` is the
+    /// mid-end's own default (`InlinePolicy::default`); `Full` is `build --release`'s
+    /// (run/export_lto.rs `ExportLtoOpts::for_export`).
+    pub fn policy(self) -> Option<blaze_lir::inline::InlinePolicy> {
+        match self {
+            Grade::Fast => None,
+            Grade::Small => Some(blaze_lir::inline::InlinePolicy::default()),
+            Grade::Full => Some(blaze_lir::inline::InlinePolicy {
+                cost_threshold: 120,
+                max_callee_insts: 256,
+                hot_multiplier: 4,
+                hot_weight_threshold: 10,
+                max_depth: 16,
+                max_growth: 6144,
+                allow_external_refs: true,
+                allow_loops: true,
+            }),
+        }
+    }
+
+    /// How deep the bodies gathered for the inliner go below the instance's own (its direct
+    /// callees are depth 1), and how many bodies at most: the bound on one make's work (rule 18).
+    pub const fn gather(self) -> (u8, usize) {
+        match self {
+            Grade::Fast => (0, 0),
+            Grade::Small => (3, 64),
+            Grade::Full => (6, 256),
+        }
+    }
+}
+
+/// The target triple of the code `isa` describes: its core and its system.
 pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+    match (isa.arch, isa.os) {
+        (blaze_emit::Arch::Arm64, Os::MacOs) => "aarch64-apple-darwin",
+        (blaze_emit::Arch::Arm64, Os::Linux) => "aarch64-unknown-linux-gnu",
+        (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
+        (blaze_emit::Arch::X86_64, Os::Linux) => "x86_64-unknown-linux-gnu",
     }
 }
 
@@ -568,6 +647,28 @@ pub fn make_entry_with_vtables<'a, 'd>(
     let sealed = record.seal().map_err(CodeRecordError::Seal)?;
     let mut code: AVec<'_, u8> = Vec::new_in(alloc);
     sealed.encode(&mut code);
+    // A foreign static has no entry to send (its place is its C symbol): not declared.
+    let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
+    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
+    assemble_entry(&code, insts, declared, &own, names.tls, vtables, reads, alloc)
+}
+
+/// The ENTRY around one encoded, sealed code record `code` (whose first `insts` bytes are
+/// instructions): the form [`make_entry_with_vtables`]' doc gives, with `declared` (sorted and
+/// made unique here), the statics `own` (no foreign one), the thread-locals `tls`, the vtables'
+/// data `vtables` (sorted and made unique here) and the read list `reads`. The one writer of the
+/// form: a fast entry and a graded one (run/make_one.rs `Maker::make_graded`) are made by it.
+#[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
+pub fn assemble_entry<'a>(
+    code: &[u8],
+    insts: u32,
+    declared: &mut AVec<'_, Declared<'_>>,
+    own: &[ItemKey],
+    tls: &[ItemKey],
+    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    reads: &ReadList<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, CodeRecordError> {
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
     declared.dedup();
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
@@ -576,20 +677,17 @@ pub fn make_entry_with_vtables<'a, 'd>(
     out.extend_from_slice(&insts.to_le_bytes());
     let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }));
     out.extend_from_slice(&len(code.len(), "entry's record")?.to_le_bytes());
-    out.extend_from_slice(&code);
+    out.extend_from_slice(code);
     out.extend_from_slice(&len(declared.len(), "entry's declared instances")?.to_le_bytes());
     for d in declared.iter() {
         out.extend_from_slice(&d.tabled.0.to_le_bytes());
         out.extend_from_slice(&len(d.name.len(), "declared instance's name")?.to_le_bytes());
         out.extend_from_slice(d.name);
     }
-    // A foreign static has no entry to send (its place is its C symbol): not declared.
-    let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
-    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
-    put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    put_statics(own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
-    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    put_statics(tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
     // Form 6: the vtables' data, ascending by symbol, each once (one vtable named at two sites
     // is one datum: its symbol is its whole identity).
     vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
@@ -609,16 +707,39 @@ pub fn make_entry_with_vtables<'a, 'd>(
     Ok(out)
 }
 
+/// The [`blaze_tier::Machine`] a run's record is made for: what the key's triple and `lse` byte
+/// name and nothing probed of the building host, so a record is the same on every machine of
+/// that triple (as blaze-emit `emit_sota_record_measured` derives it for a fast record: arm64's
+/// `LSE` as `isa` says, `DOTPROD | CRC32` on macOS; x86-64's base instruction set).
+pub fn run_machine(isa: Isa) -> blaze_tier::Machine {
+    use blaze_tier::{Arch, Machine, Os as TierOs};
+    let os = match isa.os {
+        Os::MacOs => TierOs::MacOs,
+        Os::Linux => TierOs::Linux,
+    };
+    let features = match isa.arch {
+        Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 }) | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 }),
+        Arch::X86_64 => 0,
+    };
+    Machine { arch: isa.arch, os, features }
+}
+
 /// Target [`blaze_tier::Machine`] for `blaze export` on `isa`: starts from `isa`'s baseline
 /// features (`LSE`, plus `DOTPROD | CRC32` on `Os::MacOs`), and on macOS arm64 probes `sysctlbyname`
 /// (via safe `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and
 /// `FEAT_SHA3` so exported binaries use the host CPU's full native ISA.
+///
+/// On x86-64 the machine is the baseline (`x86-64`, SSE2): no feature bit is probed, so the
+/// exported program runs on any x86-64 core and its bytes do not depend on the building host.
 pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
     use blaze_tier::{Arch, Machine, Os as TierOs};
     let os = match isa.os {
         Os::MacOs => TierOs::MacOs,
         Os::Linux => TierOs::Linux,
     };
+    if isa.arch == Arch::X86_64 {
+        return Machine { arch: Arch::X86_64, os, features: 0 };
+    }
     let mut features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -907,7 +1028,9 @@ impl<'b> EntryView<'b> {
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
         let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
+        // A64 instructions are words; x86-64's are of many lengths (blaze-emit
+        // record_check.rs `no_address_word` checks each by its own rule).
+        if insts as usize > record.code().len() || (record.arch() == blaze_code::record::Arch::Arm64 && insts % 4 != 0) {
             return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
         }
         let (declared, count) = c.declared_block()?;

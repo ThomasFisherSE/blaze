@@ -475,6 +475,12 @@ fn decode_body_source<'s>(
 }
 
 impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
+    /// The run's body ids' answer (run_ids.rs `RunIds::may_inline`): the toolchain's and the
+    /// locked crates' fns, whose text a graded record's key covers.
+    fn may_inline(&self, tabled: blaze_typeck::ItemKey) -> bool {
+        self.ids.may_inline(tabled)
+    }
+
     fn source(&mut self, key: blaze_typeck::ItemKey) -> Result<blaze_ladder::front2::program::lazy::typed::BodySource, blaze_ladder::front2::program::lazy::typed::TypedGap> {
         let lent = self.from.lent;
         let kept_program = &mut self.kept_program;

@@ -20,7 +20,35 @@ use crate::{
 pub(crate) const HOST_OS: Os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
 
 /// What the tests emit for: this host (Armv8.1+ with FEAT_LSE).
-pub(crate) const ISA: Isa = Isa { lse: true, os: HOST_OS };
+pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_OS };
+
+/// `f(dst, src) = op(dst, src, len)`, `len` a constant (or, for `None`, `f(dst, src, len)`):
+/// LIR alone, so the record tests on any host build it as the run tests on AArch64 do.
+pub(crate) fn bulk(op: Op, len: Option<u64>) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let src_ty = match op {
+        Op::Memset => Ty::I8,
+        _ => Ty::PTR,
+    };
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(src_ty), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (dst, src, given) = (b.param(Ty::PTR), b.param(src_ty), b.param(Ty::I64));
+    let n = match len {
+        Some(n) => b.iconst(Ty::I64, u128::from(n)),
+        None => given,
+    };
+    b.bulk(op, Flags::NONE, dst, src, n, MemAttrs::default());
+    let zero = b.iconst(Ty::I64, 0);
+    b.ret(&[zero]);
+    b.finish_checked().expect("builds")
+}
 
 /// The forms, each against the word `clang -c -arch arm64` assembles for it (the text in the
 /// comment), and the patched fields against the assembler's PC-relative words.
@@ -429,6 +457,7 @@ fn uninit_emits_nothing() {
     assert_eq!(run::call(&exec, [41, 0, 0, 0]), 42);
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn a_loop_sums() {
     let func = sum_func();

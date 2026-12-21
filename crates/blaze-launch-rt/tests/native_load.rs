@@ -262,7 +262,7 @@ fn told(mode: &mut RunMode<'static>) {
 #[test]
 fn a_c_function_of_the_loaded_library_returns_its_value() {
     let folder = filed("value");
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     told(&mut mode);
     let mut natives = DlNatives::new(folder.as_os_str().as_encoded_bytes()).expect("the folder fits");
     let loaded = match mode.load_native(&mut natives, &mut SlotsOnly) {
@@ -328,7 +328,7 @@ fn run_inits_invokes_initializers_and_refuses_null_cell() {
     );
 
     let folder = filed("preopen");
-    let mut mode = RunMode::new(alloc());
+    let mut mode = RunMode::new(blaze_code::record::Arch::Arm64, alloc());
     told(&mut mode);
     let mut preopened = DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), LIBRARY)
         .unwrap_or_else(|e| panic!("preopen failed: {e}"));
