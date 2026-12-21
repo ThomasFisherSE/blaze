@@ -2453,6 +2453,21 @@ impl<'a> Grades<'a> {
     }
 }
 
+/// The grade an `opt-level` asks for: `0` the fast tier (`Grade::Fast`: each function alone,
+/// calls through slots, no mid-end); `1`, `"s"` and `"z"` the small grade (`Grade::Small`:
+/// the mid-end and the inliner's default policy over a few callees, code no larger than it
+/// was); `2` and `3` the full grade (`Grade::Full`: `build --release`'s inliner policy). The
+/// edit loop pays for a grade on each instance an edit remakes, so a profile's own crates are
+/// best at `1` and the packages that never change at `3`, as cargo's own advice has it.
+pub(crate) const fn grade_of_opt_level(level: blaze_manifest::layout::profile::OptLevel) -> Grade {
+    use blaze_manifest::layout::profile::OptLevel;
+    match level {
+        OptLevel::O0 => Grade::Fast,
+        OptLevel::O1 | OptLevel::S | OptLevel::Z => Grade::Small,
+        OptLevel::O2 | OptLevel::O3 => Grade::Full,
+    }
+}
+
 /// [`GRADE_SWITCH`] set to a value that names no grade.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct GradeSwitchRefused;

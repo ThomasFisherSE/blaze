@@ -837,15 +837,47 @@ fn build_page_reuse_oracle<'a, 'm>(
 }
 
 /// The grades a `run` or `test` makes its program's instances at (blaze-ladder code_records.rs
-/// `Grade`): every crate at the grade the test switch [`crate::run_ids::GRADE_SWITCH`] names when
-/// `env` sets it, else none graded. A switch naming no grade is refused by name.
-pub(crate) fn run_grades(env: Option<&bstd::env::Env>) -> Result<crate::run_ids::Grades<'static>, CliError> {
+/// `Grade`), by the root manifest's `[profile.dev]` `opt-level`s (blaze-manifest
+/// `layout::profile::opt_levels`; cargo's rules: a member takes the profile's own, every other
+/// package `package."*"`'s, a named package its own) mapped by
+/// [`crate::run_ids::grade_of_opt_level`]; the toolchain's crates at `Grade::Full`, as cargo's
+/// prebuilt `std` is optimized whatever the profile says. Each non-toolchain crate's grade is
+/// pushed to `by_crate` (sorted by prefix) for the [`crate::run_ids::Grades`] it backs.
+/// The test switch [`crate::run_ids::GRADE_SWITCH`], when `env` sets it, puts every crate at the
+/// grade it names instead; a switch naming no grade is refused by name, as is an `opt-level`
+/// outside cargo's six.
+pub(crate) fn run_grades<'v>(
+    cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, list: &blaze_world::crate_list::CrateList<'_>, env: Option<&bstd::env::Env>, frame: &bstd::mem::Frame,
+    by_crate: &'v mut blaze_own::AVec<'_, ([u8; 8], blaze_ladder::code_records::Grade)>,
+) -> Result<crate::run_ids::Grades<'v>, CliError> {
+    use blaze_ladder::code_records::Grade;
+    use blaze_manifest::layout::ManifestId;
+    use blaze_manifest::layout::profile::{BuiltinProfile, opt_levels};
+    use blaze_world::crate_list::CrateGraph as _;
+    use crate::run_ids::{Grades, grade_of_opt_level};
+    const ROOT_MANIFEST: &str = "Cargo.toml";
     let value = env.and_then(|env| env.get(&bstd::env::VarName::new(crate::run_ids::GRADE_SWITCH).ok()?).ok().flatten());
-    match crate::run_ids::Grades::of_switch(value) {
-        Ok(Some(grade)) => Ok(crate::run_ids::Grades::all(grade)),
-        Ok(None) => Ok(crate::run_ids::Grades::FAST),
-        Err(refused) => Err(CliError::Start(StartError::BodyIds { shown: std::format!("{refused}").into_boxed_str() })),
+    match Grades::of_switch(value) {
+        Ok(Some(grade)) => return Ok(Grades::all(grade)),
+        Ok(None) => {}
+        Err(refused) => return Err(CliError::Start(StartError::BodyIds { shown: std::format!("{refused}").into_boxed_str() })),
     }
+    let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
+    root.read_all(cx, &bstd::path::Path::new(ROOT_MANIFEST)?, &mut bytes)?;
+    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let erased = blaze_own::Erased::new(frame);
+    let levels = opt_levels(text, ManifestId(0), ROOT_MANIFEST, BuiltinProfile::Dev, erased.handle())
+        .map_err(|error| CliError::Program(crate::ManifestRefused::of(&error, frame)))?;
+    for at in 0..list.len() {
+        if !list.toolchain(at) {
+            by_crate.push((list.key(at).prefix(), grade_of_opt_level(levels.of(list.package(at), list.member(at)))));
+        }
+    }
+    by_crate.sort_unstable_by_key(|row| row.0);
+    by_crate.dedup_by_key(|row| row.0);
+    let workspace = grade_of_opt_level(levels.own);
+    let locked = grade_of_opt_level(levels.others.unwrap_or(levels.own));
+    Ok(Grades::new(Grade::Full, locked, workspace, by_crate))
 }
 
 /// The body ids of the answer at its root (run_ids.rs): one get when a start under this root
@@ -1194,7 +1226,8 @@ fn run_program_with(
     let asked = crate::run_ids::Asked::default();
     let began = phases.now();
     let ids = body_ids(cx, &mut standing, list, &asked, bump)?;
-    let ids = ids.graded(run_grades(launch.env)?);
+    let mut graded_crates = blaze_own::Vec::new_in(alloc);
+    let ids = ids.graded(run_grades(cx, root, list, launch.env, frame, &mut graded_crates)?);
     let ids_ns = phases.since(began);
     phases.mark_cx(cx, "body_ids", frame);
     // The line's table half now: the table itself is handed to the parent below.
@@ -1542,7 +1575,8 @@ pub(crate) fn run_tests_status(
         phases.mark_cx(cx, "test_inventory", frame);
         let began = phases.now();
         let (ids, decoded_curr_root) = body_ids_with_root(cx, &mut standing, list, &asked, bump)?;
-        let ids = ids.graded(run_grades(launch.env)?);
+        let mut graded_crates = blaze_own::Vec::new_in(alloc);
+        let ids = ids.graded(run_grades(cx, root, list, launch.env, frame, &mut graded_crates)?);
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);

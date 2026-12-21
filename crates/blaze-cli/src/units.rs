@@ -49,8 +49,9 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// toolchain whatever a project pins, docs/toolchain.md), each cargo config key but `include`
 /// and the two `rustflags` (blaze-manifest rustflags.rs `RustflagsConfig::not_read`), and each
 /// profile setting blaze does not read (a `dev` or `release` key but `debug-assertions`,
-/// `overflow-checks` and `panic`, any key of another profile, of a `package.<spec>` override
-/// or of a `build-override`: [`told_profiles`]).
+/// `overflow-checks`, `panic` and `dev`'s `opt-level`, any key of another profile, of a
+/// `package.<spec>` override but `dev`'s `opt-level`, or of a `build-override`:
+/// [`told_profiles`]).
 pub const INPUT_NOT_APPLIED: u16 = 50;
 /// The toolchain files rustup reads in a project's folder, in its order: `rust-toolchain` is
 /// taken over `rust-toolchain.toml` when both are there. Each is a read of the layout, so making,
@@ -359,15 +360,24 @@ fn told_config(config: &blaze_manifest::rustflags::RustflagsConfig<'_>, made: &m
 /// (program.rs `dev_overflow`, `release_overflow`).
 const PROFILE_KEYS_APPLIED: [&str; 3] = ["debug-assertions", "overflow-checks", "panic"];
 
+/// The profile whose `opt-level` blaze applies, its own and its `package.<spec>` overrides':
+/// `dev`'s, the grade each crate's code records are made at by `run` and `test`
+/// (engine_start.rs `run_grades`, blaze-manifest `layout::profile::opt_levels`).
+/// `build --release` optimizes every function at its top grade whatever `[profile.release]`
+/// says, and a `build-override`'s is not read (build scripts and proc macros are wasm64
+/// modules), so both are said.
+const OPT_LEVEL_APPLIED_IN: &str = "dev";
+
 /// [`INPUT_NOT_APPLIED`] for each profile setting of the root's manifest `text` blaze does not
 /// apply, at its line, uniformly: every key of `[profile.dev]` and `[profile.release]` but
-/// [`PROFILE_KEYS_APPLIED`] (`opt-level`, `lto`, `debug`, `codegen-units`, `incremental`,
-/// `strip`, ...: blaze's JIT and export choose their own code), every key of another profile
-/// (`test`, `bench`, a custom one: blaze builds with `dev` and `release` alone), and every key of
-/// a `package.<spec>` override or a `build-override` (blaze reads a profile's own table alone).
+/// [`PROFILE_KEYS_APPLIED`] and `dev`'s `opt-level` ([`OPT_LEVEL_APPLIED_IN`]) (`lto`, `debug`,
+/// `codegen-units`, `incremental`, `strip`, `release`'s `opt-level`, ...: blaze's JIT and
+/// export choose their own code), every key of another profile (`test`, `bench`, a custom one:
+/// blaze builds with `dev` and `release` alone), and every key of a `package.<spec>` override
+/// but `dev`'s `opt-level`, and of a `build-override` (blaze reads a profile's own table alone).
 /// A manifest that is no TOML says nothing here: the layout refuses it by name.
 fn told_profiles(text: &str, made: &mut Made<'_>, frame: &Frame) {
-    const OWN: &str = "blaze applies a profile's `debug-assertions`, `overflow-checks` and `panic` alone; its JIT and `build --release` choose their own code";
+    const OWN: &str = "blaze applies a profile's `debug-assertions`, `overflow-checks` and `panic`, and `dev`'s `opt-level`, alone; its JIT and `build --release` choose the rest";
     const OTHER: &str = "blaze builds with `dev` (`check`, `run`, `test`, `build`) and `release` (`build --release`) alone";
     const OVERRIDE: &str = "blaze reads a profile's own table alone: every unit takes the profile's settings";
     let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame) else { return };
@@ -401,11 +411,14 @@ fn told_profiles(text: &str, made: &mut Made<'_>, frame: &Frame) {
                     for package in setting.children() {
                         let at = bstd::mem::format_in!(frame, "profile.{name}.package.{:?}", package.key());
                         for one in package.children() {
-                            say(&one, at.as_str(), OVERRIDE);
+                            if !(name == OPT_LEVEL_APPLIED_IN && one.key() == "opt-level") {
+                                say(&one, at.as_str(), OVERRIDE);
+                            }
                         }
                     }
                 }
                 key if own && PROFILE_KEYS_APPLIED.contains(&key) => {}
+                "opt-level" if name == OPT_LEVEL_APPLIED_IN => {}
                 _ if own => say(&setting, at.as_str(), OWN),
                 _ => say(&setting, at.as_str(), OTHER),
             }
@@ -1035,12 +1048,14 @@ mod tests {
     /// EVERY PROFILE SETTING BLAZE DOES NOT APPLY IS SAID, at its line, uniformly: a `dev` or
     /// `release` key but the three blaze reads (`opt-level`, `lto`, `debug`, `codegen-units`,
     /// `incremental`, `strip`), every key of another profile, of a `package.<spec>` override
-    /// and of a `build-override`. The three applied are not said. CONTROL: before, only a
+    /// and of a `build-override`. The three applied are not said, nor `dev`'s `opt-level`, its
+    /// own or a `package.<spec>` override's (the JIT's grade). CONTROL: before, only a
     /// `debug-assertions` outside `dev` and `release`'s own tables was said, and `opt-level = 3`
-    /// was dropped quietly (rule 3).
+    /// was dropped quietly (rule 3); before `dev`'s `opt-level` was applied,
+    /// `profile.dev.opt-level = 1` and `profile.dev.package."*".opt-level = 3` were said.
     #[test]
     fn every_profile_key_blaze_does_not_apply_is_said() {
-        let text = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[profile.dev]\nopt-level = 1\ndebug-assertions = false\noverflow-checks = false\npanic = \"abort\"\nincremental = false\n\n[profile.release]\nopt-level = 3\nlto = \"fat\"\ndebug = true\ncodegen-units = 1\nstrip = true\n\n[profile.release.package.dep]\nopt-level = 2\n\n[profile.dev.build-override]\nopt-level = 3\ndebug-assertions = false\n\n[profile.bench]\ndebug-assertions = true\n";
+        let text = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[profile.dev]\nopt-level = 1\ndebug-assertions = false\noverflow-checks = false\npanic = \"abort\"\nincremental = false\n\n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n\n[profile.release]\nopt-level = 3\nlto = \"fat\"\ndebug = true\ncodegen-units = 1\nstrip = true\n\n[profile.release.package.dep]\nopt-level = 2\n\n[profile.dev.build-override]\nopt-level = 3\ndebug-assertions = false\n\n[profile.bench]\ndebug-assertions = true\n";
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
         let mut made = Made::new_in(Name::units(), &frame);
         told_profiles(text, &mut made, &frame);
@@ -1066,7 +1081,7 @@ mod tests {
             "profile.dev.build-override.debug-assertions = false",
             "profile.dev.build-override.opt-level = 3",
             "profile.dev.incremental = false",
-            "profile.dev.opt-level = 1",
+            "profile.dev.package.\"*\".debug = false",
             "profile.release.codegen-units = 1",
             "profile.release.debug = true",
             "profile.release.lto = \"fat\"",
