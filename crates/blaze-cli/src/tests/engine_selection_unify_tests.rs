@@ -73,3 +73,57 @@ fn a_programs_check_takes_no_dev_dependency() {
     println!("the program's check: {program_ids:?}");
     assert!(!program_ids.is_empty(), "the program's check leaves `devfeat` off: `shared::dev_only` is not there");
 }
+
+const FLIP_WORKSPACE: &str = "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n";
+const FLIP_A_MANIFEST: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n";
+const FLIP_A_LIB: &str = "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn always() {\n        assert_eq!(super::one(), 1);\n    }\n\n    #[cfg(feature = \"extra\")]\n    #[test]\n    fn only_with_extra() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
+/// `b` turns on `a`'s `extra` through a dev-dependency: only a selection holding `b` has it.
+const FLIP_B_MANIFEST: &str = "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\na = { path = \"../a\", features = [\"extra\"] }\n";
+
+/// `blaze test -p a` again over its own stored answer selects `a` alone, as its first run did
+/// (engine_check.rs `try_test_selection_from_stored`). The scoped answer's graph has the
+/// selection for its roots, so its crate list holds `a` and not `b`; counting the members there
+/// took `-p a` for every member and ran the whole workspace's check, `b`'s dev-dependency
+/// turning `extra` on: `blaze test -p a -- --list` listed 1 test on its first run and 2 on every
+/// later one, and on a two-member selection of a large workspace no rerun reused the first's
+/// answer. CONTROL: the whole answer, whose graph's roots are every member, still makes a
+/// selection of every member the whole check.
+#[test]
+fn a_scoped_test_reruns_with_its_own_selection() {
+    let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
+    write(&io, "Cargo.toml", FLIP_WORKSPACE);
+    write(&io, "a/Cargo.toml", FLIP_A_MANIFEST);
+    write(&io, "a/src/lib.rs", FLIP_A_LIB);
+    write(&io, "b/Cargo.toml", FLIP_B_MANIFEST);
+    write(&io, "b/src/lib.rs", "pub fn two() -> u32 {\n    2\n}\n");
+    // The manifests' stamps settled before the checks sweep them (the warm path reads only a
+    // settled stamp: engine_check.rs `manifest_stamp_matches`).
+    io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(10))).expect("a simulated world");
+    let _ = scoped(&io, ONLY_A);
+    let _ = engine_from(&io, 2, false);
+    let selected = |packages: &'static [&'static str]| -> std::string::String {
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let frame = cx.frame();
+        let opts = opts(&io, 2, false);
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("a path")).expect("open");
+        let err = io.need_err().expect("err");
+        let phases = Phases::new(io.need_clock().expect("a clock"));
+        let fs = io.need_fs().expect("files");
+        let host = io.need_host().expect("host");
+        let mut rng = io.need_rng().expect("rng");
+        let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home, opts.place.max_store_bytes, &root, opts.place.checkout, phases.clock(), &err, opts.heap).expect("the store opens");
+        let select = crate::run_package::Select { test_packages: packages, ..crate::run_package::Select::NONE };
+        let fast = crate::run_package::FastTestSelection::NeedsMembers;
+        let picked = crate::engine_check::try_test_selection_from_stored(&cx, &root, &opened, opts.place.checkout, select, &fast, opts.features, phases.clock(), opts.heap, frame).expect("the stored answers read");
+        let said = match picked {
+            None => std::string::String::from("none: the layout's selection"),
+            Some((crate::engine_check::CheckScope::Whole, _)) => std::string::String::from("whole"),
+            Some((crate::engine_check::CheckScope::Test { packages, .. }, _)) => format!("test {packages:?}"),
+            Some((crate::engine_check::CheckScope::Bin { package, .. }, _)) => format!("bin {package}"),
+        };
+        crate::store::after_answer_printed(&cx, opened.lent, &opened.home, false, phases.clock(), &err).expect("after the answer");
+        said
+    };
+    assert_eq!(selected(&["a"]), "test [\"a\"]", "`-p a` again is `-p a`, from its own answer");
+    assert_eq!(selected(&["a", "b"]), "whole", "control: every member, from the whole answer, is the whole check");
+}
