@@ -1638,50 +1638,15 @@ fn score_sequence(
         let start = at_usize(&freq.edge_off, u);
         let end = at_usize(&freq.edge_off, u + 1);
         let off_u = at_u64(block_off, u);
-        let end_u = off_u.saturating_add(u64::from(at_u32(&cfg.size_bytes, u)));
-        let u_rank = at_usize(&cfg.rpo_rank, u);
-        let u_rot_hdr = at_usize(&cfg.rotatable_latch_hdr, u);
-
         for ei in start..end {
-            let w = at_u64(&freq.edge_weight, ei);
-            if w == 0 {
-                continue;
-            }
             let v = at_usize(&freq.edge_dst, ei);
-            if v == u {
-                continue;
-            }
             let pos_v = at_usize(block_pos, v);
             if pos_v == usize::MAX {
                 continue;
             }
-            let is_non_rotatable_backedge =
-                at_bool(&cfg.is_loop_hdr, v) && at_usize(&cfg.rpo_rank, v) <= u_rank && u_rot_hdr != v;
-            if is_non_rotatable_backedge && pos_v > pos_u {
-                // Never incentivize placing a non-rotatable loop body/latch BEFORE its loop header
-                // (neither as fallthrough nor as a forward short jump).
-                continue;
-            }
-            let w128 = u128::from(w);
-            if pos_v == pos_u + 1 {
-                total = total.saturating_add(w128 * EXT_TSP_FALLTHROUGH_WEIGHT);
-            } else if pos_v > pos_u + 1 {
-                let off_v = at_u64(block_off, v);
-                let dist = off_v.saturating_sub(end_u);
-                if dist < EXT_TSP_FWD_LIMIT {
-                    let bonus = (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_FWD_LIMIT - dist))
-                        / u128::from(EXT_TSP_FWD_LIMIT);
-                    total = total.saturating_add(bonus);
-                }
-            } else {
-                let off_v = at_u64(block_off, v);
-                let dist = end_u.saturating_sub(off_v);
-                if dist < EXT_TSP_BWD_LIMIT {
-                    let bonus = (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_BWD_LIMIT - dist))
-                        / u128::from(EXT_TSP_BWD_LIMIT);
-                    total = total.saturating_add(bonus);
-                }
-            }
+            let at_u = Placed { pos: pos_u, off: off_u };
+            let at_v = Placed { pos: pos_v, off: at_u64(block_off, v) };
+            total = total.saturating_add(edge_score(cfg, u, v, at_u64(&freq.edge_weight, ei), at_u, at_v));
         }
     }
 
@@ -1691,37 +1656,289 @@ fn score_sequence(
     total
 }
 
-/// Evaluates all valid Ext-TSP merge modes for a cross-chain edge and returns the highest
+/// Where a block sits in a block sequence: its index and its byte offset.
+#[derive(Clone, Copy)]
+struct Placed {
+    pos: usize,
+    off: u64,
+}
+
+/// The Ext-TSP score of one edge `u -> v` of weight `w`, its ends placed at `at_u` and `at_v`
+/// in one sequence: a fallthrough's `w * 100`, a short jump's distance-scaled `w * 10`, else 0
+/// (and 0 for a self edge, a zero weight, and a non-rotatable back edge placed forward). It
+/// reads positions and offsets only relative to each other: shifting both ends alike leaves
+/// it unchanged, which [`merge_gain`] relies on.
+fn edge_score(cfg: &CfgInfo<'_>, u: usize, v: usize, w: u64, at_u: Placed, at_v: Placed) -> u128 {
+    if w == 0 || v == u {
+        return 0;
+    }
+    let (pos_u, pos_v) = (at_u.pos, at_v.pos);
+    let is_non_rotatable_backedge = at_bool(&cfg.is_loop_hdr, v)
+        && at_usize(&cfg.rpo_rank, v) <= at_usize(&cfg.rpo_rank, u)
+        && at_usize(&cfg.rotatable_latch_hdr, u) != v;
+    if is_non_rotatable_backedge && pos_v > pos_u {
+        // Never incentivize placing a non-rotatable loop body/latch BEFORE its loop header
+        // (neither as fallthrough nor as a forward short jump).
+        return 0;
+    }
+    let w128 = u128::from(w);
+    let end_u = at_u.off.saturating_add(u64::from(at_u32(&cfg.size_bytes, u)));
+    if pos_v == pos_u + 1 {
+        w128 * EXT_TSP_FALLTHROUGH_WEIGHT
+    } else if pos_v > pos_u + 1 {
+        let dist = at_v.off.saturating_sub(end_u);
+        if dist < EXT_TSP_FWD_LIMIT {
+            (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_FWD_LIMIT - dist)) / u128::from(EXT_TSP_FWD_LIMIT)
+        } else {
+            0
+        }
+    } else {
+        let dist = end_u.saturating_sub(at_v.off);
+        if dist < EXT_TSP_BWD_LIMIT {
+            (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_BWD_LIMIT - dist)) / u128::from(EXT_TSP_BWD_LIMIT)
+        } else {
+            0
+        }
+    }
+}
+
+/// The Ext-TSP chains while they merge: per chain (named by its first id) its head, block
+/// count and bytes; per block its chain, position and byte offset in it, and the next block.
+struct Chains<'s> {
+    head: &'s [usize],
+    next_blk: &'s [usize],
+    chain_of: &'s [usize],
+    pos_in_chain: &'s [usize],
+    off_in_chain: &'s [u64],
+    len: &'s [usize],
+    bytes: &'s [u64],
+}
+
+/// The CFG's edges by destination: `pred_ei[pred_off[v]..pred_off[v + 1]]` are the indices
+/// (into [`FreqInfo::edge_dst`]) of the edges into `v`, and `edge_src[ei]` each one's source.
+struct Preds<'s> {
+    pred_off: &'s [usize],
+    pred_ei: &'s [usize],
+    edge_src: &'s [usize],
+}
+
+/// One piece of a merge candidate: positions `lo..hi` of `chain` (byte offsets `lo_off` and
+/// `hi_off` there), placed at position `at_pos`, byte `at_off`, of the merged sequence.
+#[derive(Clone, Copy)]
+struct Seg {
+    chain: usize,
+    lo: usize,
+    hi: usize,
+    lo_off: u64,
+    hi_off: u64,
+    at_pos: usize,
+    at_off: u64,
+}
+
+/// The pieces of merging chains `cx` (blocks `bx`, split before `split_x`) and `cy` (`by`,
+/// split before `split_y`) by `mode`, in the merged order ([`build_merge_cand`]'s). `bx` and
+/// `by` are read only at a split, so a mode that splits neither takes them empty.
+fn merge_segs(mode: MergeMode, cx: usize, cy: usize, split_x: usize, split_y: usize, bx: &[usize], by: &[usize], chains: &Chains<'_>) -> ([Seg; 4], usize) {
+    let (lx, ly) = (at_usize(chains.len, cx), at_usize(chains.len, cy));
+    let off_at = |chain: usize, blocks: &[usize], len: usize, p: usize| -> u64 {
+        if p == 0 {
+            0
+        } else if p >= len {
+            at_u64(chains.bytes, chain)
+        } else {
+            at_u64(chains.off_in_chain, at_usize(blocks, p))
+        }
+    };
+    // Each piece as (chain, lo, hi).
+    let (x, y) = ((cx, 0, lx), (cy, 0, ly));
+    let (x1, x2) = ((cx, 0, split_x), (cx, split_x, lx));
+    let (y1, y2) = ((cy, 0, split_y), (cy, split_y, ly));
+    let order: &[(usize, usize, usize)] = match mode {
+        MergeMode::XY => &[x, y],
+        MergeMode::YX => &[y, x],
+        MergeMode::X1YX2 => &[x1, y, x2],
+        MergeMode::X2X1Y => &[x2, x1, y],
+        MergeMode::X2YX1 => &[x2, y, x1],
+        MergeMode::YX2X1 => &[y, x2, x1],
+        MergeMode::XY2Y1 => &[x, y2, y1],
+        MergeMode::Y1XY2 => &[y1, x, y2],
+        MergeMode::Y2Y1X => &[y2, y1, x],
+        MergeMode::Y2XY1 => &[y2, x, y1],
+    };
+    let empty = Seg { chain: usize::MAX, lo: 0, hi: 0, lo_off: 0, hi_off: 0, at_pos: 0, at_off: 0 };
+    let mut segs = [empty; 4];
+    let (mut at_pos, mut at_off) = (0usize, 0u64);
+    for (slot, &(chain, lo, hi)) in segs.iter_mut().zip(order) {
+        let (blocks, len) = if chain == cx { (bx, lx) } else { (by, ly) };
+        let (lo_off, hi_off) = (off_at(chain, blocks, len, lo), off_at(chain, blocks, len, hi));
+        *slot = Seg { chain, lo, hi, lo_off, hi_off, at_pos, at_off };
+        at_pos += hi - lo;
+        at_off = at_off.saturating_add(hi_off.saturating_sub(lo_off));
+    }
+    (segs, order.len())
+}
+
+/// The Ext-TSP gain of merging by `segs`: the merged sequence's score less the two chains'.
+/// An edge inside one piece keeps its ends' relative places, so its score is the same before
+/// and after ([`edge_score`]); only the edges between two pieces change. Each is visited once,
+/// from the smaller of its two pieces (the largest piece is never walked), so a big chain
+/// meeting a small one costs the small one's edges, not the big one's blocks.
+fn merge_gain(segs: &[Seg], bx: &[usize], by: &[usize], cx: usize, chains: &Chains<'_>, preds: &Preds<'_>, cfg: &CfgInfo<'_>, freq: &FreqInfo<'_>) -> i128 {
+    // Pieces by size, the smallest first: an edge is counted from its lower-ranked piece.
+    let mut rank = [0usize; 4];
+    let mut by_size = [0usize, 1, 2, 3];
+    let by_size = &mut by_size[..segs.len()];
+    by_size.sort_unstable_by_key(|&i| (segs.get(i).map_or(0, |s| s.hi - s.lo), i));
+    for (r, &i) in by_size.iter().enumerate() {
+        set_at(&mut rank, i, r);
+    }
+    // Where block `b` is in the merge: its piece's index and its merged place.
+    let locate = |b: usize| -> Option<(usize, Placed)> {
+        let chain = at_usize(chains.chain_of, b);
+        let pos = at_usize(chains.pos_in_chain, b);
+        segs.iter().enumerate().find(|(_, s)| s.chain == chain && s.lo <= pos && pos < s.hi).map(|(i, s)| {
+            let off = at_u64(chains.off_in_chain, b).saturating_sub(s.lo_off);
+            (i, Placed { pos: s.at_pos + (pos - s.lo), off: s.at_off.saturating_add(off) })
+        })
+    };
+    // An edge's score in its chain before the merge (0 when its ends are in two chains).
+    let before = |u: usize, v: usize, w: u64| -> u128 {
+        if at_usize(chains.chain_of, u) != at_usize(chains.chain_of, v) {
+            return 0;
+        }
+        let at = |b: usize| Placed { pos: at_usize(chains.pos_in_chain, b), off: at_u64(chains.off_in_chain, b) };
+        edge_score(cfg, u, v, w, at(u), at(v))
+    };
+    let (mut after_sum, mut before_sum) = (0u128, 0u128);
+    for &i in by_size.iter().take(segs.len().saturating_sub(1)) {
+        let Some(&s) = segs.get(i) else { continue };
+        let mut visit = |a: usize| {
+            let Some((_, at_a)) = locate(a) else { return };
+            for ei in at_usize(&freq.edge_off, a)..at_usize(&freq.edge_off, a + 1) {
+                let v = at_usize(&freq.edge_dst, ei);
+                if let Some((j, at_v)) = locate(v)
+                    && at_usize(&rank, j) > at_usize(&rank, i)
+                {
+                    let w = at_u64(&freq.edge_weight, ei);
+                    after_sum = after_sum.saturating_add(edge_score(cfg, a, v, w, at_a, at_v));
+                    before_sum = before_sum.saturating_add(before(a, v, w));
+                }
+            }
+            #[cfg(test)]
+            if gain_oracle::PLANT_NO_INCOMING.get() {
+                return;
+            }
+            for k in at_usize(preds.pred_off, a)..at_usize(preds.pred_off, a + 1) {
+                let ei = at_usize(preds.pred_ei, k);
+                let u = at_usize(preds.edge_src, ei);
+                if let Some((j, at_u)) = locate(u)
+                    && at_usize(&rank, j) > at_usize(&rank, i)
+                {
+                    let w = at_u64(&freq.edge_weight, ei);
+                    after_sum = after_sum.saturating_add(edge_score(cfg, u, a, w, at_u, at_a));
+                    before_sum = before_sum.saturating_add(before(u, a, w));
+                }
+            }
+        };
+        if s.lo == 0 {
+            // A piece from its chain's head: walked, so an unsplit chain needs no buffer.
+            let mut cur = at_usize(chains.head, s.chain);
+            for _ in 0..s.hi {
+                if cur == usize::MAX {
+                    break;
+                }
+                visit(cur);
+                cur = at_usize(chains.next_blk, cur);
+            }
+        } else {
+            let blocks = if s.chain == cx { bx } else { by };
+            for &a in blocks.get(s.lo..s.hi).unwrap_or(&[]) {
+                visit(a);
+            }
+        }
+    }
+    i128::try_from(after_sum).unwrap_or(i128::MAX).saturating_sub(i128::try_from(before_sum).unwrap_or(i128::MAX))
+}
+
+/// The test oracle of [`merge_gain`]: while [`gain_oracle::ON`] is set on a thread, each gain
+/// it counts is compared with the full count (the merged sequence's [`score_sequence`] less
+/// each chain's), and the first difference kept for the test to report.
+#[cfg(test)]
+pub(super) mod gain_oracle {
+    use core::cell::{Cell, RefCell};
+
+    use blaze_own::{Alloc, Vec};
+
+    use super::{CfgInfo, Chains, FreqInfo, MergeMode, at_usize, build_merge_cand, materialize_chain, score_sequence};
+
+    std::thread_local! {
+        /// Whether gains are checked on this thread.
+        pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
+        /// A planted bug for the oracle's control: a piece's incoming edges not counted.
+        pub(crate) static PLANT_NO_INCOMING: Cell<bool> = const { Cell::new(false) };
+        /// How many gains were checked, and the first that differed.
+        pub(crate) static SEEN: RefCell<(u64, Option<std::string::String>)> = const { RefCell::new((0, None)) };
+    }
+
+    pub(super) fn compare(mode: MergeMode, cx: usize, cy: usize, split_x: usize, split_y: usize, gain: i128, chains: &Chains<'_>, cfg: &CfgInfo<'_>, freq: &FreqInfo<'_>) {
+        if !ON.get() {
+            return;
+        }
+        let alloc = Alloc::global();
+        let blocks = chains.chain_of.len();
+        let (mut bx, mut by, mut cand) = (Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc));
+        materialize_chain(at_usize(chains.head, cx), chains.next_blk, &mut bx);
+        materialize_chain(at_usize(chains.head, cy), chains.next_blk, &mut by);
+        let mut pos = Vec::from_elem_in(usize::MAX, blocks, alloc);
+        let mut off = Vec::from_elem_in(0u64, blocks, alloc);
+        build_merge_cand(mode, &bx, &by, split_x, split_y, &mut cand);
+        let merged = score_sequence(&cand, cfg, freq, &mut pos, &mut off);
+        let x = score_sequence(&bx, cfg, freq, &mut pos, &mut off);
+        let y = score_sequence(&by, cfg, freq, &mut pos, &mut off);
+        let want = merged as i128 - x as i128 - y as i128;
+        SEEN.with_borrow_mut(|(checked, first)| {
+            *checked += 1;
+            if gain != want && first.is_none() {
+                *first = Some(std::format!("{mode:?} of {bx:?} (split {split_x}) and {by:?} (split {split_y}): counted {gain}, the full score says {want}"));
+            }
+        });
+    }
+}
+
+/// Evaluates all valid Ext-TSP merge modes for a cross-chain edge from chain `cx` (split
+/// before `split_x`) into chain `cy` (split before `split_y`) and returns the highest
 /// `(delta_score, best_mode)` (with `delta_score <= 0` when no positive-gain merge exists).
-fn evaluate_edge_merge<'a>(
+/// `bx` and `by` hold the chains' blocks when the pair is short enough to split
+/// ([`MAX_SPLIT_CHAIN_LEN`]); otherwise they are empty and only concatenations are tried.
+fn evaluate_edge_merge(
+    cx: usize,
+    cy: usize,
     bx: &[usize],
     by: &[usize],
     split_x: usize,
     split_y: usize,
-    base_score: u128,
+    chains: &Chains<'_>,
+    preds: &Preds<'_>,
     cfg: &CfgInfo<'_>,
     freq: &FreqInfo<'_>,
-    cand: &mut Vec<usize, Alloc<'a>>,
-    block_pos: &mut [usize],
-    block_off: &mut [u64],
 ) -> (i128, MergeMode) {
-    let x_has_entry = bx.first().copied() == Some(0);
-    let y_has_entry = by.first().copied() == Some(0);
-    let has_split_x = split_x > 0 && split_x < bx.len();
-    let has_split_y = split_y > 0 && split_y < by.len();
-    let allow_split = bx.len().saturating_add(by.len()) <= MAX_SPLIT_CHAIN_LEN;
+    let (lx, ly) = (at_usize(chains.len, cx), at_usize(chains.len, cy));
+    let x_has_entry = at_usize(chains.head, cx) == 0;
+    let y_has_entry = at_usize(chains.head, cy) == 0;
+    let has_split_x = split_x > 0 && split_x < lx;
+    let has_split_y = split_y > 0 && split_y < ly;
+    let allow_split = lx.saturating_add(ly) <= MAX_SPLIT_CHAIN_LEN;
 
     let mut best_gain = i128::MIN;
     let mut best_mode = MergeMode::XY;
-
-    let base_i128 = i128::try_from(base_score).unwrap_or(i128::MAX);
     for mode in ALL_MERGE_MODES {
         if !merge_mode_valid(mode, x_has_entry, y_has_entry, has_split_x, has_split_y, allow_split) {
             continue;
         }
-        build_merge_cand(mode, bx, by, split_x, split_y, cand);
-        let s = score_sequence(cand.as_slice(), cfg, freq, block_pos, block_off);
-        let gain = i128::try_from(s).unwrap_or(i128::MAX).saturating_sub(base_i128);
+        let (segs, n) = merge_segs(mode, cx, cy, split_x, split_y, bx, by, chains);
+        let gain = merge_gain(segs.get(..n).unwrap_or(&[]), bx, by, cx, chains, preds, cfg, freq);
+        #[cfg(test)]
+        gain_oracle::compare(mode, cx, cy, split_x, split_y, gain, chains, cfg, freq);
         if gain > best_gain {
             best_gain = gain;
             best_mode = mode;
@@ -1749,12 +1966,46 @@ fn ext_tsp_order<'a>(
     let mut chain_min_rpo: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
     let mut chain_max_freq: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
     let mut chain_all_term_exit: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
+    // Per block its byte offset in its chain; per chain its block count and bytes.
+    let mut off_in_chain: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
+    let mut chain_len: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
+    let mut chain_bytes: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
+
+    // The edges by destination, for [`merge_gain`] to reach a piece's incoming edges.
+    let edges = freq.edge_dst.len();
+    let mut pred_off: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, blocks + 1, alloc);
+    let mut edge_src: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, edges, alloc);
+    for u in 0..blocks {
+        for ei in at_usize(&freq.edge_off, u)..at_usize(&freq.edge_off, u + 1) {
+            set_at(&mut edge_src, ei, u);
+            if let Some(n) = pred_off.get_mut(at_usize(&freq.edge_dst, ei) + 1) {
+                *n += 1;
+            }
+        }
+    }
+    for v in 0..blocks {
+        let sum = at_usize(&pred_off, v) + at_usize(&pred_off, v + 1);
+        set_at(&mut pred_off, v + 1, sum);
+    }
+    let mut pred_fill: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    pred_fill.extend_from_slice(pred_off.get(..blocks).unwrap_or(&[]));
+    let mut pred_ei: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, edges, alloc);
+    for ei in 0..edges {
+        let v = at_usize(&freq.edge_dst, ei);
+        if let Some(slot) = pred_fill.get_mut(v) {
+            set_at(&mut pred_ei, *slot, ei);
+            *slot += 1;
+        }
+    }
+    let preds = Preds { pred_off: &pred_off, pred_ei: &pred_ei, edge_src: &edge_src };
 
     for b in 0..blocks {
         if at_bool(&cfg.reachable, b) && !at_bool(&cfg.is_cold, b) {
             set_at(&mut chain_head, b, b);
             set_at(&mut chain_of, b, b);
             set_at(&mut pos_in_chain, b, 0);
+            set_at(&mut chain_len, b, 1);
+            set_at(&mut chain_bytes, b, u64::from(at_u32(&cfg.size_bytes, b)));
             set_at(&mut chain_min_rpo, b, at_usize(&cfg.rpo_rank, b));
             set_at(&mut chain_max_freq, b, at_u64(&freq.block_freq, b));
             set_at(
@@ -1829,23 +2080,29 @@ fn ext_tsp_order<'a>(
             let vx = at_u32(&chain_ver, cx);
             let vy = at_u32(&chain_ver, cy);
             if edge.cached_cx != cx || edge.cached_cy != cy || edge.stamp_x != vx || edge.stamp_y != vy {
-                materialize_chain(at_usize(&chain_head, cx), &next_blk, &mut buf_x);
-                materialize_chain(at_usize(&chain_head, cy), &next_blk, &mut buf_y);
+                // The blocks are listed only for a pair short enough to split; a longer pair
+                // is scored from the chains' tables alone (`merge_gain`), in the small side's
+                // edges.
+                if at_usize(&chain_len, cx).saturating_add(at_usize(&chain_len, cy)) <= MAX_SPLIT_CHAIN_LEN {
+                    materialize_chain(at_usize(&chain_head, cx), &next_blk, &mut buf_x);
+                    materialize_chain(at_usize(&chain_head, cy), &next_blk, &mut buf_y);
+                } else {
+                    buf_x.clear();
+                    buf_y.clear();
+                }
                 let split_x = at_usize(&pos_in_chain, edge.u).saturating_add(1);
                 let split_y = at_usize(&pos_in_chain, edge.v);
-                let base_score = at_u128(&chain_score, cx).saturating_add(at_u128(&chain_score, cy));
-                let (gain, mode) = evaluate_edge_merge(
-                    buf_x.as_slice(),
-                    buf_y.as_slice(),
-                    split_x,
-                    split_y,
-                    base_score,
-                    cfg,
-                    freq,
-                    &mut cand,
-                    &mut block_pos,
-                    &mut block_off,
-                );
+                let chains = Chains {
+                    head: &chain_head,
+                    next_blk: &next_blk,
+                    chain_of: &chain_of,
+                    pos_in_chain: &pos_in_chain,
+                    off_in_chain: &off_in_chain,
+                    len: &chain_len,
+                    bytes: &chain_bytes,
+                };
+                let (gain, mode) =
+                    evaluate_edge_merge(cx, cy, buf_x.as_slice(), buf_y.as_slice(), split_x, split_y, &chains, &preds, cfg, freq);
                 edge.cached_cx = cx;
                 edge.cached_cy = cy;
                 edge.stamp_x = vx;
@@ -1911,14 +2168,21 @@ fn ext_tsp_order<'a>(
             *ver = ver.wrapping_add(1).max(1);
         }
 
+        let mut off = 0u64;
         for (pos, &blk) in cand.iter().enumerate() {
             set_at(&mut chain_of, blk, keep);
             set_at(&mut pos_in_chain, blk, pos);
+            set_at(&mut off_in_chain, blk, off);
+            off = off.saturating_add(u64::from(at_u32(&cfg.size_bytes, blk)));
             let nxt = cand.get(pos + 1).copied().unwrap_or(usize::MAX);
             set_at(&mut next_blk, blk, nxt);
         }
+        set_at(&mut chain_len, keep, cand.len());
+        set_at(&mut chain_bytes, keep, off);
         set_at(&mut chain_head, drop, usize::MAX);
         set_at(&mut chain_score, drop, 0);
+        set_at(&mut chain_len, drop, 0);
+        set_at(&mut chain_bytes, drop, 0);
     }
 
     // Order final hot chains:
@@ -4005,5 +4269,95 @@ mod tests {
                 layout.order
             );
         }
+    }
+
+    /// A random CFG from `tape`: 2 to 31 blocks, or 150 to 269 (past `MAX_SPLIT_CHAIN_LEN`,
+    /// so long chains merge unsplit), each some adds long, ended by a return, a jump, a branch
+    /// or a switch to blocks drawn at random (so loops, joins and unreachable blocks), a few
+    /// of them cold. Every block but the entry has no parameters.
+    fn random_cfg(tape: &blaze_sim::Tape) -> Result<blaze_lir::Func<Alloc<'static>>, blaze_sim::Broke> {
+        let n = if tape.coin("a long function") { 150 + tape.below(120, "blocks") } else { 2 + tape.below(30, "blocks") } as usize;
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let blocks: std::vec::Vec<Block> = (0..n)
+            .map(|i| b.create_block(if i > 0 && tape.below(8, "cold") == 0 { BlockKind::Cold } else { BlockKind::Normal }))
+            .collect();
+        let mut p = None;
+        for (i, &blk) in blocks.iter().enumerate() {
+            b.begin(blk);
+            let x = match p {
+                Some(x) => x,
+                None => {
+                    let x = b.param(Ty::I64);
+                    p = Some(x);
+                    x
+                }
+            };
+            let one = b.iconst(Ty::I64, 1);
+            for _ in 0..tape.below(6, "adds") {
+                b.binary(Op::Add, Flags::NONE, x, one);
+            }
+            let to = |label| blocks[1 + tape.below(n as u64 - 1, label) as usize];
+            match if n == 1 || i + 1 == n && tape.coin("the last returns") { 0 } else { tape.below(4, "terminator") } {
+                0 => b.ret(&[x]),
+                1 => b.jump((to("jump"), &[])),
+                2 => {
+                    let cond = b.icmp(IntCond::Ult, x, one);
+                    b.br(Flags::NONE, cond, (to("then"), &[]), (to("else"), &[]));
+                }
+                _ => {
+                    let cases: std::vec::Vec<(u128, Block)> = (0..1 + tape.below(8, "cases")).map(|k| (u128::from(k), to("case"))).collect();
+                    let cases: std::vec::Vec<(u128, (Block, &[blaze_lir::Value]))> = cases.iter().map(|&(k, t)| (k, (t, &[][..]))).collect();
+                    b.switch(x, (to("default"), &[]), &cases);
+                }
+            }
+        }
+        b.finish_checked().map_err(|why| blaze_sim::Broke::Harness(format!("a random CFG does not build: {why:?}")))
+    }
+
+    /// Ext-TSP's merge gains, counted from the edges between a candidate's pieces
+    /// (`merge_gain`), against the full count of every candidate (`gain_oracle`), over a
+    /// random CFG; `plant` drops each piece's incoming edges from the count.
+    fn ext_tsp_gains_agree(tape: &blaze_sim::Tape, plant: bool) -> Result<(), blaze_sim::Broke> {
+        use super::gain_oracle::{ON, PLANT_NO_INCOMING, SEEN};
+        let func = random_cfg(tape)?;
+        let view = func.view();
+        SEEN.set((0, None));
+        ON.set(true);
+        PLANT_NO_INCOMING.set(plant);
+        let layout = compute_block_layout(&view, test_alloc());
+        ON.set(false);
+        PLANT_NO_INCOMING.set(false);
+        let (checked, first) = SEEN.take();
+        let mut seen = std::vec![false; view.blocks()];
+        for &blk in layout.order.iter() {
+            if core::mem::replace(&mut seen[blk], true) {
+                return Err(blaze_sim::Broke::Oracle(format!("block {blk} placed twice: {:?}", layout.order)));
+            }
+        }
+        if layout.order.len() != view.blocks() || layout.order.first() != Some(&0) {
+            return Err(blaze_sim::Broke::Oracle(format!("not every block once, the entry first: {:?}", layout.order)));
+        }
+        if let Some(why) = first {
+            return Err(blaze_sim::Broke::Oracle(why));
+        }
+        if checked > 0 {
+            tape.reached("a merge gain checked");
+        }
+        if view.blocks() > super::MAX_SPLIT_CHAIN_LEN {
+            tape.reached("a function past the split bound");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ext_tsp_merge_gains_are_the_full_scores() {
+        blaze_sim::check(blaze_sim::Config::cases(300), |tape| ext_tsp_gains_agree(tape, false));
+    }
+
+    #[test]
+    fn the_gain_oracle_catches_incoming_edges_dropped() {
+        blaze_sim::control(blaze_sim::Config::cases(300), false, true, "the full score says", ext_tsp_gains_agree);
     }
 }

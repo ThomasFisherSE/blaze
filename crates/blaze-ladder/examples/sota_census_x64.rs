@@ -20,8 +20,9 @@
 //!    or the form), the bodies whose LAST form's refusal it is (`emit_sota_x64_record` tries
 //!    each form in turn), three example functions;
 //! 3. `CODE`: instruction bytes of each tier over the bodies all of them emitted;
-//! 4. `TIME`: nanoseconds of emission per body, per tier and profile, over those bodies (this
-//!    process's monotonic clock; a JIT's compile latency is the fast profile's);
+//! 4. `TIME`: nanoseconds of emission per body, per tier and profile, over those bodies (the
+//!    census thread's CPU clock, so a loaded machine's preemption is not counted; a JIT's
+//!    compile latency is the fast profile's);
 //! 5. `PHASES`: per Sota profile, the self time of each phase span the tier opens (sota/mod.rs's
 //!    forms, sota/x86_64.rs's passes), summed over those bodies, and the slowest bodies' own.
 //!
@@ -35,7 +36,8 @@ use std::alloc::Global;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
+
+use blaze_sys::posix::io::{ClockId, clock_gettime};
 
 use blaze_code::record::Symbol;
 use blaze_emit::{Isa, Machine, Named, Names, Os, Outside, RecordEmitError, RoutinePlaces, SotaRecordAbiOpts, emit_record_measured, emit_sota_x64_record};
@@ -183,6 +185,24 @@ fn class(error: &RecordEmitError) -> String {
     }
 }
 
+/// [`class`], and for a Sota refusal that names an instruction, that instruction's op and type
+/// in the body as built (`[as built: <op> <ty>]`): what a "type" refusal is of. The tier may
+/// have refused a later form (legalized, the mid-end's), whose instruction numbers differ;
+/// then the pair is a lead, and `[as built: past the end]` says the number is not the built
+/// form's.
+fn class_at(error: &RecordEmitError, func: &VerifiedFunc<Global>) -> String {
+    let named = class(error);
+    let RecordEmitError::Refused { refusal: TierError::Refused { inst: Some(inst), .. }, .. } = *error else {
+        return named;
+    };
+    let view = func.verified().view();
+    let at = inst as usize;
+    if at >= view.len() {
+        return format!("{named} [as built: past the end]");
+    }
+    format!("{named} [as built: {} {}]", view.op(at).name(), blaze_lir::Ty(view.tys[at]))
+}
+
 /// A panic's message, as its class.
 fn panic_class(payload: &(dyn std::any::Any + Send)) -> String {
     let said = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned());
@@ -201,8 +221,8 @@ struct Column {
 }
 
 /// The census's thread sink: each span's self time (its own, less the spans inside it), summed
-/// by name over one body's emission, by this process's monotonic clock. A dev tool's: the
-/// Sota tier's spans name its phases (sota/x86_64.rs, sota/mod.rs).
+/// by name over one body's emission, by [`cpu_ns`]. A dev tool's: the Sota tier's spans name
+/// its phases (sota/x86_64.rs, sota/mod.rs).
 struct PhaseClock {
     state: std::sync::Mutex<PhaseState>,
 }
@@ -210,8 +230,9 @@ struct PhaseClock {
 struct PhaseState {
     /// Each span of this body by its id (one more than its index).
     names: Vec<&'static str, Global>,
-    /// The entered spans, innermost last: id, when entered, the nanoseconds of spans inside.
-    open: Vec<(u64, Instant, u64), Global>,
+    /// The entered spans, innermost last: id, [`cpu_ns`] when entered, the nanoseconds of
+    /// spans inside.
+    open: Vec<(u64, u64, u64), Global>,
     body: BTreeMap<&'static str, u64>,
     /// The values recorded on this body's spans after they began: `<span>: <value>`.
     said: Vec<String, Global>,
@@ -262,20 +283,28 @@ impl blaze_trace::Sink for PhaseClock {
     fn event(&self, _: &blaze_trace::Event<'_>) {}
 
     fn enter(&self, span: &blaze_trace::Id) {
-        self.state().open.push((span.into_u64(), Instant::now(), 0));
+        let at = cpu_ns();
+        self.state().open.push((span.into_u64(), at, 0));
     }
 
     fn exit(&self, span: &blaze_trace::Id) {
         let mut s = self.state();
         let Some((id, at, inside)) = s.open.pop() else { return };
         assert_eq!(id, span.into_u64(), "the census's spans exit innermost first");
-        let took = at.elapsed().as_nanos() as u64;
+        let took = cpu_ns().saturating_sub(at);
         if let Some(outer) = s.open.last_mut() {
             outer.2 += took;
         }
         let name = s.names[(id - 1) as usize];
         *s.body.entry(name).or_default() += took.saturating_sub(inside);
     }
+}
+
+/// The census thread's CPU time in nanoseconds: what a body's emission spent, whatever else the
+/// machine runs. A clock the kernel always has; its failure stops the census.
+fn cpu_ns() -> u64 {
+    let now = clock_gettime(ClockId::ThreadCpu).expect("the thread CPU clock (clock_gettime)");
+    (now.sec as u64).wrapping_mul(1_000_000_000).wrapping_add(now.nsec as u64)
 }
 
 impl Column {
@@ -390,7 +419,7 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
         let places = names.places();
         for (k, column) in columns.iter_mut().enumerate() {
             let _ = PHASES.take();
-            let from = Instant::now();
+            let from = cpu_ns();
             let made = blaze_trace::with_thread_sink(&PHASES, || catch_unwind(AssertUnwindSafe(|| match k {
                 0 => emit_record_measured(body.func.verified(), &names, &places, isa, &[], alloc).map(|(_, insts, _)| u64::from(insts)),
                 1 => emit_sota_x64_record(body.func.verified(), &names, &places, SotaRecordAbiOpts::for_machine_fast(machine), &[], alloc)
@@ -398,14 +427,14 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
                 _ => emit_sota_x64_record(body.func.verified(), &names, &places, SotaRecordAbiOpts::for_machine(machine), &[], alloc)
                     .map(|(_, insts, _, _)| u64::from(insts)),
             })));
-            let ns = from.elapsed().as_nanos() as u64;
+            let ns = cpu_ns().saturating_sub(from);
             let (phases, said) = PHASES.take();
             column.phases.push(phases);
             column.forms.push(said);
             match made {
                 Ok(Ok(insts)) => column.made.push(Some((insts, ns))),
                 Ok(Err(error)) => {
-                    column.refused.add(class(&error), &body.function);
+                    column.refused.add(class_at(&error, &body.func), &body.function);
                     column.made.push(None);
                 }
                 Err(payload) => {
