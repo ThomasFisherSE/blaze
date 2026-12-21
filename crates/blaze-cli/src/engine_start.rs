@@ -1225,7 +1225,7 @@ fn run_program_with(
     if let Some(status_out) = status_out {
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
-    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, &mut phases.code_records, watch, heap, frame);
+    let ran = program::run(cx, root, launch, standing.place.served.root_text(), picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, &mut phases.code_records, watch, heap, frame);
     drop(names);
     read.add_by_need(scope_records.counts());
     end_procs(cx, &maker, standing.err, "run")?;

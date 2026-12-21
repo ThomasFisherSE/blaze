@@ -494,6 +494,19 @@ pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_
     Builder { isa, tier: TierName::Reference, settings: Settings::baseline(overflow, panic), toolchain: blaze_toolchain::PINNED, producer, edition }.emits().map_err(ParentError::NotEmitting)
 }
 
+/// Puts the guest-path map's tree line for the checkout at `checkout` into `map` (the value of
+/// `BLAZE_LAUNCH_BIN_MAP`, blaze-launch-rt bin_remap.rs): a workspace member was shown its
+/// workspace at [`blaze_expand::seen::WORKSPACE_ROOT`] (D96: its `env!("CARGO_MANIFEST_DIR")`
+/// is `/workspace/<member dir>`), so when its program or test runs, a path under that tree is
+/// the same path under the checkout (`test.md` piece 20). The one home of the line, for `run`
+/// and `test` both.
+pub(crate) fn workspace_tree_line<A: Allocator>(checkout: &str, map: &mut blaze_own::String<A>) {
+    map.push_str(blaze_expand::seen::WORKSPACE_ROOT);
+    map.push_str("/\t");
+    map.push_str(checkout.trim_end_matches('/'));
+    map.push_str("/\n");
+}
+
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
 /// order), then the names the launcher reads, each set once (a pair of the command's own under
 /// one of those names is left out: the parent's word is the run's). `grants` is
