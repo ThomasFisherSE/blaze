@@ -1503,3 +1503,15 @@ fn the_grades_digest_moves_with_every_grade() {
         }
     }
 }
+
+/// `opt-level` maps to grades as the profile doc says: 0 the fast tier, 1/"s"/"z" small, 2/3
+/// full.
+#[test]
+fn each_opt_level_has_its_grade() {
+    use blaze_ladder::code_records::Grade;
+    use blaze_manifest::layout::profile::OptLevel;
+    let want = [(OptLevel::O0, Grade::Fast), (OptLevel::O1, Grade::Small), (OptLevel::S, Grade::Small), (OptLevel::Z, Grade::Small), (OptLevel::O2, Grade::Full), (OptLevel::O3, Grade::Full)];
+    for (level, grade) in want {
+        assert_eq!(grade_of_opt_level(level), grade, "{level:?}");
+    }
+}
