@@ -5607,7 +5607,32 @@ where
     if prior.is_none() && rq.pipelined && let Some(stage) = rq.names.as_mut() {
         pipeline.admit(cx, &mut *engine, &mut *rq.scripts, &mut *stage, &mut *store, &mut *read, rq.handles, alloc, rq.frame)?;
         mixed = pipeline.first(stage);
+        // A crate's names task the last answer holds and this request's graph does not (a test
+        // crate a release program's graph leaves out, woken because a crate it read moved): no
+        // task of the request can make it, so it is retired, never left pending or run.
+        if mixed.is_none() && engine.has_pending_stage(Stage::Names) {
+            let gone = {
+                let world = stage.names.as_ref();
+                let mut gone: SVec<'_, Name> = SVec::new_in(alloc);
+                gone.extend(engine.pending_in(Stage::Names).map(|(_, name)| name).filter(|name| name.kind == Kind::CrateScope && world.is_some_and(|world| world.crate_at(name.subject).is_none())));
+                gone
+            };
+            let mut retired = false;
+            for name in gone.iter() {
+                retired |= engine.retire_gone(*name)?;
+            }
+            if retired {
+                pipeline.admit(cx, &mut *engine, &mut *rq.scripts, &mut *stage, &mut *store, &mut *read, rq.handles, alloc, rq.frame)?;
+                mixed = pipeline.first(stage);
+            }
+        }
         if mixed.is_none() && (engine.has_pending_stage(Stage::Scripts) || engine.has_pending_stage(Stage::Names)) {
+            for stage_of in [Stage::Scripts, Stage::Names] {
+                for (phase, name) in engine.pending_in(stage_of) {
+                    let line = std::format!("blaze: `{name}` ({phase:?}) is pending with no runnable producer\n");
+                    rq.err.write_all(cx, line.as_bytes())?;
+                }
+            }
             return Err(CliError::Text { what: "Scripts and Names have pending readers with no runnable producer (engine_check.rs)" });
         }
     }

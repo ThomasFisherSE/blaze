@@ -1870,8 +1870,11 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                         self.names_readiness.sync_with_engine(names, scripts, dag, pending, &mut self.script_reads);
                         synced = true;
                     }
+                    // A crate this request's graph does not hold: never run (its world has no such
+                    // crate to resolve); the driver retires it once nothing else can run
+                    // (engine_check.rs, `Engine::retire_gone`).
                     let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(name.subject)) else {
-                        return true;
+                        return false;
                     };
                     let ready = self.names_readiness.is_ready(at);
                     if ready {

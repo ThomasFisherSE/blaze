@@ -1640,6 +1640,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.pending.range(Phase::new(stage, 0)..=Phase::new(stage, u16::MAX)).next().is_some()
     }
 
+    /// The candidates of `stage` still pending, in phase then name order: what a driver names
+    /// when nothing of the stage can run.
+    pub fn pending_in(&self, stage: Stage) -> impl Iterator<Item = (Phase, Name)> + '_ {
+        self.pending.range(Phase::new(stage, 0)..=Phase::new(stage, u16::MAX)).flat_map(|(phase, names)| names.iter().map(move |name| (*phase, *name)))
+    }
+
     /// Number of tasks of this phase in the input edit, including standing tasks.
     pub fn edited_phase_size(&self, phase: Phase) -> u32 {
         self.edit_counts.get(&phase).copied().unwrap_or(0)
@@ -2182,6 +2188,33 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.remove_row(*name, self.passed)?;
         }
         Ok(())
+    }
+
+    /// Retires `name`, a pending candidate the last answer holds and this request does not plan,
+    /// whose subject this request does not have (a `CrateScope` task of a crate its unit graph
+    /// does not hold, woken because a cell it read moved): no task of the request can make it,
+    /// so it is retired as a file the edit removes is, its row gone and its cells absent from
+    /// the last phase taken, and it is no longer pending. `false`, and nothing done, when the
+    /// request plans it or it is not pending. Called with no phase open or saved.
+    pub fn retire_gone(&mut self, name: Name) -> Result<bool, EngineError> {
+        if self.open.is_some() || !self.saved.is_empty() {
+            return Err(EngineError::OutOfTurn);
+        }
+        if self.planned.contains_key(&name) {
+            return Ok(false);
+        }
+        let mut pending = false;
+        for names in self.pending.values_mut() {
+            pending |= names.remove(&name);
+        }
+        if !pending {
+            return Ok(false);
+        }
+        self.pending.retain(|_, names| !names.is_empty());
+        self.view.unowe(name);
+        self.report.retired += u32::from(self.view.row(name)?.is_some());
+        self.remove_row(name, self.passed)?;
+        Ok(true)
     }
 
     /// Retires each made record that lost a reader and has none left (invariant 10): its row
