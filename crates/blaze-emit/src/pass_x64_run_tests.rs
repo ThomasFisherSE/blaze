@@ -27,6 +27,8 @@ use crate::{Arch, BULK_INLINE_MOST, Isa, Os};
 const X64: Isa = Isa { arch: Arch::X86_64, lse: false, os: Os::Linux };
 
 unsafe extern "C" {
+    /// The unwinder's resume (libgcc_s, which Rust's std links): a landing block's last call.
+    fn _Unwind_Resume(exception: *mut u8) -> !;
     fn fmod(a: f64, b: f64) -> f64;
     fn fmodf(a: f32, b: f32) -> f32;
     fn fma(a: f64, b: f64, c: f64) -> f64;
@@ -124,8 +126,9 @@ pub(crate) extern "C" fn blaze_test_many(
 }
 
 /// The routines a test function may call, by C name, with their addresses.
-fn routines() -> [(&'static str, u64); 27] {
+fn routines() -> [(&'static str, u64); 28] {
     [
+        ("_Unwind_Resume", _Unwind_Resume as usize as u64),
         ("blaze_test_many", blaze_test_many as usize as u64),
         ("snprintf", snprintf as usize as u64),
         ("blaze_test_whole", blaze_test_whole as usize as u64),
