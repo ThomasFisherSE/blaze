@@ -962,15 +962,15 @@ fn base_code_is_within_x86_64_v1() {
     assert!(found.is_empty(), "past x86-64-v1 through the record path:\n{}", found.join("\n"));
 }
 
-/// The check sees what it looks for: `clz` under `BMI2` is `lzcnt`, which the base refuses
+/// The check sees what it looks for: `clz` under `LZCNT` is `lzcnt`, which the base refuses
 /// (the planted case: a base emitter that made `lzcnt` would fail as this does).
 ///
-/// Prints: `test sota::x86_64_base_tests::the_check_sees_lzcnt_under_bmi2 ... ok`
+/// Prints: `test sota::x86_64_base_tests::the_check_sees_lzcnt_under_its_bit ... ok`
 #[test]
-fn the_check_sees_lzcnt_under_bmi2() {
+fn the_check_sees_lzcnt_under_its_bit() {
     let alloc = test_alloc();
     let func = build(Shape::Un(Op::Clz, Ty::I64), "", alloc);
-    let (out, insts) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, Machine::BMI2, EmitProfile::Sota, alloc).expect("clz emits under BMI2");
+    let (out, insts) = emit_sota_x64_insts(func.verified().view(), &NoNames, CallMode::GotSlot, Machine::LZCNT, EmitProfile::Sota, alloc).expect("clz emits under LZCNT");
     let bad = past(&out.code, insts, &base_names()).expect("the code decodes");
     assert!(bad.iter().any(|b| b.starts_with("Lzcnt")), "lzcnt past the base: {bad:?}");
 }
@@ -994,9 +994,9 @@ fn each_machine_bit_stays_within_its_features() {
     assert!(found.is_empty(), "past a bit's features:\n{}", found.join("\n"));
 }
 
-/// A function whose own set holds `BMI2`'s whole row gets `lzcnt` for `clz` on the base
-/// machine, through the record path (`Machine::for_fn`); one whose set holds `bmi2` alone
-/// does not (rustc lets it run where `lzcnt` is not).
+/// A function whose own set holds `lzcnt` gets `lzcnt` for `clz` on the base machine, through
+/// the record path (`Machine::for_fn`); one whose set holds `bmi2` alone does not (rustc lets
+/// it run where `lzcnt` is not).
 ///
 /// Prints: `test sota::x86_64_base_tests::a_functions_own_features_reach_the_emitter ... ok`
 #[test]
@@ -1009,7 +1009,7 @@ fn a_functions_own_features_reach_the_emitter() {
             crate::emit_sota_record_measured(func.verified(), &NoNames, &RoutinePlaces::NONE, isa, &[], alloc).expect("clz emits on x86-64");
         past(&record.code, insts, &base_names()).expect("the code decodes")
     };
-    let whole = clz("+bmi,+bmi2,+lzcnt,+popcnt");
+    let whole = clz("+lzcnt");
     assert!(whole.iter().any(|b| b.starts_with("Lzcnt")), "the row's features reach the emitter: {whole:?}");
     let part = clz("+bmi2");
     assert!(part.is_empty(), "bmi2 alone keeps the base: {part:?}");

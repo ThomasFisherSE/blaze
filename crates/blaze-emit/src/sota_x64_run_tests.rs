@@ -75,13 +75,18 @@ impl Tally {
     }
 }
 
-/// `func`'s Sota record at `profile`, or the tier's refusal as words.
+/// `func`'s Sota record at `profile` on the [`BASE`] machine, or the tier's refusal as words.
 fn sota_record(func: &Func<Global>, profile: Profile) -> Result<CodeRecord<'static>, String> {
+    sota_record_on(func, profile, BASE)
+}
+
+/// [`sota_record`] on `machine`.
+fn sota_record_on(func: &Func<Global>, profile: Profile, machine: Machine) -> Result<CodeRecord<'static>, String> {
     let alloc = Alloc::global();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let opts = match profile {
-        Profile::Fast => SotaRecordAbiOpts::for_machine_fast(BASE),
-        Profile::Hot => SotaRecordAbiOpts::for_machine(BASE),
+        Profile::Fast => SotaRecordAbiOpts::for_machine_fast(machine),
+        Profile::Hot => SotaRecordAbiOpts::for_machine(machine),
     };
     emit_sota_x64_record(verified, &NoNames, &RoutinePlaces::NONE, opts, &[], alloc).map(|(record, ..)| record).map_err(|why| {
         let text = why.to_string();
@@ -145,8 +150,13 @@ fn agrees_on(exec: &Executable, func: &Func<Global>, cases: &[Vec<u128>]) -> Res
 
 /// `func` at each profile: compared on `cases` where the tier makes it, counted where it refuses.
 fn check_each(func: &Func<Global>, cases: &[Vec<u128>], tally: &mut Tally) {
+    check_each_on(func, cases, tally, BASE);
+}
+
+/// [`check_each`] on `machine`.
+fn check_each_on(func: &Func<Global>, cases: &[Vec<u128>], tally: &mut Tally, machine: Machine) {
     for profile in PROFILES {
-        match sota_record(func, profile) {
+        match sota_record_on(func, profile, machine) {
             Ok(record) => {
                 let exec = placed_record(record);
                 agrees_on(&exec, func, cases).unwrap_or_else(|why| panic!("{profile:?}: {why}"));
@@ -241,6 +251,43 @@ fn sota_unary_comparisons_and_overflow_agree_with_the_evaluator() {
         }
     }
     tally.report("sota unary, comparisons and overflow");
+}
+
+/// `clz`, `ctz` and `popcnt` at every width and `i128`, on machines with each count's own bit
+/// alone and all three (`Machine::LZCNT`, `BMI1`, `POPCNT`), against the evaluator at both
+/// profiles; and the count is its one instruction where its bit is on (`lzcnt` `F3 0F BD`,
+/// `tzcnt` `F3 0F BC`, `popcnt` `F3 0F B8`), none where it is off. The host must have all
+/// three (every x86-64-v2 core has POPCNT; LZCNT and BMI1 came with Haswell and Piledriver).
+#[test]
+fn sota_bit_counts_take_each_counts_own_bit() {
+    assert!(
+        std::is_x86_feature_detected!("lzcnt") && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("popcnt"),
+        "this test runs the counts' own instructions: the host lacks LZCNT, BMI1 or POPCNT"
+    );
+    let all = Machine::LZCNT | Machine::BMI1 | Machine::POPCNT;
+    let has = |code: &[u8], op: u8| code.windows(4).any(|w| w[0] == 0xf3 && (w[1] & 0xf0 == 0x40 && w[2] == 0x0f && w[3] == op || w[1] == 0x0f && w[2] == op));
+    let mut tally = Tally::default();
+    for features in [0, Machine::LZCNT, Machine::BMI1, Machine::POPCNT, Machine::BMI2, all] {
+        let machine = Machine { features, ..BASE };
+        for ty in WIDTHS.into_iter().chain([Ty::I128]) {
+            let values = if ty == Ty::I128 { wide_edges() } else { edges(ty.bits(64)) };
+            let singles: Vec<Vec<u128>> = values.iter().map(|&a| vec![a]).collect();
+            for (op, bit, byte) in [(Op::Clz, Machine::LZCNT, 0xbd), (Op::Ctz, Machine::BMI1, 0xbc), (Op::Popcnt, Machine::POPCNT, 0xb8)] {
+                let func = one(&[ty], ty, |b, v| b.unary(op, Flags::NONE, v[0]));
+                check_each_on(&func, &singles, &mut tally, machine);
+                for profile in PROFILES {
+                    let Ok(record) = sota_record_on(&func, profile, machine) else { continue };
+                    let want = features & bit != 0;
+                    // A narrow count the mid-end may fold away; from 32 bits it is made.
+                    if want && ty.bits(64) < 32 {
+                        continue;
+                    }
+                    assert_eq!(has(&record.code, byte), want, "{op:?} {ty} at {profile:?} on {features:#x}: its instruction {}", if want { "missing" } else { "made without its bit" });
+                }
+            }
+        }
+    }
+    tally.report("sota bit counts by their own bits");
 }
 
 fn f64s() -> [f64; 14] {
