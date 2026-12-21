@@ -326,6 +326,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             .unwrap_or_default()
     }
 
+    fn target_features(&self, key: ItemKey) -> &str {
+        self.rows
+            .by_key
+            .get(&key)
+            .and_then(|&i| usize::try_from(i).ok().and_then(|idx| self.rows.target_features.get(idx).copied()))
+            .map_or("", |s| self.rows.str(s))
+    }
+
     /// A row's ABI, else the head's (program/seam_rules.rs `fn_abi`, `Front2Program`'s rule): a
     /// callee the build resolved to before its own `check_one` made its row still has its
     /// signature's ABI.

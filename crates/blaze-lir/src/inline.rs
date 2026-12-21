@@ -722,6 +722,19 @@ fn only_projected_uses(view: View<'_>, target: u32, ret_count: usize) -> Result<
     Ok(true)
 }
 
+/// Whether the target features `inner` (a function's `features` column, LLVM's
+/// `"target-features"` form: `+avx2,+fma`) are all among `outer`'s: every entry of `inner` is an
+/// entry of `outer`, byte for byte. The builders write a function's features closed under what
+/// each implies (blaze-tier features.rs `parse`), so this is rustc's subset rule; a list not
+/// closed only refuses more, never inlines what a closed one would refuse. An empty `inner`
+/// (the target's base) is within anything.
+pub fn features_within(inner: &[u8], outer: &[u8]) -> bool {
+    if inner.is_empty() {
+        return true;
+    }
+    inner.split(|&b| b == b',').all(|want| !want.is_empty() && outer.split(|&b| b == b',').any(|have| have == want))
+}
+
 /// Checks ABI/structural legality shared by `inline_trivial` and `inline_guided`:
 /// pointer width, ancestor cycle check, features, signature, and param/return types
 /// (including multi-return compound calls projected solely via `Op::Project`).
@@ -768,7 +781,10 @@ fn check_legal(
         }
         up = up_node.parent;
     }
-    if callee.features != root.features {
+    // rustc's rule (and LLVM's `areInlineCompatible`): a callee is inlined only into a caller
+    // that has every feature it was built for, so a `#[target_feature(enable = "avx2")]` body
+    // never lands in code that runs before its caller's feature check.
+    if !features_within(callee.features, root.features) {
         return Ok(false);
     }
     let sig = callee.sig(SigId(callee.head.sig));
