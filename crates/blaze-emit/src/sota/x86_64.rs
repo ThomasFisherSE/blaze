@@ -550,7 +550,7 @@ fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool,
     None
 }
 
-fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bool, has_avx512: bool) -> Result<(), TierError> {
+fn check_x64_subset(view: &View<'_>, counts: X64Counts, has_fma: bool, has_avx2: bool, has_avx512: bool) -> Result<(), TierError> {
     if view.head.ptr_bits != 64 || view.blocks() == 0 {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "non-64-bit or empty x86-64 func" });
     }
@@ -771,11 +771,11 @@ fn check_x64_subset(view: &View<'_>, has_bmi2: bool, has_fma: bool, has_avx2: bo
         if matches!(op, Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat) && ty != Ty::I128 && !(ty.is_scalar() && ty.is_int() && matches!(ty.bits(64), 8 | 16 | 32 | 64)) {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 saturating op on other than an integer of 8 to 64 bits" });
         }
-        // `lzcnt`, `tzcnt` and `popcnt` are past the x86-64 base set: on a core without LZCNT
-        // `F3 0F BD` runs as `bsr` and gives another answer, silently. Every core with BMI2
-        // (Intel Haswell and later, AMD Excavator and Zen) has all three (LZCNT, BMI1, POPCNT);
-        // without it the emitter scans with `bsr`/`bsf` and counts by SWAR, at most 64 bits.
-        if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) && !has_bmi2 && ty != Ty::I128 && ty.bits(64) > 64 {
+        // `lzcnt`, `tzcnt` and `popcnt` are past the x86-64 base set, each its own CPUID flag
+        // (LZCNT, BMI1, POPCNT): on a core without LZCNT `F3 0F BD` runs as `bsr` and gives
+        // another answer, silently. Without its flag the emitter scans with `bsr`/`bsf` or
+        // counts by SWAR, at most 64 bits ([`X64Counts`]).
+        if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) && !counts.native(op) && ty != Ty::I128 && ty.bits(64) > 64 {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "a bit count past 64 bits" });
         }
         if mask_ty.is_some() {
@@ -1208,12 +1208,13 @@ pub(crate) fn emit_sota_x64_insts<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32), TierError> {
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
+    let counts = X64Counts::of(features);
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
     let has_avx512 = features & blaze_tier::Machine::AVX512 != 0;
     // Each phase a span (its time the phase's alone): what a slow emit spent it on.
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: check").entered();
-    check_x64_subset(&view, has_bmi2, has_fma, has_avx2, has_avx512)?;
+    check_x64_subset(&view, counts, has_fma, has_avx2, has_avx512)?;
     drop(phase);
     let phase = blaze_trace::info_span!(target: "blaze", "sota x64 emit: block order and tail calls").entered();
 
@@ -3101,12 +3102,12 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                                 x64::mov_rr(&mut code, true, RAX, first);
                                 x64::test_rr(&mut code, true, RAX, RAX);
                                 let in_second = x64::jcc_rel32(&mut code, Cc::E);
-                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64_count64(&mut code, op, RAX, counts);
                                 let done = x64::jmp_rel32(&mut code);
                                 let here = code.len();
                                 patch_rel32(&mut code, in_second, here);
                                 x64::mov_rr(&mut code, true, RAX, second);
-                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64_count64(&mut code, op, RAX, counts);
                                 x64::alu_ri(&mut code, true, 0, RAX, 64);
                                 let here = code.len();
                                 patch_rel32(&mut code, done, here);
@@ -3114,10 +3115,10 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                             }
                             Op::Popcnt => {
                                 x64::mov_rr(&mut code, true, RAX, RSI);
-                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64_count64(&mut code, op, RAX, counts);
                                 x64::mov_rr(&mut code, true, RCX, RAX);
                                 x64::mov_rr(&mut code, true, RAX, RDI);
-                                x64_count64(&mut code, op, RAX, has_bmi2);
+                                x64_count64(&mut code, op, RAX, counts);
                                 x64::alu_rr(&mut code, true, 0x01, RAX, RCX);
                                 x64::mov_imm64(&mut code, RDX, 0);
                             }
@@ -5374,7 +5375,7 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                         // unspecified and set `ZF` for a zero source (Intel SDM Vol. 2A), so the
                         // zero answer comes by `cmovz`. The operand is zero-extended past its
                         // width, so one 64-bit scan serves every width.
-                        Op::Clz if !has_bmi2 => {
+                        Op::Clz if !counts.lzcnt => {
                             // clz = (bits - 1) - bsr(x); a zero source scans as -1, giving `bits`.
                             x64::mov_imm64(&mut code, R11, u64::MAX);
                             x64::bit_scan(&mut code, true, rd, rs);
@@ -5382,12 +5383,12 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                             x64::neg_r(&mut code, true, rd);
                             x64::alu_ri(&mut code, true, 0, rd, i32_of(bits - 1));
                         }
-                        Op::Ctz if !has_bmi2 => {
+                        Op::Ctz if !counts.tzcnt => {
                             x64::mov_imm64(&mut code, R11, u64::from(bits));
                             x64::bit_scan(&mut code, false, rd, rs);
                             x64::cmovcc(&mut code, true, Cc::E, rd, R11);
                         }
-                        Op::Popcnt if !has_bmi2 => {
+                        Op::Popcnt if !counts.popcnt => {
                             if rd != rs {
                                 x64::mov_rr(&mut code, true, rd, rs);
                             }
@@ -5398,6 +5399,13 @@ pub(crate) fn emit_sota_x64_insts<'a>(
                             if bits < 32 {
                                 x64::alu_ri(&mut code, true, 5, rd, i32_of(64 - bits));
                             }
+                        }
+                        // A zero below 32 bits counts to its width, not the register's: a stop
+                        // bit at `bits` (`r11 = x | 1 << bits`) ends the scan there.
+                        Op::Ctz if bits < 32 => {
+                            x64::mov_rr(&mut code, false, R11, rs);
+                            x64::alu_ri(&mut code, false, 1, R11, 1 << bits);
+                            x64::tzcnt(&mut code, false, rd, R11);
                         }
                         Op::Ctz => x64::tzcnt(&mut code, w64, rd, rs),
                         Op::Popcnt => x64::popcnt(&mut code, w64, rd, rs),
@@ -6753,13 +6761,43 @@ fn x64_bitrev_in_bytes(code: &mut Vec<u8, Alloc<'_>>, rd: XReg) {
     }
 }
 
-/// `r`'s 64-bit count in place (`Clz`, `Ctz` or `Popcnt`), `r11` its one scratch: LZCNT, BMI1
-/// and POPCNT when `has_bmi2` (every BMI2 core has all three), else `bsr`/`bsf` (a zero source
-/// sets `ZF` and leaves the destination unspecified, so the zero answer comes by `cmovz`) and
-/// SWAR.
-fn x64_count64(code: &mut Vec<u8, Alloc<'_>>, op: Op, r: XReg, has_bmi2: bool) {
+/// Which bit counts the machine makes in one instruction, each by its own CPUID flag:
+/// `lzcnt` ([`Machine::LZCNT`](blaze_tier::Machine::LZCNT)), `tzcnt`
+/// ([`Machine::BMI1`](blaze_tier::Machine::BMI1)), `popcnt`
+/// ([`Machine::POPCNT`](blaze_tier::Machine::POPCNT)).
+#[derive(Clone, Copy)]
+struct X64Counts {
+    lzcnt: bool,
+    tzcnt: bool,
+    popcnt: bool,
+}
+
+impl X64Counts {
+    fn of(features: u64) -> X64Counts {
+        X64Counts {
+            lzcnt: features & blaze_tier::Machine::LZCNT != 0,
+            tzcnt: features & blaze_tier::Machine::BMI1 != 0,
+            popcnt: features & blaze_tier::Machine::POPCNT != 0,
+        }
+    }
+
+    /// Whether `op` (`Clz`, `Ctz` or `Popcnt`) is one instruction here.
+    fn native(self, op: Op) -> bool {
+        match op {
+            Op::Clz => self.lzcnt,
+            Op::Ctz => self.tzcnt,
+            Op::Popcnt => self.popcnt,
+            _ => false,
+        }
+    }
+}
+
+/// `r`'s 64-bit count in place (`Clz`, `Ctz` or `Popcnt`), `r11` its one scratch: `lzcnt`,
+/// `tzcnt` or `popcnt` where `counts` has it, else `bsr`/`bsf` (a zero source sets `ZF` and
+/// leaves the destination unspecified, so the zero answer comes by `cmovz`) or SWAR.
+fn x64_count64(code: &mut Vec<u8, Alloc<'_>>, op: Op, r: XReg, counts: X64Counts) {
     match op {
-        Op::Clz if has_bmi2 => x64::lzcnt(code, true, r, r),
+        Op::Clz if counts.lzcnt => x64::lzcnt(code, true, r, r),
         Op::Clz => {
             // clz = 63 - bsr(x); a zero source scans as -1, giving 64.
             x64::mov_imm64(code, R11, u64::MAX);
@@ -6768,13 +6806,13 @@ fn x64_count64(code: &mut Vec<u8, Alloc<'_>>, op: Op, r: XReg, has_bmi2: bool) {
             x64::neg_r(code, true, r);
             x64::alu_ri(code, true, 0, r, 63);
         }
-        Op::Ctz if has_bmi2 => x64::tzcnt(code, true, r, r),
+        Op::Ctz if counts.tzcnt => x64::tzcnt(code, true, r, r),
         Op::Ctz => {
             x64::mov_imm64(code, R11, 64);
             x64::bit_scan(code, false, r, r);
             x64::cmovcc(code, true, Cc::E, r, R11);
         }
-        _ if has_bmi2 => x64::popcnt(code, true, r, r),
+        _ if counts.popcnt => x64::popcnt(code, true, r, r),
         _ => x64_popcnt_swar(code, r),
     }
 }

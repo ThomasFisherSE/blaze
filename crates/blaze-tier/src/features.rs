@@ -425,11 +425,15 @@ pub fn base(arch: Arch, os: Os) -> Features {
 
 /// Each x86-64 [`Machine`](crate::Machine) bit and the Rust names of the features the x86-64
 /// Sota emitter's code under it may use, as blaze-emit sota/x86_64_base_tests.rs
-/// `each_machine_bit_stays_within_its_features` measures. [`Machine::BMI2`](crate::Machine::BMI2)
-/// stands for x86-64-v3's scalar set (under it the emitter makes `lzcnt`, `tzcnt` and `popcnt`
-/// too), so it needs all four.
+/// `each_machine_bit_stays_within_its_features` measures. Each count has its own bit, as each
+/// is its own CPUID flag: `lzcnt` under [`Machine::LZCNT`](crate::Machine::LZCNT), `tzcnt`
+/// under [`Machine::BMI1`](crate::Machine::BMI1), `popcnt` under
+/// [`Machine::POPCNT`](crate::Machine::POPCNT).
 pub const MACHINE_BITS_X86_64: &[(u64, &[&str])] = &[
-    (crate::Machine::BMI2, &["bmi1", "bmi2", "lzcnt", "popcnt"]),
+    (crate::Machine::BMI2, &["bmi2"]),
+    (crate::Machine::LZCNT, &["lzcnt"]),
+    (crate::Machine::POPCNT, &["popcnt"]),
+    (crate::Machine::BMI1, &["bmi1"]),
     (crate::Machine::FMA, &["fma"]),
     (crate::Machine::AVX2, &["avx2"]),
     (crate::Machine::AVX512, &["avx512f", "avx512bw", "avx512dq", "avx512vl"]),

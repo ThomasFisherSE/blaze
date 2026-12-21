@@ -55,6 +55,12 @@ impl Machine {
     pub const SME: u64 = 1 << 12;
     /// AArch64 Scalable Matrix Extension 2 (`FEAT_SME2`: multi-vector `ld1w`/`st1w`, `mova` tiles, `fmopa` 2x/4x groups on Apple M4/M5).
     pub const SME2: u64 = 1 << 13;
+    /// x86-64 LZCNT (`lzcnt`; without it `F3 0F BD` runs as `bsr`).
+    pub const LZCNT: u64 = 1 << 14;
+    /// x86-64 POPCNT (`popcnt`).
+    pub const POPCNT: u64 = 1 << 15;
+    /// x86-64 BMI1 (`tzcnt`, `andn`, `blsr`, ..; without it `F3 0F BC` runs as `bsf`).
+    pub const BMI1: u64 = 1 << 16;
 
     /// The machine one function's code is made for: this one's bits and those its own
     /// `#[target_feature]` set (LIR's `features`) turns on ([`crate::features::machine_bits`]).

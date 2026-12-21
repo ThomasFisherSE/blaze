@@ -136,12 +136,12 @@ Format for new entries:
 - **Friction / Bug**: `atomic_rmw`, `cmpxchg`, `atomic_load`, `atomic_store` and `fence` fell to the evaluator's "this operation" refusal, so a test comparing a tier's atomics with the evaluator panicked instead of comparing; nothing listed which operations the evaluator cannot run. Separately, the mid-end's `add x, x -> shl x, 1` was wrong at `i1` (a shift's amount is taken modulo the width), found only by a random program at the hot profile.
 - **Request**: A test enumerates `Op::ALL` and fails for any operation the evaluator neither runs nor refuses by a named, listed reason; every strength-reduction rewrite that makes a shift amount is checked against the evaluator at every width, `i1` included.
 
-### 2026-12-02 — One x86-64 feature bit stands for several CPU features
+### 2026-12-21 — An emitter's feature-gated path that no test turns on
 
-- **Area**: `crates/blaze-tier/src/regs.rs` (`Machine::BMI2`), `crates/blaze-emit/src/sota/x86_64.rs`
-- **Kind**: `strictness/lint`
-- **Friction / Bug**: The x86-64 Sota tier emits `lzcnt`, `tzcnt` and `popcnt` when `Machine::BMI2` is set, but those are the LZCNT, BMI1 and POPCNT features, not BMI2; no machine sets the bit today, so the mismatch is latent until one does.
-- **Request**: A feature bit per CPUID feature the emitters test (or one `X86Level` type, v1 to v4, that names what each level implies), and each instruction's encoder takes the proof of its own feature.
+- **Area**: `crates/blaze-emit/src/sota/x86_64.rs`, `crates/blaze-emit/src/sota_x64_run_tests.rs`
+- **Kind**: `strictness/lint` + `tooling`
+- **Friction / Bug**: The x86-64 Sota run tests ran on the base machine alone, so every path behind a `Machine` bit went unrun. Once `lzcnt`, `tzcnt` and `popcnt` had their own bits (they had all hung off `BMI2`), the first test under them found `ctz` below 32 bits made by `tzcnt` answering 64 for zero, not the width: a miscompile in code no machine had reached. Each encoder still trusts its caller to have checked the feature.
+- **Request**: The run tests take their machines from `MACHINE_BITS_X86_64` (the base, each bit alone, all of them), so a path behind a bit is run the day it is written; each encoder of a non-base instruction takes a proof of its feature, made only from a `Machine` that has it.
 
 ### 2026-12-02 — A token carries no place, so a proc macro's position questions are answered only for the call site
 
